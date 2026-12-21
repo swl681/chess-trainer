@@ -37,7 +37,7 @@ it('imports games from Lichess and lists them', async () => {
   expect(calls[0]).toContain('/api/games/user/TestUser?')
   expect(new URL(calls[0]).searchParams.get('max')).toBe('500')
 
-  const rows = within(screen.getByRole('table')).getAllByRole('row').slice(1)
+  const rows = within(await screen.findByRole('table')).getAllByRole('row').slice(1)
   expect(rows).toHaveLength(2)
   expect(rows[0]).toHaveTextContent('Opponent (845)')
   expect(rows[0]).toHaveTextContent('Loss')
@@ -75,5 +75,5 @@ it('imports an uploaded PGN file', async () => {
   fireEvent.change(input, { target: { files: [file] } })
 
   expect(await screen.findByText('Added 1 game.')).toBeInTheDocument()
-  expect(within(screen.getByRole('table')).getAllByRole('row')[1]).toHaveTextContent('A vs B')
+  expect(within(await screen.findByRole('table')).getAllByRole('row')[1]).toHaveTextContent('A vs B')
 })

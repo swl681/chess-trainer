@@ -54,17 +54,19 @@ export interface FetchGamesOptions {
   until?: number
   /** Stop after this many games. */
   max?: number
+  /** Order of the games. Lichess sends the newest first unless asked otherwise. */
+  sort?: 'dateAsc' | 'dateDesc'
   signal?: AbortSignal
   fetchImpl?: typeof fetch
 }
 
 /**
- * Streams a user's games from the Lichess public API, newest first.
+ * Streams a user's games from the Lichess public API.
  * No account or token is needed.
  */
 export async function* fetchLichessGames(
   username: string,
-  { since, until, max, signal, fetchImpl = fetch }: FetchGamesOptions = {},
+  { since, until, max, sort, signal, fetchImpl = fetch }: FetchGamesOptions = {},
 ): AsyncGenerator<LichessGame> {
   if (!isValidUsername(username)) {
     throw new LichessError('invalid-username', 'That is not a valid Lichess username.')
@@ -79,6 +81,7 @@ export async function* fetchLichessGames(
   if (since !== undefined) params.set('since', String(since))
   if (until !== undefined) params.set('until', String(until))
   if (max !== undefined) params.set('max', String(max))
+  if (sort !== undefined) params.set('sort', sort)
 
   let response: Response
   try {
@@ -105,7 +108,7 @@ export async function* fetchLichessGames(
     yield* parseNdjson<LichessGame>(response.body)
   } catch (error) {
     if (isAbort(error) || error instanceof LichessError) throw error
-    throw new LichessError('network', 'The download from Lichess was interrupted. Try again to continue.')
+    throw new LichessError('network', 'The download from Lichess was interrupted. Import again to continue.')
   }
 }
 

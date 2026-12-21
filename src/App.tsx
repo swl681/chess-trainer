@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { GameList } from './components/GameList'
+import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
 import type { StoredGame } from './lib/game'
 import { isValidUsername } from './lib/lichess'
@@ -9,6 +9,7 @@ function App() {
   const [store, setStore] = useState<GameStore | null>(null)
   const [storeError, setStoreError] = useState(false)
   const [games, setGames] = useState<StoredGame[]>([])
+  const [total, setTotal] = useState(0)
   const [username, setUsername] = useState('')
   const [range, setRange] = useState<ImportedRange | null>(null)
 
@@ -18,10 +19,15 @@ function App() {
     GameStore.open()
       .then(async (db) => {
         opened = db
-        const [saved, stored] = await Promise.all([db.getSetting('username'), db.listGames()])
+        const [saved, stored, count] = await Promise.all([
+          db.getSetting('username'),
+          db.listGames(SHOWN),
+          db.countGames(),
+        ])
         if (cancelled) return db.close()
         setUsername(saved ?? '')
         setGames(stored)
+        setTotal(count)
         setStore(db)
       })
       .catch(() => {
@@ -34,7 +40,13 @@ function App() {
   }, [])
 
   const refresh = useCallback(() => {
-    if (store) void store.listGames().then(setGames)
+    if (!store) return
+    Promise.all([store.listGames(SHOWN), store.countGames()])
+      .then(([stored, count]) => {
+        setGames(stored)
+        setTotal(count)
+      })
+      .catch(() => setStoreError(true))
   }, [store])
 
   // The span of games already imported for the typed username decides whether
@@ -44,13 +56,17 @@ function App() {
     let cancelled = false
     const name = username.trim()
     const lookup = isValidUsername(name) ? store.importedRange(name) : Promise.resolve(null)
-    void lookup.then((found) => {
-      if (!cancelled) setRange(found)
-    })
+    lookup
+      .then((found) => {
+        if (!cancelled) setRange(found)
+      })
+      .catch(() => {
+        if (!cancelled) setRange(null)
+      })
     return () => {
       cancelled = true
     }
-  }, [store, username, games])
+  }, [store, username, total])
 
   return (
     <main>
@@ -58,7 +74,8 @@ function App() {
       <p>Import your games, find your mistakes, and train on them.</p>
       {storeError && (
         <p role="alert" className="error">
-          This browser would not open local storage, so games cannot be saved. Private browsing mode can cause this.
+          This browser's local storage is not working, so games cannot be saved or shown. Private browsing mode can
+          cause this.
         </p>
       )}
       {store && (
@@ -70,7 +87,7 @@ function App() {
             range={range}
             onChange={refresh}
           />
-          <GameList games={games} />
+          <GameList games={games} total={total} />
         </>
       )}
     </main>

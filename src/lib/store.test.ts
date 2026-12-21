@@ -45,6 +45,30 @@ describe('GameStore', () => {
     expect((await store.listGames()).find((g) => g.id === 'a')?.moves).toBe('e4 e5')
   })
 
+  it('replaces a PGN copy with the Lichess copy of the same game, and not the reverse', async () => {
+    const pgnCopy: StoredGame = { ...game('a', 100), source: 'pgn' }
+    const lichessCopy: StoredGame = { ...game('a', 100, 'testuser'), clocks: [100, 90] }
+
+    await store.addGames([pgnCopy])
+    expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 1 })
+    expect((await store.listGames())[0]).toEqual(lichessCopy)
+
+    expect(await store.addGames([pgnCopy])).toEqual({ added: 0, duplicates: 1 })
+    expect((await store.listGames())[0]).toEqual(lichessCopy)
+  })
+
+  it('lists only the newest games when given a limit', async () => {
+    await store.addGames([game('a', 100), game('c', 300), game('b', 200)])
+    expect((await store.listGames(2)).map((g) => g.id)).toEqual(['c', 'b'])
+  })
+
+  it('saves none of a batch when one game cannot be stored', async () => {
+    const broken = { ...game('b', 200), playedAt: undefined } as unknown as StoredGame
+    Object.defineProperty(broken, 'id', { value: undefined, enumerable: true })
+    await expect(store.addGames([game('a', 100), broken])).rejects.toThrow()
+    expect(await store.countGames()).toBe(0)
+  })
+
   it('keeps games after the database is reopened', async () => {
     await store.addGames([game('a', 100)])
     store.close()

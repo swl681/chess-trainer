@@ -1,5 +1,5 @@
 import { emptySummary, type ImportSummary, type StoredGame } from './game'
-import { fetchLichessGames, toStoredGame } from './lichess'
+import { fetchLichessGames, toStoredGame, type FetchGamesOptions } from './lichess'
 import { gameFromPgn, splitPgn } from './pgnFile'
 import type { GameStore } from './store'
 
@@ -37,12 +37,17 @@ export async function importFromLichess({
   const name = username.trim()
   const range = await store.importedRange(name)
 
-  const window: { since?: number; until?: number; max?: number } = {}
+  // Each window is fetched in the order that keeps the stored games one
+  // unbroken span of time when a download stops part way: newest first when
+  // going back in time, oldest first when catching up. The next import can
+  // then continue from the edge of what is stored without leaving a gap.
+  const window: FetchGamesOptions = {}
   if (mode === 'older' && range) {
     window.until = range.oldest - 1
     window.max = max
   } else if (range) {
     window.since = range.newest + 1
+    window.sort = 'dateAsc'
   } else {
     window.max = max
   }
@@ -77,7 +82,7 @@ export async function importFromPgn(store: GameStore, text: string, username?: s
   const summary = emptySummary()
   const games: StoredGame[] = []
   for (const pgn of splitPgn(text)) {
-    const outcome = await gameFromPgn(pgn, username)
+    const outcome = gameFromPgn(pgn, username)
     if (outcome.kind === 'game') games.push(outcome.game)
     else summary[outcome.kind]++
   }

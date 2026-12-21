@@ -29,13 +29,23 @@ function describe(summary: ImportSummary): string {
   return parts.join(' ')
 }
 
+function isStorageFull(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'QuotaExceededError'
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof LichessError) return error.message
+  if (isStorageFull(error)) return "This browser's storage is full, so no more games can be saved."
+  return 'The import failed. Try again.'
+}
+
 interface Props {
   store: GameStore
   username: string
   onUsernameChange: (username: string) => void
   /** Games already imported for the current username, if any. */
   range: ImportedRange | null
-  /** Called whenever stored games may have changed. */
+  /** Called when an import ends and stored games may have changed. */
   onChange: () => void
 }
 
@@ -66,7 +76,6 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
         onProgress: (progress) => {
           latest = progress
           setStatus({ kind: 'running', summary: progress, cancellable: true })
-          onChange()
         },
       })
       setStatus({ kind: 'done', summary, cancelled: false })
@@ -74,8 +83,7 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
       if (controller.signal.aborted) {
         setStatus({ kind: 'done', summary: latest ?? { added: 0, duplicates: 0, skipped: 0, failed: 0 }, cancelled: true })
       } else {
-        const message = error instanceof LichessError ? error.message : 'The import failed. Try again.'
-        setStatus({ kind: 'error', message, summary: latest })
+        setStatus({ kind: 'error', message: errorMessage(error), summary: latest })
       }
     } finally {
       abort.current = null
@@ -96,8 +104,9 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
         total.failed += summary.failed
       }
       setStatus({ kind: 'done', summary: total, cancelled: false })
-    } catch {
-      setStatus({ kind: 'error', message: 'That file could not be read.', summary: total })
+    } catch (error) {
+      const message = isStorageFull(error) ? errorMessage(error) : 'That file could not be read.'
+      setStatus({ kind: 'error', message, summary: total })
     } finally {
       onChange()
     }

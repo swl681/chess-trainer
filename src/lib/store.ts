@@ -5,7 +5,11 @@ interface Schema extends DBSchema {
   games: {
     key: string
     value: StoredGame
-    indexes: { playedAt: number }
+    indexes: {
+      playedAt: number
+      /** Games imported for a Lichess username, in time order. */
+      importedFor: [string, number]
+    }
   }
   settings: {
     key: string
@@ -34,6 +38,7 @@ export class GameStore {
       upgrade(database) {
         const games = database.createObjectStore('games', { keyPath: 'id' })
         games.createIndex('playedAt', 'playedAt')
+        games.createIndex('importedFor', ['importedFor', 'playedAt'])
         database.createObjectStore('settings')
       },
     })
@@ -44,29 +49,54 @@ export class GameStore {
     this.db.close()
   }
 
-  /** Stores the games that are not stored yet. Existing games are left as they are. */
+  /**
+   * Stores the games that are not stored yet. A game that is already stored
+   * is left as it is and counted as a duplicate, with one exception: a copy
+   * from the Lichess API replaces a copy of the same game from a PGN upload,
+   * because it carries clocks and computer analysis that the PGN copy lacks.
+   *
+   * The batch is saved as a whole or, on a storage error, not at all.
+   */
   async addGames(games: StoredGame[]): Promise<{ added: number; duplicates: number }> {
     const tx = this.db.transaction('games', 'readwrite')
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
     let added = 0
     let duplicates = 0
     const seen = new Set<string>()
-    for (const game of games) {
-      if (seen.has(game.id) || (await tx.store.getKey(game.id)) !== undefined) {
-        duplicates++
-      } else {
+    try {
+      for (const game of games) {
+        const existing = seen.has(game.id) ? game : await tx.store.get(game.id)
+        if (!existing) {
+          await tx.store.add(game)
+          added++
+        } else {
+          if (existing.source === 'pgn' && game.source === 'lichess') await tx.store.put(game)
+          duplicates++
+        }
         seen.add(game.id)
-        await tx.store.add(game)
-        added++
       }
+      await tx.done
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
     }
-    await tx.done
     return { added, duplicates }
   }
 
-  /** All stored games, newest first. */
-  async listGames(): Promise<StoredGame[]> {
-    const games = await this.db.getAllFromIndex('games', 'playedAt')
-    return games.reverse()
+  /** Stored games, newest first. */
+  async listGames(limit?: number): Promise<StoredGame[]> {
+    const games: StoredGame[] = []
+    let cursor = await this.db.transaction('games').store.index('playedAt').openCursor(null, 'prev')
+    while (cursor && (limit === undefined || games.length < limit)) {
+      games.push(cursor.value)
+      cursor = await cursor.continue()
+    }
+    return games
   }
 
   countGames(): Promise<number> {
@@ -76,22 +106,15 @@ export class GameStore {
   /** The time span of the games already imported for a Lichess username. */
   async importedRange(username: string): Promise<ImportedRange | null> {
     const user = username.toLowerCase()
-    let range: ImportedRange | null = null
-    let cursor = await this.db.transaction('games').store.openCursor()
-    while (cursor) {
-      const game = cursor.value
-      if (game.importedFor === user) {
-        range = range
-          ? {
-              count: range.count + 1,
-              newest: Math.max(range.newest, game.playedAt),
-              oldest: Math.min(range.oldest, game.playedAt),
-            }
-          : { count: 1, newest: game.playedAt, oldest: game.playedAt }
-      }
-      cursor = await cursor.continue()
-    }
-    return range
+    const span = IDBKeyRange.bound([user, -Infinity], [user, Infinity])
+    const index = this.db.transaction('games').store.index('importedFor')
+    const [count, first, last] = await Promise.all([
+      index.count(span),
+      index.openKeyCursor(span, 'next'),
+      index.openKeyCursor(span, 'prev'),
+    ])
+    if (!first || !last) return null
+    return { count, oldest: first.key[1], newest: last.key[1] }
   }
 
   getSetting(key: string): Promise<string | undefined> {

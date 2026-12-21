@@ -42,6 +42,23 @@ describe('splitPgn', () => {
     expect(splitPgn(wrapped)).toHaveLength(1)
   })
 
+  it('ignores a byte order mark at the start of the file', () => {
+    expect(splitPgn(`\uFEFF${LICHESS_PGN}\n\n${OTHER_PGN}`)).toEqual([LICHESS_PGN, OTHER_PGN])
+  })
+
+  it('keeps a game that has tags but no moves apart from the next game', () => {
+    const empty = '[Event "forfeit"]\n[Result "1-0"]'
+    expect(splitPgn(`${empty}\n\n${OTHER_PGN}`)).toEqual([empty, OTHER_PGN])
+  })
+
+  it('splits games that have no tags', () => {
+    expect(splitPgn('1. e4 e5 *\n\n1. d4 d5 1-0\n')).toEqual(['1. e4 e5 *', '1. d4 d5 1-0'])
+  })
+
+  it('keeps moves together when a blank line follows a line that is not the end of a game', () => {
+    expect(splitPgn('[Event "x"]\n\n1. e4 e5\n\n2. Nf3 Nc6 *')).toHaveLength(1)
+  })
+
   it('returns nothing for empty text', () => {
     expect(splitPgn('  \n\n')).toEqual([])
   })
@@ -49,7 +66,7 @@ describe('splitPgn', () => {
 
 describe('gameFromPgn', () => {
   it('reads a Lichess export and keeps its Lichess id', async () => {
-    expect(await gameFromPgn(LICHESS_PGN, 'testuser')).toEqual({
+    expect(gameFromPgn(LICHESS_PGN, 'testuser')).toEqual({
       kind: 'game',
       game: {
         id: 'abcd1234',
@@ -66,8 +83,8 @@ describe('gameFromPgn', () => {
   })
 
   it('gives a game from elsewhere a stable id based on its content', async () => {
-    const first = await gameFromPgn(OTHER_PGN)
-    const second = await gameFromPgn(OTHER_PGN.replace('Club night', 'Renamed event'))
+    const first = gameFromPgn(OTHER_PGN)
+    const second = gameFromPgn(OTHER_PGN.replace('Club night', 'Renamed event'))
     if (first.kind !== 'game' || second.kind !== 'game') throw new Error('expected two games')
 
     expect(first.game.id).toMatch(/^pgn-[0-9a-f]{16}$/)
@@ -84,10 +101,30 @@ describe('gameFromPgn', () => {
   })
 
   it('gives different games different ids', async () => {
-    const first = await gameFromPgn(OTHER_PGN)
-    const second = await gameFromPgn(OTHER_PGN.replace('2. c4 e6', '2. c4 c6'))
+    const first = gameFromPgn(OTHER_PGN)
+    const second = gameFromPgn(OTHER_PGN.replace('2. c4 e6', '2. c4 c6'))
     if (first.kind !== 'game' || second.kind !== 'game') throw new Error('expected two games')
     expect(second.game.id).not.toBe(first.game.id)
+  })
+
+  it.each([
+    'https://lichess.org/abcd1234',
+    'https://lichess.org/abcd1234/black',
+    'https://lichess.org/abcd1234wxyz',
+    'http://lichess.org/abcd1234/',
+  ])('takes the Lichess id from %s', (site) => {
+    const outcome = gameFromPgn(`[Site "${site}"]\n\n1. e4 e5 *`)
+    expect(outcome.kind === 'game' && outcome.game.id).toBe('abcd1234')
+  })
+
+  it.each([
+    'https://lichess.org/training/12345',
+    'https://lichess.org/tournament/abc',
+    'https://lichess.org/broadcast/x/y',
+    'https://example.org/lichess.org/abcd1234',
+  ])('does not treat %s as a Lichess game', (site) => {
+    const outcome = gameFromPgn(`[Site "${site}"]\n\n1. e4 e5 *`)
+    expect(outcome.kind === 'game' && outcome.game.id).toMatch(/^pgn-[0-9a-f]{16}$/)
   })
 
   it.each([
@@ -95,10 +132,10 @@ describe('gameFromPgn', () => {
     ['a custom start position', '[SetUp "1"]\n[FEN "8/P6k/8/8/8/8/7K/8 w - - 0 1"]\n\n1. a8=Q *'],
     ['a game without moves', '[Event "x"]\n\n*'],
   ])('skips %s', async (_label, pgn) => {
-    expect(await gameFromPgn(pgn)).toEqual({ kind: 'skipped' })
+    expect(gameFromPgn(pgn)).toEqual({ kind: 'skipped' })
   })
 
   it('fails on a game with an illegal move', async () => {
-    expect(await gameFromPgn('[Event "x"]\n\n1. e4 e5 2. Ke3 *')).toEqual({ kind: 'failed' })
+    expect(gameFromPgn('[Event "x"]\n\n1. e4 e5 2. Ke3 *')).toEqual({ kind: 'failed' })
   })
 })

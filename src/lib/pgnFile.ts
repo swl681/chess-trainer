@@ -4,23 +4,39 @@ import type { Color, GameResult, PlayerInfo, StoredGame } from './game'
 /** A PGN tag line such as `[Event "Rated blitz game"]`. */
 const TAG_LINE = /^\[[A-Za-z0-9_]+\s+"/
 
+/** A line that ends a game's moves, such as `... 34. Qxf7# 1-0`. */
+const RESULT_AT_END = /(?:1-0|0-1|1\/2-1\/2|\*)\s*$/
+
 /** Splits the text of a PGN file into one string per game. */
 export function splitPgn(text: string): string[] {
   const games: string[] = []
   let current: string[] = []
   let inMoves = false
+  let tagsEnded = false
+  let lastLine = ''
 
   const flush = () => {
     const game = current.join('\n').trim()
     if (game) games.push(game)
     current = []
     inMoves = false
+    tagsEnded = false
   }
 
-  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+  for (const line of text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n')) {
     const isTag = TAG_LINE.test(line)
-    if (isTag && inMoves) flush()
-    if (!isTag && line.trim()) inMoves = true
+    const isBlank = !line.trim()
+    if (isBlank) {
+      // A blank line after a result ends a game even when the next one has no
+      // tags. A blank line after tags ends the tag section.
+      if (inMoves && RESULT_AT_END.test(lastLine)) flush()
+      else if (!inMoves && current.some((entry) => entry.trim())) tagsEnded = true
+    } else {
+      // Tags after moves, or after a tag section with no moves, start a new game.
+      if (isTag && (inMoves || tagsEnded)) flush()
+      if (!isTag) inMoves = true
+      lastLine = line
+    }
     current.push(line)
   }
   flush()
@@ -48,12 +64,20 @@ function gameResult(value: string | undefined): GameResult {
   return value === '1-0' || value === '0-1' || value === '1/2-1/2' ? value : '*'
 }
 
-async function contentId(parts: string[]): Promise<string> {
-  const bytes = new TextEncoder().encode(parts.join('|'))
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
-  const hex = Array.from(digest.slice(0, 8), (byte) => byte.toString(16).padStart(2, '0')).join('')
-  return `pgn-${hex}`
+/**
+ * A stable id for a game that has no Lichess id, from a 64-bit FNV-1a hash of
+ * its content. It only needs to tell a user's own games apart.
+ */
+function contentId(parts: string[]): string {
+  let hash = 0xcbf29ce484222325n
+  for (const byte of new TextEncoder().encode(parts.join('|'))) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n)
+  }
+  return `pgn-${hash.toString(16).padStart(16, '0')}`
 }
+
+/** Matches the address of a Lichess game and captures its 8 character id. */
+const LICHESS_GAME_URL = /^https?:\/\/lichess\.org\/([A-Za-z0-9]{8})(?:[A-Za-z0-9]{4})?(?:\/(?:white|black))?\/?$/
 
 /**
  * Reads one PGN game for storage.
@@ -61,7 +85,7 @@ async function contentId(parts: string[]): Promise<string> {
  * @param username The user's name in the file, used to work out which side
  *   they played. Optional.
  */
-export async function gameFromPgn(pgn: string, username?: string): Promise<PgnOutcome> {
+export function gameFromPgn(pgn: string, username?: string): PgnOutcome {
   const chess = new Chess()
   try {
     chess.loadPgn(pgn)
@@ -83,8 +107,8 @@ export async function gameFromPgn(pgn: string, username?: string): Promise<PgnOu
 
   // A game exported from Lichess keeps its Lichess id, so that it is not
   // stored twice when the same game is also imported by username.
-  const lichessId = /lichess\.org\/([A-Za-z0-9]{8})/.exec(headers.Site ?? '')?.[1]
-  const id = lichessId ?? (await contentId([white.name, black.name, String(at), moveText]))
+  const lichessId = LICHESS_GAME_URL.exec(headers.Site?.trim() ?? '')?.[1]
+  const id = lichessId ?? contentId([white.name, black.name, String(at), moveText])
 
   const game: StoredGame = {
     id,

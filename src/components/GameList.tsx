@@ -1,6 +1,7 @@
 import type { StoredGame } from '../lib/game'
 
-const SHOWN = 100
+/** How many of the newest games the list shows. */
+export const SHOWN = 100
 
 function outcome(game: StoredGame): string {
   if (game.result === '1/2-1/2') return 'Draw'
@@ -20,7 +21,8 @@ function date(game: StoredGame): string {
   return game.playedAt ? new Date(game.playedAt).toLocaleDateString() : 'Unknown'
 }
 
-export function GameList({ games }: { games: StoredGame[] }) {
+/** Lists the newest stored games. `total` counts all stored games. */
+export function GameList({ games, total }: { games: StoredGame[]; total: number }) {
   if (games.length === 0) {
     return (
       <section className="panel" aria-labelledby="games-heading">
@@ -34,8 +36,8 @@ export function GameList({ games }: { games: StoredGame[] }) {
     <section className="panel" aria-labelledby="games-heading">
       <h2 id="games-heading">Your games</h2>
       <p>
-        {games.length.toLocaleString()} {games.length === 1 ? 'game' : 'games'} stored
-        {games.length > SHOWN && `. Showing the latest ${SHOWN}`}.
+        {total.toLocaleString()} {total === 1 ? 'game' : 'games'} stored
+        {total > games.length && `. Showing the latest ${games.length}`}.
       </p>
       <div className="table-scroll">
         <table>
@@ -49,7 +51,7 @@ export function GameList({ games }: { games: StoredGame[] }) {
             </tr>
           </thead>
           <tbody>
-            {games.slice(0, SHOWN).map((game) => (
+            {games.map((game) => (
               <tr key={game.id}>
                 <td>{date(game)}</td>
                 <td>{opponent(game)}</td>

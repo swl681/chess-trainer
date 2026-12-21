@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { lichessGame, ndjsonFetch } from './__fixtures__/lichess'
+import { lichessGame, lichessServer, ndjsonFetch } from './__fixtures__/lichess'
 import type { ImportSummary } from './game'
 import { importFromLichess, importFromPgn } from './importer'
 import { GameStore } from './store'
@@ -58,6 +58,7 @@ describe('importFromLichess', () => {
 
     const params = new URL(calls[0]).searchParams
     expect(params.get('since')).toBe('1003')
+    expect(params.get('sort')).toBe('dateAsc')
     expect(params.has('max')).toBe(false)
     expect(summary).toMatchObject({ added: 1, duplicates: 0 })
     expect(await store.countGames()).toBe(4)
@@ -75,15 +76,71 @@ describe('importFromLichess', () => {
     expect(params.has('since')).toBe(false)
   })
 
-  it('counts games that are already stored as duplicates', async () => {
+  it('replaces a PGN upload of a game with the fuller copy from Lichess', async () => {
     await importFromPgn(store, '[Site "https://lichess.org/game0000"]\n\n1. e4 e5 *')
+    expect(await store.importedRange('TestUser')).toBeNull()
+
+    const fetched = [lichessGame({ id: 'game0000', createdAt: 1000, clocks: [60000, 59000] }), ...games(1, 2000)]
+    fetched[1].id = 'game0001'
     const summary = await importFromLichess({
       store,
       username: 'TestUser',
       mode: 'latest',
-      fetchImpl: ndjsonFetch(games(2)),
+      fetchImpl: ndjsonFetch(fetched),
     })
+
     expect(summary).toMatchObject({ added: 1, duplicates: 1 })
+    const upgraded = (await store.listGames()).find((game) => game.id === 'game0000')
+    expect(upgraded).toMatchObject({ source: 'lichess', importedFor: 'testuser', clocks: [60000, 59000] })
+    expect(await store.importedRange('TestUser')).toEqual({ count: 2, oldest: 1000, newest: 2000 })
+  })
+
+  describe('against a server that applies the time window', () => {
+    const ids = async () => (await store.listGames()).map((game) => game.id).sort()
+    const run = (account: ReturnType<typeof games>, mode: 'latest' | 'older', breakAfter?: number, max = 500) =>
+      importFromLichess({ store, username: 'TestUser', mode, max, fetchImpl: lichessServer(account, [], breakAfter) })
+
+    it('fetches the newest games first, then older ones on request, without gaps', async () => {
+      const account = games(40)
+      await run(account, 'latest', undefined, 10)
+      expect(await ids()).toEqual(account.slice(30).map((game) => game.id))
+
+      await run(account, 'older', undefined, 10)
+      expect(await ids()).toEqual(account.slice(20).map((game) => game.id))
+
+      await run(account, 'older')
+      expect(await ids()).toEqual(account.map((game) => game.id))
+    })
+
+    it('picks up where it stopped when catching up on new games is interrupted', async () => {
+      const account = games(40)
+      await run(account.slice(0, 10), 'latest')
+
+      await expect(run(account, 'latest', 5)).rejects.toMatchObject({ kind: 'network' })
+      expect(await ids()).toEqual(account.slice(0, 15).map((game) => game.id))
+
+      expect(await run(account, 'latest')).toMatchObject({ added: 25, duplicates: 0 })
+      expect(await ids()).toEqual(account.map((game) => game.id))
+    })
+
+    it('picks up where it stopped when a first import is interrupted', async () => {
+      const account = games(40)
+      await expect(run(account, 'latest', 5)).rejects.toMatchObject({ kind: 'network' })
+      expect(await ids()).toEqual(account.slice(35).map((game) => game.id))
+
+      await run(account, 'older')
+      expect(await ids()).toEqual(account.map((game) => game.id))
+    })
+
+    it('picks up where it stopped when loading older games is interrupted', async () => {
+      const account = games(40)
+      await run(account, 'latest', undefined, 10)
+      await expect(run(account, 'older', 5)).rejects.toMatchObject({ kind: 'network' })
+      expect(await ids()).toEqual(account.slice(25).map((game) => game.id))
+
+      await run(account, 'older')
+      expect(await ids()).toEqual(account.map((game) => game.id))
+    })
   })
 
   it('saves in batches and reports progress', async () => {

@@ -29,3 +29,37 @@ export function ndjsonFetch(games: LichessGame[], calls: string[] = []): typeof 
     return new Response(body, { status: 200 })
   }
 }
+
+/**
+ * A fetch stand-in that behaves like the Lichess export: it applies `since`,
+ * `until`, `sort` and `max` to the account's games and sends newest first
+ * unless asked otherwise.
+ *
+ * @param breakAfter End the download with a network error after this many games.
+ */
+export function lichessServer(account: LichessGame[], calls: string[] = [], breakAfter?: number): typeof fetch {
+  return async (input) => {
+    calls.push(String(input))
+    const params = new URL(String(input)).searchParams
+    const since = Number(params.get('since') ?? -Infinity)
+    const until = Number(params.get('until') ?? Infinity)
+    const ascending = params.get('sort') === 'dateAsc'
+    const games = account
+      .filter((game) => game.createdAt >= since && game.createdAt <= until)
+      .sort((a, b) => (ascending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt))
+      .slice(0, Number(params.get('max') ?? Infinity))
+
+    const sent = breakAfter === undefined ? games : games.slice(0, breakAfter)
+    const body = new TextEncoder().encode(sent.map((game) => JSON.stringify(game) + '\n').join(''))
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(body)
+        if (breakAfter === undefined) controller.close()
+      },
+      pull(controller) {
+        controller.error(new TypeError('connection lost'))
+      },
+    })
+    return new Response(stream, { status: 200 })
+  }
+}

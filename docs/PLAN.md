@@ -37,19 +37,32 @@ build pass and the change has been reviewed.
 ### 2. Import
 
 - Fetch games by Lichess username from the public API
-  (`https://lichess.org/api/games/user/{username}`, NDJSON).
+  (`https://lichess.org/api/games/user/{username}`, NDJSON). No token needed.
 - Upload PGN files as an alternative.
-- Store games in IndexedDB. A repeated import adds only new games.
-- Done when: unit tests cover NDJSON parsing, PGN parsing, duplicate handling
-  and API errors (unknown user, rate limit, offline), and a manual import of a
-  real account shows the game list.
+- Store games in IndexedDB. A repeated import fetches only newer games, and
+  older games can be loaded on request.
+- An interrupted or cancelled import keeps what it downloaded, and the next
+  import continues from there without leaving a gap.
+- Only standard games from the normal starting position are stored.
+- Done when: unit tests cover NDJSON parsing, PGN parsing, duplicate handling,
+  the time windows, interrupted imports and API errors (unknown user, rate
+  limit, offline), and a manual import of a real account shows the game list.
+
+Known limits:
+
+- A game that was still in progress during an import, and that started before
+  a newer stored game, is not picked up later. In practice this affects
+  correspondence games only.
+- Clock and evaluation comments inside uploaded PGN files are not read yet.
+  Games imported by username carry both.
 
 ### 3. Analysis
 
 - Run each position through Stockfish at a fixed depth in a Web Worker.
 - Record the evaluation before and after each of your moves and the engine's
   best move.
-- Use the evaluations Lichess already provides when a game has them.
+- Use the evaluations Lichess already provides when a game has them,
+  including evaluation comments in uploaded PGN files.
 - Flag a move when the win probability drops past a threshold, and always
   when a mate is missed or allowed.
 - Analysis is resumable and shows progress.
