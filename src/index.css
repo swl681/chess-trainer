@@ -2,6 +2,11 @@
   font-family: system-ui, sans-serif;
   line-height: 1.5;
   color-scheme: light dark;
+  --border: light-dark(#d0d4da, #3a3f47);
+  --surface: light-dark(#f6f7f9, #1e2126);
+  --accent: light-dark(#1d6fd8, #6aa9ff);
+  --muted: light-dark(#5b6370, #a3abb8);
+  --error: light-dark(#b3261e, #ff8a80);
 }
 
 body {
@@ -12,4 +17,101 @@ main {
   max-width: 60rem;
   margin: 0 auto;
   padding: 1rem;
+}
+
+h1 {
+  margin: 0.5rem 0 0;
+}
+
+.panel {
+  margin-top: 1.5rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+}
+
+.panel h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1.25rem;
+}
+
+.import-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: end;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.9rem;
+}
+
+input[type='text'],
+select,
+button {
+  font: inherit;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+button {
+  cursor: pointer;
+  color: light-dark(#fff, #10131a);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+button.secondary {
+  color: inherit;
+  background: transparent;
+  border-color: var(--border);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.file {
+  margin-top: 1rem;
+}
+
+.hint {
+  margin: 0.75rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.error {
+  color: var(--error);
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+}
+
+th,
+td {
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
 }
