@@ -1,0 +1,102 @@
+# Chess Trainer: build plan
+
+## Goal
+
+A personal training app that imports your Lichess games, finds the moves where
+you went wrong, and turns those positions into drills. The first version
+targets the mistakes that decide most games below a 1000 rating: pieces left
+undefended, missed captures, missed one-move threats and missed mates.
+
+## Decisions
+
+| Area | Choice | Reason |
+|---|---|---|
+| App type | Web app, installable on a phone home screen (PWA) | One codebase for phone and computer |
+| Language and tools | TypeScript, React, Vite | Standard and well tested |
+| Checks | oxlint, `tsc`, Vitest, all run in CI | Every branch is verified the same way |
+| Chess rules | chess.js | Proven move generation and PGN parsing |
+| Board | chessground (the Lichess board) | Touch friendly, well maintained |
+| Engine | Stockfish compiled to WebAssembly, in a Web Worker | No server, no cost |
+| Storage | IndexedDB in the browser | No accounts or backend; data stays on the device |
+| License | GPL-3.0-or-later | Required by Stockfish and chessground |
+
+Single-threaded Stockfish is used at first. The multi-threaded build needs
+cross-origin isolation headers that some static hosts cannot set.
+
+## Milestones
+
+Each milestone is one branch. It merges only after lint, type check, tests and
+build pass and the change has been reviewed.
+
+### 1. Scaffold
+
+- Project builds, lints, type checks and tests with one command each.
+- CI runs all four on every pull request and on `main`.
+- Done when: CI is green on an app shell that renders a title.
+
+### 2. Import
+
+- Fetch games by Lichess username from the public API
+  (`https://lichess.org/api/games/user/{username}`, NDJSON).
+- Upload PGN files as an alternative.
+- Store games in IndexedDB. A repeated import adds only new games.
+- Done when: unit tests cover NDJSON parsing, PGN parsing, duplicate handling
+  and API errors (unknown user, rate limit, offline), and a manual import of a
+  real account shows the game list.
+
+### 3. Analysis
+
+- Run each position through Stockfish at a fixed depth in a Web Worker.
+- Record the evaluation before and after each of your moves and the engine's
+  best move.
+- Use the evaluations Lichess already provides when a game has them.
+- Flag a move when the win probability drops past a threshold, and always
+  when a mate is missed or allowed.
+- Analysis is resumable and shows progress.
+- Done when: tests with known positions confirm that hung pieces and missed
+  mates are flagged and quiet good moves are not.
+
+### 4. Classification
+
+Each flagged move gets one or more labels:
+
+- hung piece (moved to, or left on, an attacked and undefended square)
+- missed capture of a free piece
+- missed opponent threat
+- missed mate, allowed mate
+- missed tactic (fork, pin, skewer, discovered attack)
+- game phase (opening, middlegame, endgame) and clock time left
+
+Done when: each label has tests with positions that must and must not match.
+
+### 5. Trainer
+
+- Puzzle mode: your own position, find the better move.
+- Threat drill: name the opponent's threat before you may move.
+- Blunder check drill: pick a move, then confirm it is safe; the app shows the
+  refutation when it is not.
+- Spaced repetition: failed positions return sooner, solved ones later.
+- Done when: scheduling logic is unit tested and each drill works by touch and
+  by mouse.
+
+### 6. Dashboard
+
+- Mistakes by label, by game phase and by time control.
+- Trend over time, per label.
+- Done when: totals in the dashboard match the stored analysis in tests.
+
+## Open decisions
+
+- **Hosting.** GitHub Pages is free for public repositories only. This
+  repository is private, so the choice is: make it public, use a paid GitHub
+  plan, or deploy to another static host such as Cloudflare Pages.
+
+## Risks
+
+- Engine analysis on a phone is slow. Mitigation: fixed shallow depth, reuse
+  Lichess evaluations, analyze in the background and resume.
+- The Lichess API rate limits anonymous requests. Mitigation: one request at a
+  time, back off on HTTP 429, import incrementally.
+- Tactic classification is heuristic and will mislabel some positions.
+  Mitigation: start with the labels that can be decided exactly (hung piece,
+  missed mate) and add the rest behind tests.
