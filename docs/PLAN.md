@@ -99,8 +99,6 @@ Known limits:
   with an error and skipped for good.
 - Stored analyses are not redone when the depth or the thresholds change, and
   there is no button to analyse a game again yet.
-- Mistakes carry no labels until classification (milestone 4) is plugged in.
-  Games analysed before that keep empty labels until they are analysed again.
 - Analysis runs only while the page is open, and two tabs analysing at the
   same time would do the same work twice.
 
@@ -116,6 +114,34 @@ Each flagged move gets one or more labels:
 - game phase (opening, middlegame, endgame) and clock time left
 
 Done when: each label has tests with positions that must and must not match.
+
+Done:
+
+- Every flagged move is stored with its labels, its game phase and, when the
+  game has clocks, the mover's time left in seconds. Hung piece, missed
+  capture and missed threat are decided by counting the exchange on the
+  square (a swing of at least 2 pawns, so a loose pawn does not count). The
+  mate labels come from the engine. A missed tactic means the best move would
+  have set up that pattern.
+- The phase comes from the Lichess division when the game has one, otherwise
+  from the material on the board.
+- "Your mistakes" shows "What goes wrong most" (mistakes per type, most
+  frequent first, and per phase) and the type and phase of each mistake. A
+  mistake that no rule names counts as "Other".
+- Mistakes stored before labels existed are worked out once on the next
+  visit, without the engine. The same happens again whenever the rules get a
+  new version number.
+
+Known limits:
+
+- Tactic labels are geometric patterns. Nothing is calculated, so a fork or
+  pin that does not actually win anything is labelled all the same.
+- Exchanges are counted on one square only. Threats that need more than one
+  capture square, or an in-between move, are not seen.
+- Nothing except the mate labels is given when the mover was in check.
+- Classifying takes tens of milliseconds per move, so the one-time update of
+  a large collection of old mistakes takes a while. The page stays usable.
+- The clock is stored but not shown or counted yet.
 
 ### 5. Trainer
 
