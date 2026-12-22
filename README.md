@@ -25,8 +25,8 @@ npm run build
 
 ## Hosting
 
-Every push to `main` is published to GitHub Pages by the Deploy workflow, once
-Pages is enabled for the repository (Settings, Pages, Source: GitHub Actions).
+Every push to `main` is published to GitHub Pages by the Deploy workflow. Pages
+must be enabled for the repository (Settings, Pages, Source: GitHub Actions).
 
 ## License
 

@@ -557,3 +557,92 @@ it('puts the arrows in the description', () => {
   rerender(<Board fen={START} orientation="white" />)
   expect(screen.getByRole('img')).toHaveAccessibleDescription(/and h7\.$/)
 })
+
+/** A stand-in for ResizeObserver that the test fires by hand. */
+function stubSizeWatch() {
+  const watches: { callback: ResizeObserverCallback; observed: Element[]; disconnected: boolean }[] = []
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      private watch: (typeof watches)[number]
+      constructor(callback: ResizeObserverCallback) {
+        this.watch = { callback, observed: [], disconnected: false }
+        watches.push(this.watch)
+      }
+      observe(element: Element) {
+        this.watch.observed.push(element)
+      }
+      unobserve() {}
+      disconnect() {
+        this.watch.disconnected = true
+      }
+    },
+  )
+  const resize = (watch: (typeof watches)[number], width: number) =>
+    watch.callback([{ contentRect: { width, height: width } } as ResizeObserverEntry], {} as ResizeObserver)
+  return { watches, resize }
+}
+
+it('draws everything again when the board gets a size after it had none', () => {
+  const { watches, resize } = stubSizeWatch()
+  try {
+    // In jsdom nothing has a size, which is what a hidden board looks like.
+    const view = render(<Board fen={START} orientation="white" arrows={[{ uci: 'e2e4', tone: 'good' }]} />)
+    const { api, element } = boards[boards.length - 1]
+    // Chessground watches its element too. The board's own watch is the one made last.
+    const watch = watches[watches.length - 1]
+    expect(watch.observed).toEqual([element])
+    // What the board does on its own account when it gets a size again.
+    const placeForgotten = vi.spyOn(api.state.dom.bounds, 'clear')
+    const arrowsDrawn = () => api.state.drawable.autoShapes.length
+
+    // Still hidden: the arrow is held back.
+    act(() => resize(watch, 0))
+    expect(placeForgotten).not.toHaveBeenCalled()
+    expect(arrowsDrawn()).toBe(0)
+    // Shown: everything is drawn for the real size, and the arrow is there.
+    act(() => resize(watch, 320))
+    expect(placeForgotten).toHaveBeenCalledTimes(1)
+    expect(arrowsDrawn()).toBe(1)
+    // An ordinary change of size is left to chessground.
+    act(() => resize(watch, 400))
+    expect(placeForgotten).toHaveBeenCalledTimes(1)
+    expect(arrowsDrawn()).toBe(1)
+    // Hidden and shown once more.
+    act(() => resize(watch, 0))
+    expect(arrowsDrawn()).toBe(0)
+    act(() => resize(watch, 400))
+    expect(placeForgotten).toHaveBeenCalledTimes(2)
+    expect(arrowsDrawn()).toBe(1)
+
+    view.unmount()
+    expect(watch.disconnected).toBe(true)
+    // A late report after the board is gone does nothing.
+    resize(watch, 0)
+    resize(watch, 400)
+    expect(placeForgotten).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('keeps one size watch under StrictMode and lets the first one go', () => {
+  const { watches } = stubSizeWatch()
+  try {
+    const view = render(
+      <StrictMode>
+        <Board fen={START} orientation="white" />
+      </StrictMode>,
+    )
+    // StrictMode makes two boards. Each time chessground makes a watch of its
+    // own first and the board makes its watch after it.
+    expect(watches).toHaveLength(4)
+    const [, first, , second] = watches
+    expect(first.disconnected).toBe(true)
+    expect(second.disconnected).toBe(false)
+    view.unmount()
+    expect(second.disconnected).toBe(true)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
