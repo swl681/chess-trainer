@@ -122,6 +122,29 @@ describe('handshake', () => {
     expect(worker.terminated).toBe(true)
   })
 
+  it('runs the handshake once when start is called again', async () => {
+    vi.useFakeTimers()
+    const worker = new FakeWorker()
+    worker.answersHandshake = false
+    const engine = new StockfishEngine(worker)
+    const first = engine.start(5000)
+    const second = engine.start(5000)
+    expect(second).toBe(first)
+    expect(worker.commands).toEqual(['uci'])
+
+    worker.emit('uciok', 'readyok')
+    await first
+    expect(engine.start(5000)).toBe(first)
+    expect(worker.commands).toEqual(['uci', 'isready'])
+
+    // No stale timer may shut down the working engine later.
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(worker.terminated).toBe(false)
+    const pending = engine.evaluate(START, { depth: 4 })
+    worker.emit('info depth 4 multipv 1 score cp 22 pv d2d4', 'bestmove d2d4')
+    await expect(pending).resolves.toMatchObject({ cp: 22 })
+  })
+
   it('rejects evaluate before the handshake is done', async () => {
     const worker = new FakeWorker()
     worker.answersHandshake = false
@@ -330,6 +353,32 @@ describe('abort', () => {
     controller.abort()
     expect(worker.searchCommands).not.toContain('stop')
   })
+
+  it('runs the next search normally when the abort comes just after bestmove', async () => {
+    const { worker, engine } = await startEngine()
+    const controller = new AbortController()
+    const first = engine.evaluate(START, { depth: 6, signal: controller.signal })
+    const second = engine.evaluate(BLACK_UP_A_QUEEN, { depth: 6 })
+
+    // The result is delivered and the abort follows before the caller sees it.
+    worker.emit('info depth 6 multipv 1 score cp 25 pv e2e4', 'bestmove e2e4')
+    controller.abort()
+    await expect(first).resolves.toMatchObject({ cp: 25, best: 'e2e4' })
+
+    // No stop was sent, so it cannot cut the second search short.
+    expect(worker.searchCommands).toEqual([
+      `position fen ${START}`,
+      'go depth 6',
+      `position fen ${BLACK_UP_A_QUEEN}`,
+      'go depth 6',
+    ])
+    worker.emit('info depth 6 multipv 1 score cp 900 pv d7d5', 'bestmove d7d5')
+    await expect(second).resolves.toEqual({ cp: -900, best: 'd7d5', pv: ['d7d5'], depth: 6 })
+
+    const third = engine.evaluate(WHITE_MATES, { depth: 6 })
+    worker.emit('info depth 6 multipv 1 score mate 1 pv a1a8', 'bestmove a1a8')
+    await expect(third).resolves.toMatchObject({ mate: 1 })
+  })
 })
 
 describe('dispose', () => {
@@ -368,6 +417,104 @@ describe('dispose', () => {
     await expect(running).rejects.toThrow('disposed')
     controller.abort()
     expect(worker.searchCommands).not.toContain('stop')
+  })
+})
+
+describe('shared abort signal', () => {
+  /** Counts the abort listeners that are attached to a signal right now. */
+  function countListeners(signal: AbortSignal) {
+    const counts = { added: 0, removed: 0 }
+    const add = signal.addEventListener.bind(signal)
+    const remove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = (...args: Parameters<typeof add>) => {
+      counts.added++
+      add(...args)
+    }
+    signal.removeEventListener = (...args: Parameters<typeof remove>) => {
+      counts.removed++
+      remove(...args)
+    }
+    return counts
+  }
+
+  it('leaves no listener behind after many evaluations', async () => {
+    const { worker, engine } = await startEngine()
+    const controller = new AbortController()
+    const counts = countListeners(controller.signal)
+
+    for (let i = 0; i < 50; i++) {
+      const pending = engine.evaluate(START, { depth: 4, signal: controller.signal })
+      worker.emit('info depth 4 multipv 1 score cp 22 pv d2d4', 'bestmove d2d4')
+      await pending
+    }
+    expect(counts.added).toBe(50)
+    expect(counts.removed).toBe(50)
+
+    controller.abort()
+    expect(worker.searchCommands).not.toContain('stop')
+  })
+
+  it('removes the listeners of aborted, queued and disposed calls', async () => {
+    const { worker, engine } = await startEngine()
+    const controller = new AbortController()
+    const other = new AbortController()
+    const counts = countListeners(other.signal)
+
+    const running = engine.evaluate(START, { depth: 20, signal: controller.signal })
+    const queued = engine.evaluate(START, { depth: 20, signal: controller.signal })
+    const disposedRunning = engine.evaluate(START, { depth: 20, signal: other.signal })
+    const disposedQueued = engine.evaluate(START, { depth: 20, signal: other.signal })
+    const abortCounts = countListeners(controller.signal)
+
+    controller.abort()
+    await expect(running).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(queued).rejects.toMatchObject({ name: 'AbortError' })
+    expect(abortCounts.removed).toBe(2)
+
+    worker.emit('bestmove e2e4')
+    engine.dispose()
+    await expect(disposedRunning).rejects.toThrow('disposed')
+    await expect(disposedQueued).rejects.toThrow('disposed')
+    expect(counts).toEqual({ added: 2, removed: 2 })
+  })
+})
+
+describe('illegal positions', () => {
+  const KING_CAN_BE_CAPTURED = '7k/8/8/8/8/5q2/7r/5K2 b - - 0 1'
+
+  it('rejects the call, sends nothing and stays usable', async () => {
+    const { worker, engine } = await startEngine()
+    await expect(engine.evaluate(KING_CAN_BE_CAPTURED, { depth: 8 })).rejects.toThrow(
+      'side not to move is in check',
+    )
+    await expect(engine.evaluate('7k/8/8/8/8/8/8/8 w - - 0 1', { depth: 8 })).rejects.toThrow(
+      'Invalid FEN',
+    )
+    expect(worker.searchCommands).toEqual([])
+    expect(worker.terminated).toBe(false)
+
+    const pending = engine.evaluate(START, { depth: 4 })
+    worker.emit('info depth 4 multipv 1 score cp 22 pv d2d4', 'bestmove d2d4')
+    await expect(pending).resolves.toMatchObject({ cp: 22, best: 'd2d4' })
+  })
+
+  it('does not disturb a running search or the queue', async () => {
+    const { worker, engine } = await startEngine()
+    const first = engine.evaluate(START, { depth: 4 })
+    const bad = engine.evaluate(KING_CAN_BE_CAPTURED, { depth: 4 })
+    const last = engine.evaluate(WHITE_MATES, { depth: 4 })
+    await expect(bad).rejects.toThrow('Illegal position')
+
+    worker.emit('info depth 4 multipv 1 score cp 22 pv d2d4', 'bestmove d2d4')
+    await expect(first).resolves.toMatchObject({ cp: 22 })
+    worker.emit('info depth 4 multipv 1 score mate 1 pv a1a8', 'bestmove a1a8')
+    await expect(last).resolves.toMatchObject({ mate: 1 })
+    expect(worker.searchCommands).toEqual([
+      `position fen ${START}`,
+      'go depth 4',
+      `position fen ${WHITE_MATES}`,
+      'go depth 4',
+    ])
   })
 })
 

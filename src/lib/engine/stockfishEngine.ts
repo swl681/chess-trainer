@@ -1,6 +1,7 @@
 import engineScriptUrl from 'stockfish/bin/stockfish-19-lite-single.js?url'
 import engineWasmUrl from 'stockfish/bin/stockfish-19-lite-single.wasm?url'
 import type { Engine, EvaluateOptions, PositionEval } from '../analysis/types'
+import { assertSearchablePosition } from './fen'
 import { evaluateCommands, SearchCollector, sideToMove } from './uci'
 
 /**
@@ -48,11 +49,17 @@ interface Job {
   reject: (reason: unknown) => void
   /** Set once the caller's promise has been resolved or rejected. */
   settled: boolean
+  /** The abort listener, kept so it can be removed when the job settles. */
+  onAbort?: () => void
 }
 
 /**
  * Talks UCI to a Stockfish worker and runs one search at a time. Use
  * `createStockfishEngine` to get one that has finished its handshake.
+ *
+ * A bad FEN or an aborted search rejects only that call and the engine stays
+ * usable. A worker failure or `dispose` is final: every later call rejects,
+ * and a new engine must be created.
  */
 export class StockfishEngine implements Engine {
   private readonly port: EnginePort
@@ -63,6 +70,7 @@ export class StockfishEngine implements Engine {
   private handshakeLine: ((line: string) => void) | undefined
   private handshakeFail: ((reason: Error) => void) | undefined
   private ready = false
+  private started: Promise<void> | undefined
   private failure: Error | undefined
 
   constructor(port: EnginePort) {
@@ -75,9 +83,16 @@ export class StockfishEngine implements Engine {
 
   /**
    * Runs the `uci` and `isready` handshake. Must finish before `evaluate` is
-   * called. Rejects when the worker fails or does not answer in time.
+   * called. Rejects when the worker fails or does not answer in time. The
+   * handshake runs once: a repeated call returns the first call's promise
+   * and its timeout is ignored.
    */
   start(timeoutMs: number = DEFAULT_START_TIMEOUT_MS): Promise<void> {
+    this.started ??= this.handshake(timeoutMs)
+    return this.started
+  }
+
+  private handshake(timeoutMs: number): Promise<void> {
     if (this.failure) return Promise.reject(this.failure)
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -111,14 +126,19 @@ export class StockfishEngine implements Engine {
       if (!this.ready) return reject(new Error('Engine is not ready'))
       if (signal?.aborted) return reject(abortError())
       try {
-        // Reject bad input here, before it can reach the engine.
+        // Reject bad input here, before it can reach the engine. Stockfish
+        // crashes on an illegal position, which would end the whole engine.
         evaluateCommands(fen, depth)
+        assertSearchablePosition(fen)
       } catch (error) {
         return reject(error)
       }
 
       const job: Job = { fen, depth, signal, resolve, reject, settled: false }
-      signal?.addEventListener('abort', () => this.abort(job), { once: true })
+      if (signal) {
+        job.onAbort = () => this.abort(job)
+        signal.addEventListener('abort', job.onAbort)
+      }
       this.queue.push(job)
       this.next()
     })
@@ -139,10 +159,22 @@ export class StockfishEngine implements Engine {
     }
   }
 
-  private abort(job: Job): void {
+  /**
+   * Resolves or rejects the caller's promise, once, and drops the abort
+   * listener so a long-lived signal does not keep finished jobs alive.
+   */
+  private settle(job: Job, outcome: { result: PositionEval } | { error: unknown }): void {
     if (job.settled) return
     job.settled = true
-    job.reject(abortError())
+    if (job.onAbort) job.signal?.removeEventListener('abort', job.onAbort)
+    job.onAbort = undefined
+    if ('result' in outcome) job.resolve(outcome.result)
+    else job.reject(outcome.error)
+  }
+
+  private abort(job: Job): void {
+    if (job.settled) return
+    this.settle(job, { error: abortError() })
     if (this.current?.job === job) {
       // The engine answers `stop` with a `bestmove` line. The search stays
       // current until then, so that line is not taken for the next search.
@@ -171,10 +203,7 @@ export class StockfishEngine implements Engine {
     const result = current.collector.push(line)
     if (!result) return
     this.current = undefined
-    if (!current.job.settled) {
-      current.job.settled = true
-      current.job.resolve(result)
-    }
+    this.settle(current.job, { result })
     this.next()
   }
 
@@ -187,11 +216,7 @@ export class StockfishEngine implements Engine {
     const jobs = this.current ? [this.current.job, ...this.queue] : [...this.queue]
     this.current = undefined
     this.queue.length = 0
-    for (const job of jobs) {
-      if (job.settled) continue
-      job.settled = true
-      job.reject(reason)
-    }
+    for (const job of jobs) this.settle(job, { error: reason })
     this.port.terminate()
   }
 }
@@ -199,6 +224,10 @@ export class StockfishEngine implements Engine {
 /**
  * Starts Stockfish in a Web Worker and resolves once it is ready to evaluate
  * positions. Calls to `evaluate` run one at a time, in the order made.
+ *
+ * An invalid or illegal FEN rejects that call only. If the worker itself
+ * fails, every pending and later call rejects and the engine cannot recover:
+ * dispose it and create a new one.
  */
 export async function createStockfishEngine(options: StockfishEngineOptions = {}): Promise<Engine> {
   const engine = new StockfishEngine(options.port ?? createStockfishWorker())
