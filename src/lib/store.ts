@@ -260,9 +260,18 @@ export class GameStore {
    *
    * The review cards of the game are tidied up in the same transaction,
    * because the drills are built from the mistakes. A card keeps its progress
-   * when the move it belongs to was a mistake before and still is one. Every
-   * other card of the game is deleted: its position is no longer a mistake,
-   * or it is one only now, so what the card recorded no longer applies.
+   * when nothing changed for its move, which is one of two cases:
+   *
+   * - the move was a mistake before and still is one, or
+   * - the card is a `safe-or-blunder` card, the only kind that can sit on a
+   *   move that is not a mistake, and the move was a mistake neither before
+   *   nor now.
+   *
+   * Every other card of the game is deleted: its move stopped being a
+   * mistake or became one, so what the card recorded no longer applies. The
+   * same rule holds for an analysis saved with an error and for a game that
+   * had no analysis before. With no earlier mistakes, only the second case
+   * can keep a card.
    *
    * @param playedAt Start time of the game, copied onto each mistake so that
    *   mistakes can be listed newest first.
@@ -283,14 +292,18 @@ export class GameStore {
         old = await old.continue()
       }
       await tx.objectStore('analyses').put(analysis)
-      const kept = new Set<number>()
+      const newPlies = new Set<number>()
       for (const mistake of mistakes) {
         await stored.put({ ...mistake, id: `${gameId}:${mistake.ply}`, gameId, playedAt })
-        if (oldPlies.has(mistake.ply)) kept.add(mistake.ply)
+        newPlies.add(mistake.ply)
       }
-      let card = await cards.index('game').openKeyCursor(gameRange(gameId))
+      let card = await cards.index('game').openCursor(gameRange(gameId))
       while (card) {
-        if (!kept.has(card.key[1])) await cards.delete(card.primaryKey)
+        const { ply, kind } = card.value
+        const was = oldPlies.has(ply)
+        const is = newPlies.has(ply)
+        const unchanged = (was && is) || (kind === 'safe-or-blunder' && !was && !is)
+        if (!unchanged) await cards.delete(card.primaryKey)
         card = await card.continue()
       }
       await tx.done
@@ -442,8 +455,17 @@ export class GameStore {
   /**
    * Stores review cards, replacing those already stored under the same id.
    * The batch is saved as a whole or, on a storage error, not at all.
+   *
+   * A card whose `ply` or `dueAt` is not a finite number is refused, and
+   * then nothing of the batch is stored: such a card would be missing from
+   * the indexes, so it could never be listed as due or deleted with its game.
    */
   async putCards(cards: ReviewCard[]): Promise<void> {
+    for (const card of cards) {
+      if (!Number.isFinite(card.ply) || !Number.isFinite(card.dueAt)) {
+        throw new TypeError(`Card ${card.id} has a ply or a due time that is not a finite number`)
+      }
+    }
     const tx = this.db.transaction('cards', 'readwrite')
     // The rejection is reported through the awaits below.
     tx.done.catch(() => {})
@@ -465,13 +487,18 @@ export class GameStore {
   }
 
   /**
-   * The cards due at `now` or earlier, the longest overdue first. Cards due
+   * All cards due at `now` or earlier, the longest overdue first. Cards due
    * at the same moment come in the order of their ids.
+   *
+   * There is no limit on purpose. A session is picked from the full list
+   * (see `pickSession`): a card that was never practised is due since it was
+   * created, so in this order the unpractised cards come before most of the
+   * practised ones, and a shortened list could hold no practised card at all.
    *
    * @param now Milliseconds since the epoch.
    */
-  listDueCards(now: number, limit?: number): Promise<ReviewCard[]> {
-    return this.db.getAllFromIndex('cards', 'due', IDBKeyRange.upperBound(now), limit)
+  listDueCards(now: number): Promise<ReviewCard[]> {
+    return this.db.getAllFromIndex('cards', 'due', IDBKeyRange.upperBound(now))
   }
 
   /** All review cards, in the order of their ids. */
@@ -483,13 +510,27 @@ export class GameStore {
     return this.db.count('cards')
   }
 
-  /** Deletes the review cards of one game. Returns how many were deleted. */
+  /**
+   * Deletes the review cards of one game: all of them or, on a storage
+   * error, none. Returns how many were deleted.
+   */
   async deleteCardsForGame(gameId: string): Promise<number> {
     const tx = this.db.transaction('cards', 'readwrite')
-    const keys = await tx.store.index('game').getAllKeys(gameRange(gameId))
-    await Promise.all(keys.map((key) => tx.store.delete(key)))
-    await tx.done
-    return keys.length
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
+    try {
+      const keys = await tx.store.index('game').getAllKeys(gameRange(gameId))
+      for (const key of keys) await tx.store.delete(key)
+      await tx.done
+      return keys.length
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
+    }
   }
 }
 

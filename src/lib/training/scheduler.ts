@@ -125,6 +125,11 @@ export interface SessionOptions {
  *    in the order find-better-move, spot-threat, safe-or-blunder, then the
  *    second card of each kind, and so on. A kind that has run out is skipped.
  *
+ * Give it every due card, for example all of `GameStore.listDueCards`, and
+ * not a shortened list. Never answered cards are due since they were
+ * created, so a list cut off by due time can consist of them alone and leave
+ * out the overdue cards that belong first.
+ *
  * The given array is not changed.
  */
 export function pickSession(cards: ReviewCard[], now: number, options: SessionOptions): ReviewCard[] {

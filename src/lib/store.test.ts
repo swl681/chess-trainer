@@ -6,6 +6,7 @@ import { openDB, type IDBPDatabase } from 'idb'
 import type { FlaggedMove, GameAnalysis, Severity } from './analysis/types'
 import type { StoredGame } from './game'
 import { GameStore, type LabelledMistake } from './store'
+import { newCard, pickSession } from './training/scheduler'
 import type { DrillKind, ReviewCard } from './training/types'
 
 function game(id: string, playedAt: number, importedFor?: string): StoredGame {
@@ -671,10 +672,53 @@ describe('GameStore cards', () => {
     ])
   })
 
-  it('lists only the most overdue cards when given a limit', async () => {
-    await store.putCards([card('a', 1, 300), card('b', 1, 100), card('c', 1, 200)])
-    expect(ids(await store.listDueCards(1000, 2))).toEqual(['find-better-move:b:1', 'find-better-move:c:1'])
-    expect(await store.listDueCards(1000, 10)).toHaveLength(3)
+  it('gives a session its overdue card even when many new cards are due longer', async () => {
+    const day = 86_400_000
+    const now = 100 * day
+    // Twenty drills that were never practised: due since they were created.
+    const fresh = Array.from({ length: 20 }, (_, i) => newCard({ id: `find-better-move:n:${i}`, kind: 'find-better-move', gameId: 'n', ply: i }, day))
+    // One practised card that fell due yesterday.
+    const reviewed: ReviewCard = { ...card('r', 1, now - day), lastReviewedAt: now - 4 * day }
+    await store.putCards([...fresh, reviewed])
+
+    const due = await store.listDueCards(now)
+    expect(due).toHaveLength(21)
+    const session = pickSession(due, now, { size: 10, newLimit: 3 })
+    expect(session.map((c) => c.id)).toEqual([
+      reviewed.id,
+      'find-better-move:n:0',
+      'find-better-move:n:1',
+      'find-better-move:n:2',
+    ])
+  })
+
+  it('refuses a card that the indexes could not hold, and stores none of the batch', async () => {
+    await store.putCards([card('a', 1, 10)])
+    const bad: Partial<ReviewCard>[] = [
+      { ply: Number.NaN },
+      { ply: undefined },
+      { ply: Infinity },
+      { ply: '3' as unknown as number },
+      { dueAt: Number.NaN },
+      { dueAt: undefined },
+      { dueAt: -Infinity },
+      { dueAt: null as unknown as number },
+    ]
+    for (const fields of bad) {
+      const broken = { ...card('a', 3, 10), ...fields } as ReviewCard
+      await expect(store.putCards([card('a', 2, 10), broken])).rejects.toThrow('not a finite number')
+    }
+    expect(await store.listCards()).toEqual([card('a', 1, 10)])
+  })
+
+  it('deletes none of the cards of a game when one cannot be deleted', async () => {
+    await store.putCards([card('a', 1), card('a', 2), card('a', 3), card('b', 1)])
+
+    await expect(failOnSecondCardDelete(() => store.deleteCardsForGame('a'))).rejects.toThrow('disk is full')
+
+    expect(await store.listCards()).toEqual([card('a', 1), card('a', 2), card('a', 3), card('b', 1)])
+    expect(await store.deleteCardsForGame('a')).toBe(3)
+    expect(await store.countCards()).toBe(1)
   })
 
   it('deletes the cards of one game and no others', async () => {
@@ -742,6 +786,68 @@ describe('GameStore cards and their source', () => {
     await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(1), mistake(4)])
 
     expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:1'])
+  })
+
+  it('keeps both kinds of card when the same analysis is saved again', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    const cards = [
+      // On mistakes.
+      card('a', 1),
+      card('a', 5, 0, 'spot-threat'),
+      card('a', 5, 0, 'safe-or-blunder'),
+      // On a move that was fine, practised for a while.
+      { ...card('a', 8, 0, 'safe-or-blunder'), reviews: 5, intervalDays: 30 },
+    ]
+    await store.putCards(cards)
+
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(5), mistake(1)])
+
+    expect(await store.listCards()).toEqual([cards[0], cards[2], cards[3], cards[1]])
+  })
+
+  it('deletes the card of a safe move that becomes a mistake', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    await store.putCards([card('a', 8, 0, 'safe-or-blunder'), card('a', 10, 0, 'safe-or-blunder')])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(1), mistake(8)])
+
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:10'])
+  })
+
+  it('deletes every card of a mistake that stops being one', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    await store.putCards([
+      card('a', 1),
+      card('a', 5),
+      card('a', 5, 0, 'spot-threat'),
+      // It taught that the move was a blunder, which is no longer so.
+      card('a', 5, 0, 'safe-or-blunder'),
+    ])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(1)])
+
+    expect(ids(await store.listCards())).toEqual(['find-better-move:a:1'])
+  })
+
+  it('deletes a card of another kind that sits on a move that is not a mistake', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    await store.putCards([card('a', 8), card('a', 8, 0, 'spot-threat'), card('a', 8, 0, 'safe-or-blunder')])
+
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:8'])
+  })
+
+  it('applies the same rule to a first analysis and to one saved with an error', async () => {
+    await store.putCards([card('a', 3), card('a', 3, 0, 'safe-or-blunder'), card('a', 8, 0, 'safe-or-blunder')])
+    // No analysis before: ply 3 becomes a mistake, ply 8 stays fine.
+    await store.saveAnalysis(analysis('a'), 100, [mistake(3)])
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:8'])
+
+    await store.putCards([card('a', 3)])
+    await store.saveAnalysis({ ...analysis('a'), evals: [], error: 'Illegal move' }, 100, [])
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:8'])
   })
 
   it('deletes all cards of a game whose new analysis has no mistakes or failed', async () => {
