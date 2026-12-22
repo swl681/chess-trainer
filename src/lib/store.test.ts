@@ -738,6 +738,25 @@ describe('GameStore cards', () => {
     expect(await store.countCards()).toBe(3)
   })
 
+  it('deletes cards by id and leaves the others of the game', async () => {
+    await store.putCards([card('a', 1), card('a', 2), card('a', 2, 0, 'spot-threat'), card('b', 1)])
+
+    await store.deleteCards(['find-better-move:a:2', 'find-better-move:nope:9'])
+    await store.deleteCards([])
+
+    expect(ids(await store.listCards())).toEqual(['find-better-move:a:1', 'find-better-move:b:1', 'spot-threat:a:2'])
+  })
+
+  it('deletes no card by id when one cannot be deleted', async () => {
+    await store.putCards([card('a', 1), card('a', 2), card('b', 1)])
+
+    await expect(
+      failOnSecondCardDelete(() => store.deleteCards(['find-better-move:a:1', 'find-better-move:a:2'])),
+    ).rejects.toThrow('disk is full')
+
+    expect(await store.countCards()).toBe(3)
+  })
+
   it('keeps cards after the database is reopened', async () => {
     await store.putCards([card('a', 1, 10)])
     store.close()

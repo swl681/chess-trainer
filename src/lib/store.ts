@@ -532,6 +532,29 @@ export class GameStore {
       throw error
     }
   }
+
+  /**
+   * Deletes review cards by id: all of them or, on a storage error, none.
+   * An id without a card is skipped. Used to clear cards whose drill can no
+   * longer be built, without touching the other cards of the game.
+   */
+  async deleteCards(ids: readonly string[]): Promise<void> {
+    if (ids.length === 0) return
+    const tx = this.db.transaction('cards', 'readwrite')
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
+    try {
+      for (const id of ids) await tx.store.delete(id)
+      await tx.done
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
+    }
+  }
 }
 
 /** The `game` index keys of one game's mistakes or cards. */
