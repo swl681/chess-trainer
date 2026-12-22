@@ -113,8 +113,9 @@ describe('dashboardStats', () => {
     expect(dashboardStats({ ...sevenGames(), cards: [], now: NOW }).headline).toEqual([
       {
         kind: 'top-label',
-        text: 'Your most common mistake: missed captures, 3 of your 6 blunders and mistakes.',
+        text: 'Your most common type of mistake: missed captures, 3 of your 6 blunders and mistakes.',
         label: 'missed-capture',
+        labels: ['missed-capture'],
         count: 3,
         total: 6,
       },
@@ -135,6 +136,8 @@ describe('dashboardStats', () => {
       groupSize: 2,
       first: 1.5,
       latest: 0,
+      firstBlunders: 3,
+      latestBlunders: 0,
       direction: 'down',
     })
   })
@@ -172,6 +175,8 @@ describe('dashboardStats', () => {
     const blunders = own.filter((m) => m.severity === 'blunder')
     const mistakes = own.filter((m) => m.severity === 'mistake')
     const counted = [...blunders, ...mistakes]
+    const dated = new Set(analysed.filter((g) => g.playedAt > 0).map((g) => g.id))
+    const inTrend = counted.filter((m) => dated.has(m.gameId))
 
     expect(analysed.length).toBeGreaterThan(200)
     expect(blunders.length).toBeGreaterThan(200)
@@ -219,18 +224,21 @@ describe('dashboardStats', () => {
     const counts = stats.byLabel.rows.slice(0, -1).map((row) => row.count)
     expect(counts).toEqual([...counts].sort((a, b) => b - a))
 
-    // The trend groups cover every analysed game and every counted move once.
+    // The trend groups cover every dated analysed game and each of its counted moves once.
     const { groups, labels, groupSize } = stats.trend
-    expect(sum(groups.map((group) => group.games))).toBe(analysed.length)
-    expect(sum(groups.map((group) => group.blunders))).toBe(blunders.length)
-    expect(sum(groups.map((group) => group.mistakesOrWorse))).toBe(counted.length)
+    expect(dated.size).toBeLessThan(analysed.length)
+    expect(stats.trend.games).toBe(dated.size)
+    expect(stats.trend.undatedGames).toBe(analysed.length - dated.size)
+    expect(sum(groups.map((group) => group.games))).toBe(dated.size)
+    expect(sum(groups.map((group) => group.blunders))).toBe(inTrend.filter((m) => m.severity === 'blunder').length)
+    expect(sum(groups.map((group) => group.mistakesOrWorse))).toBe(inTrend.length)
     expect(groups.slice(0, -1).every((group) => group.games === groupSize && !group.partial)).toBe(true)
     expect(groups.every((group, index) => group.firstGame === index * groupSize + 1)).toBe(true)
-    const dates = groups.flatMap((group) => [group.from ?? 0, group.to ?? 0]).filter((date) => date > 0)
+    const dates = groups.flatMap((group) => [group.from, group.to])
+    expect(dates.every((date) => date > 0)).toBe(true)
     expect(dates).toEqual([...dates].sort((a, b) => a - b))
-    expect(labels.map((label) => [label.key, label.total])).toEqual(
-      stats.byLabel.rows.map((row) => [row.key, row.count]),
-    )
+    const slotsInTrend = inTrend.map((m) => new Set(knownLabels(m.labels)).size || 1)
+    expect(sum(labels.map((label) => label.total))).toBe(sum(slotsInTrend))
     for (const label of labels) {
       expect(label.counts.length).toBe(groups.length)
       expect(sum(label.counts)).toBe(label.total)

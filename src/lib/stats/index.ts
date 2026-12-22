@@ -13,6 +13,7 @@ import type { DashboardInput, DashboardStats } from './types'
 export {
   AMPLE_CLOCK_SECONDS,
   LOW_CLOCK_SECONDS,
+  SPEED_KEY_PREFIX,
   byClock,
   byLabel,
   byMoveNumber,
@@ -22,7 +23,15 @@ export {
   moveNumber,
   overview,
 } from './gameStats'
-export { CLOCK_SHARE_PERCENT, MIN_CLOCK_BLUNDERS, MIN_TOP_LABEL_COUNT, headline, type HeadlineSource } from './headline'
+export {
+  CLOCK_SHARE_PERCENT,
+  FLAT_ABSOLUTE,
+  FLAT_RELATIVE,
+  MIN_CLOCK_BLUNDERS,
+  MIN_TOP_LABEL_COUNT,
+  headline,
+  type HeadlineSource,
+} from './headline'
 export { OTHER_KEY, UNKNOWN_KEY, formatRate } from './labels'
 export { training } from './training'
 export { DEFAULT_TREND_GROUP_SIZE, trend, type TrendOptions } from './trend'

@@ -25,6 +25,20 @@ describe('overview', () => {
     expect(overview(sevenGames()).results).toEqual({ wins: 2, losses: 2, draws: 1, other: 2 })
   })
 
+  it.each([
+    ['white', '1-0', 'wins'],
+    ['white', '0-1', 'losses'],
+    ['black', '0-1', 'wins'],
+    ['black', '1-0', 'losses'],
+    ['white', '1/2-1/2', 'draws'],
+    ['black', '1/2-1/2', 'draws'],
+    ['black', '*', 'other'],
+  ] as const)('counts a game as %s with result %s under %s', (userColor, result, outcome) => {
+    const expected = { wins: 0, losses: 0, draws: 0, other: 0, [outcome]: 1 }
+    const source: StatsSource = { games: [game('g', { userColor, result })], analyses: [], mistakes: [] }
+    expect(overview(source).results).toEqual(expected)
+  })
+
   it("counts only the user's own moves in analysed games with a known side", () => {
     const stats = overview(sevenGames())
     // Blunders: g1 ply 4, g2 plies 19 and 61. Mistakes: g1 ply 20, g2 ply 41, g7 ply 0.
@@ -179,7 +193,8 @@ describe('bySpeed', () => {
     const stats = bySpeed(sevenGames())
     expect(stats.rows).toEqual([
       {
-        key: 'bullet',
+        key: 'speed:bullet',
+        speed: 'bullet',
         label: 'Bullet',
         games: 1,
         count: 1,
@@ -190,7 +205,8 @@ describe('bySpeed', () => {
         mistakesOrWorsePerGame: 1,
       },
       {
-        key: 'blitz',
+        key: 'speed:blitz',
+        speed: 'blitz',
         label: 'Blitz',
         games: 1,
         count: 3,
@@ -201,7 +217,8 @@ describe('bySpeed', () => {
         mistakesOrWorsePerGame: 3,
       },
       {
-        key: 'rapid',
+        key: 'speed:rapid',
+        speed: 'rapid',
         label: 'Rapid',
         games: 1,
         count: 2,
@@ -234,9 +251,10 @@ describe('bySpeed', () => {
       mistakes: [mistake('a', 0), mistake('a', 2), mistake('b', 0, { severity: 'mistake' })],
     }
     const [rapid, classical] = bySpeed(source).rows
-    expect(rapid).toMatchObject({ key: 'rapid', games: 3, blunders: 2, count: 3, mistakesOrWorsePerGame: 1 })
+    expect(rapid).toMatchObject({ key: 'speed:rapid', speed: 'rapid', games: 3, blunders: 2, count: 3 })
+    expect(rapid.mistakesOrWorsePerGame).toBe(1)
     expect(rapid.blundersPerGame).toBeCloseTo(2 / 3, 12)
-    expect(classical).toMatchObject({ key: 'classical', games: 1, count: 0, blundersPerGame: 0 })
+    expect(classical).toMatchObject({ key: 'speed:classical', games: 1, count: 0, blundersPerGame: 0 })
   })
 
   it('orders the Lichess speeds, then other speeds by name, then "Unknown"', () => {
@@ -247,14 +265,18 @@ describe('bySpeed', () => {
       mistakes: [],
     }
     expect(bySpeed(source).rows.map((row) => [row.key, row.label, row.games])).toEqual([
-      ['ultraBullet', 'Ultrabullet', 1],
-      ['classical', 'Classical', 1],
-      ['correspondence', 'Correspondence', 1],
-      ['armageddon', 'Armageddon', 1],
-      ['speed-unknown', 'Unknown', 1],
-      ['zebra', 'Zebra', 1],
+      ['speed:ultraBullet', 'Ultrabullet', 1],
+      ['speed:classical', 'Classical', 1],
+      ['speed:correspondence', 'Correspondence', 1],
+      ['speed:armageddon', 'Armageddon', 1],
+      // A stored speed called "unknown" keeps its own row, apart from the games without one.
+      ['speed:unknown', 'Unknown', 1],
+      ['speed:zebra', 'Zebra', 1],
       ['unknown', 'Unknown', 2],
     ])
+    const keys = bySpeed(source).rows.map((row) => row.key)
+    expect(new Set(keys).size).toBe(keys.length)
+    expect(bySpeed(source).rows.at(-1)).not.toHaveProperty('speed')
   })
 
   it('gives no rows for empty input', () => {

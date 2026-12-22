@@ -88,14 +88,27 @@ export function gameRangeLabel(firstGame: number, lastGame: number): string {
   return firstGame === lastGame ? `Game ${firstGame}` : `Games ${firstGame} to ${lastGame}`
 }
 
-/** A rate as shown in text: one decimal, for example "2.4". */
+/**
+ * A rate as shown in text: one decimal, for example "2.4". Halves round up,
+ * so 0.05 is "0.1" and 0.15 is "0.2" whatever their binary representation.
+ */
 export function formatRate(value: number): string {
-  return value.toFixed(1)
+  return (Math.round(value * 10 + Number.EPSILON) / 10).toFixed(1)
 }
 
-/** "Your most common mistake: missed captures, 12 of your 65 blunders and mistakes." */
-export function topLabelSentence(label: MistakeLabel, count: number, total: number): string {
-  return `Your most common mistake: ${MISTAKE_LABEL_PLURALS[label]}, ${count} of your ${total} blunders and mistakes.`
+/**
+ * "Your most common type of mistake: missed captures, 12 of your 65 blunders
+ * and mistakes." With two labels, which then share the count: "Your most
+ * common types of mistake: missed mates and missed captures, 6 each of your
+ * 20 blunders and mistakes."
+ */
+export function topLabelSentence(labels: readonly MistakeLabel[], count: number, total: number): string {
+  if (labels.length > 1) {
+    const names = `${MISTAKE_LABEL_PLURALS[labels[0]]} and ${MISTAKE_LABEL_PLURALS[labels[1]]}`
+    return `Your most common types of mistake: ${names}, ${count} each of your ${total} blunders and mistakes.`
+  }
+  const name = MISTAKE_LABEL_PLURALS[labels[0]]
+  return `Your most common type of mistake: ${name}, ${count} of your ${total} blunders and mistakes.`
 }
 
 /**
@@ -115,6 +128,16 @@ export function trendSentence(first: number, latest: number, groupSize: number):
   }
   const start = `${formatRate(first)} in your first ${groupSize} games`
   return `Blunders per game: ${start}, ${formatRate(latest)} in your latest ${groupSize}.`
+}
+
+/**
+ * "1 blunder in your first 20 games, 3 in your latest 20." Used when the
+ * two rates differ but would read the same with one decimal.
+ */
+export function trendCountsSentence(first: number, latest: number, groupSize: number): string {
+  const blunders = first === 1 ? 'blunder' : 'blunders'
+  if (groupSize === 1) return `${first} ${blunders} in your first game, ${latest} in your latest.`
+  return `${first} ${blunders} in your first ${groupSize} games, ${latest} in your latest ${groupSize}.`
 }
 
 /** "Not enough games yet to show a trend: 12 of the 20 analysed games it needs." */

@@ -7,6 +7,11 @@ import type { DrillKindRow, TrainingStats } from './types'
 const KINDS: readonly DrillKind[] = ['find-better-move', 'spot-threat', 'safe-or-blunder']
 const WEEK_MS = 7 * 86_400_000
 
+/** A stored count, or 0 when it is not a finite, positive number. */
+function count(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
 /** 1 minus lapses over answers, kept between 0 and 1. Absent when there are no answers. */
 function successRate(answers: number, lapses: number): number | undefined {
   if (!(answers > 0)) return undefined
@@ -21,7 +26,8 @@ function successRate(answers: number, lapses: number): number | undefined {
  * The success rate is 1 minus lapses over answers. A card answered wrongly
  * comes back until it is answered correctly, so this is close to the share
  * of answers that were right at the first try. A card counts as reviewed in
- * the last 7 days when its last answer is at most 7 days before `now`. A
+ * the last 7 days when its last answer is at most 7 days before `now`.
+ * Answer and lapse counts that are not finite numbers count as 0. A
  * card of a kind this version does not know counts in the totals and gets
  * no row.
  */
@@ -36,15 +42,17 @@ export function training(cards: readonly ReviewCard[], now: number): TrainingSta
   let lapses = 0
   let reviewedLast7Days = 0
   for (const card of cards) {
-    answers += card.reviews
-    lapses += card.lapses
+    const cardAnswers = count(card.reviews)
+    const cardLapses = count(card.lapses)
+    answers += cardAnswers
+    lapses += cardLapses
     if (card.lastReviewedAt !== undefined && card.lastReviewedAt >= now - WEEK_MS) reviewedLast7Days++
     const row = rows.get(card.kind)
     if (!row) continue
     row.cards++
-    if (card.reviews > 0) row.answered++
-    row.answers += card.reviews
-    row.lapses += card.lapses
+    if (cardAnswers > 0) row.answered++
+    row.answers += cardAnswers
+    row.lapses += cardLapses
   }
 
   const kinds = [...rows.values()]

@@ -107,6 +107,8 @@ export interface Breakdown<Row extends BreakdownRow = BreakdownRow> {
 
 /** One Lichess speed. */
 export interface SpeedRow extends BreakdownRow {
+  /** The speed as stored, for example "rapid". Absent on the "Unknown" row. */
+  speed?: string
   /** Analysed games at this speed. */
   games: number
   blundersPerGame: number
@@ -131,7 +133,7 @@ export interface GameGroupNumbers {
   mistakesOrWorsePerGame: number
 }
 
-/** Consecutive analysed games in date order. */
+/** Consecutive analysed games with a known date, in date order. */
 export interface TrendGroup extends GameGroupNumbers {
   /** For example "games-11-20". */
   key: string
@@ -142,10 +144,10 @@ export interface TrendGroup extends GameGroupNumbers {
   lastGame: number
   /** True when the group has fewer games than the group size. Only the last group can be partial. */
   partial: boolean
-  /** Start time of the earliest game with a known date. Absent when no game in the group has one. */
-  from?: number
-  /** Start time of the latest game with a known date. */
-  to?: number
+  /** Start time of the group's earliest game. */
+  from: number
+  /** Start time of the group's latest game. */
+  to: number
 }
 
 /** How one kind of mistake develops over the trend groups. */
@@ -171,14 +173,19 @@ export interface TrendComparison {
   latest: GameGroupNumbers
 }
 
-/** Blunders and mistakes per game over time, in groups of analysed games. */
+/**
+ * Blunders and mistakes per game over time, in groups of analysed games.
+ * Games without a known date have no place in time and are left out.
+ */
 export interface Trend {
   groupSize: number
-  /** Analysed games. */
+  /** Analysed games with a known date: the games the groups cover. */
   games: number
+  /** Analysed games left out because their date is not known. */
+  undatedGames: number
   /** Groups with `groupSize` games. */
   fullGroups: number
-  /** Oldest first. Empty when no game is analysed. */
+  /** Oldest first. Empty when no analysed game has a date. */
   groups: TrendGroup[]
   /** One entry per label that occurs, most frequent first, "Other" last. */
   labels: LabelTrend[]
@@ -193,8 +200,10 @@ export type HeadlineItem =
   | {
       kind: 'top-label'
       text: string
-      /** The label's key, for example "missed-capture". */
+      /** The label's key, for example "missed-capture". The first of `labels`. */
       label: string
+      /** The keys of the labels named: one, or two that share the count. */
+      labels: string[]
       /** Blunders plus mistakes with this label. */
       count: number
       /** All blunders plus mistakes. */
@@ -216,13 +225,17 @@ export type HeadlineItem =
       first: number
       /** Blunders per game in the latest games. */
       latest: number
-      /** Compares the two rates as shown, rounded to one decimal. */
+      /** Blunders in the first games. */
+      firstBlunders: number
+      /** Blunders in the latest games. */
+      latestBlunders: number
+      /** From the unrounded rates. A change that is small in absolute and in relative terms is flat. */
       direction: TrendDirection
     }
   | {
       kind: 'not-enough-games'
       text: string
-      /** Analysed games so far. */
+      /** Analysed games with a known date so far. */
       games: number
       /** Analysed games needed before a trend is shown. */
       needed: number

@@ -31,8 +31,9 @@ function numbers(games: number, blunders: number, mistakesOrWorse: number): Game
  * The analysed games in date order, cut into consecutive groups of
  * `groupSize` games, oldest first, each with its blunders and mistakes per
  * game and its date range. The last group holds what is left and is marked
- * `partial` when it is smaller. Games with an unknown date come first and
- * are left out of the date ranges.
+ * `partial` when it is smaller. Games with an unknown date cannot be placed
+ * in time: they and their moves are left out of the groups, the labels and
+ * the comparison, and `undatedGames` says how many there are.
  *
  * `labels` gives the same per kind of mistake, for each label that occurs
  * (see `byLabel` for how moves are counted and ordered).
@@ -49,7 +50,8 @@ export function trend(source: StatsSource, options: TrendOptions = {}): Trend {
 export function trendOf(prepared: Prepared, options: TrendOptions = {}): Trend {
   const asked = options.groupSize
   const groupSize = asked !== undefined && Number.isInteger(asked) && asked >= 1 ? asked : DEFAULT_TREND_GROUP_SIZE
-  const games = prepared.games.length
+  // The dated games are the first entries of `prepared.games`.
+  const games = prepared.datedGames
   const groupCount = Math.ceil(games / groupSize)
   const fullGroups = Math.floor(games / groupSize)
 
@@ -68,6 +70,7 @@ export function trendOf(prepared: Prepared, options: TrendOptions = {}): Trend {
   const latest = { blunders: 0, count: 0 }
 
   for (const move of prepared.moves) {
+    if (move.gameIndex >= games) continue
     const group = Math.floor(move.gameIndex / groupSize)
     counts[group]++
     if (move.blunder) blunders[group]++
@@ -98,13 +101,9 @@ export function trendOf(prepared: Prepared, options: TrendOptions = {}): Trend {
       lastGame: end,
       partial: end - start < groupSize,
       ...numbers(end - start, blunders[index], counts[index]),
-    }
-    // The games are in date order, so the first and last known dates are the range.
-    for (let at = start; at < end; at++) {
-      const playedAt = prepared.games[at].playedAt
-      if (!(playedAt > 0)) continue
-      group.from ??= playedAt
-      group.to = playedAt
+      // The games are in date order, so the first and the last give the range.
+      from: prepared.games[start].playedAt,
+      to: prepared.games[end - 1].playedAt,
     }
     groups.push(group)
   }
@@ -120,7 +119,8 @@ export function trendOf(prepared: Prepared, options: TrendOptions = {}): Trend {
       perGame: tally.counts.map((count, index) => ratio(count, groups[index].games)),
     }))
 
-  const result: Trend = { groupSize, games, fullGroups, groups, labels }
+  const undatedGames = prepared.games.length - games
+  const result: Trend = { groupSize, games, undatedGames, fullGroups, groups, labels }
   if (fullGroups >= 2) {
     result.comparison = {
       first: numbers(groupSize, first.blunders, first.count),

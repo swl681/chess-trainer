@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
+import { byLabel, overview } from './gameStats'
 import { DAY_MS, EMPTY, analysis, game, gamesWithBlunders, mistake, sevenGames } from './testHelpers'
 import { trend } from './trend'
 import type { StatsSource } from './types'
@@ -19,7 +20,7 @@ function shape(source: StatsSource, groupSize?: number): [string, number, boolea
 
 describe('trend', () => {
   it('has no groups and no comparison without games', () => {
-    expect(trend(EMPTY)).toEqual({ groupSize: 10, games: 0, fullGroups: 0, groups: [], labels: [] })
+    expect(trend(EMPTY)).toEqual({ groupSize: 10, games: 0, undatedGames: 0, fullGroups: 0, groups: [], labels: [] })
   })
 
   it('puts a single game in a partial group', () => {
@@ -167,18 +168,55 @@ describe('trend', () => {
     ])
   })
 
-  it('puts games without a date first and leaves them out of the date range', () => {
+  it('leaves games without a date out of the groups and says how many', () => {
     const source: StatsSource = {
-      games: [game('b', { playedAt: 5 * DAY_MS }), game('a', { playedAt: 0 }), game('c', { playedAt: 0 })],
-      analyses: [analysis('a'), analysis('b'), analysis('c')],
-      mistakes: [mistake('b', 0)],
+      games: [
+        game('b', { playedAt: 5 * DAY_MS }),
+        game('a', { playedAt: 0 }),
+        game('c', { playedAt: Number.NaN }),
+        game('d', { playedAt: Number.POSITIVE_INFINITY }),
+        game('e', { playedAt: 2 * DAY_MS }),
+      ],
+      analyses: ['a', 'b', 'c', 'd', 'e'].map((id) => analysis(id)),
+      mistakes: [
+        mistake('a', 0, { labels: ['hung-piece'] }),
+        mistake('b', 0, { labels: ['missed-mate'] }),
+        mistake('c', 0),
+        mistake('d', 0),
+      ],
     }
-    const groups = trend(source, { groupSize: 2 }).groups
-    // Group 1 is a and c, neither with a date. Group 2 is b.
-    expect(groups[0]).toMatchObject({ games: 2, blunders: 0 })
-    expect(groups[0]).not.toHaveProperty('from')
-    expect(groups[0]).not.toHaveProperty('to')
-    expect(groups[1]).toMatchObject({ games: 1, blunders: 1, from: 5 * DAY_MS, to: 5 * DAY_MS })
+    const stats = trend(source, { groupSize: 1 })
+    expect(stats).toMatchObject({ games: 2, undatedGames: 3, fullGroups: 2 })
+    // Only e and then b: the three blunders of the undated games are not in any group.
+    expect(stats.groups.map((group) => [group.label, group.blunders, group.from, group.to])).toEqual([
+      ['Game 1', 0, 2 * DAY_MS, 2 * DAY_MS],
+      ['Game 2', 1, 5 * DAY_MS, 5 * DAY_MS],
+    ])
+    expect(stats.labels).toEqual([
+      { key: 'missed-mate', label: 'Missed mate', total: 1, counts: [0, 1], perGame: [0, 1] },
+    ])
+    expect(stats.comparison?.first.blunders).toBe(0)
+    expect(stats.comparison?.latest.blunders).toBe(1)
+    // The undated games still count everywhere else.
+    expect(overview(source)).toMatchObject({ blunders: 4, games: { analysed: 5 } })
+    expect(byLabel(source).total).toBe(4)
+  })
+
+  it('does not let undated games stand in for the first games of the comparison', () => {
+    // 10 undated games with 5 blunders each, then 20 dated games with 1 each.
+    const source = gamesWithBlunders(30, (n) => (n <= 10 ? 5 : 1))
+    source.games = source.games.map((stored, index) => (index < 10 ? { ...stored, playedAt: 0 } : stored))
+    const stats = trend(source)
+    expect(stats).toMatchObject({ games: 20, undatedGames: 10, fullGroups: 2 })
+    expect(stats.comparison?.first.blundersPerGame).toBe(1)
+    expect(stats.comparison?.latest.blundersPerGame).toBe(1)
+  })
+
+  it('claims no comparison when undated games leave fewer than two full groups', () => {
+    const source = gamesWithBlunders(20, fading)
+    source.games[3] = { ...source.games[3], playedAt: 0 }
+    expect(trend(source)).toMatchObject({ games: 19, undatedGames: 1, fullGroups: 1 })
+    expect(trend(source).comparison).toBeUndefined()
   })
 
   it('leaves out games with an unknown side or a failed analysis', () => {

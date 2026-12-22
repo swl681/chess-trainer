@@ -18,8 +18,10 @@ export interface Prepared {
   counts: GameCounts
   /** Every stored game once, in the given order. */
   stored: StoredGame[]
-  /** The analysed games with a known side, oldest first. */
+  /** The analysed games with a known side: the dated ones oldest first, then the undated ones. */
   games: StoredGame[]
+  /** How many of `games` have a known date. They are the first entries of `games`. */
+  datedGames: number
   /** The user's blunders and mistakes in `games`, in the given order. */
   moves: UserMove[]
   /** The user's inaccuracies in `games`. */
@@ -39,7 +41,7 @@ export interface Prepared {
  * - A game id that occurs twice is counted once, the first time. Of two
  *   analyses of one game the last one counts.
  * - Analysed games are ordered by start time, then by id. Games with an
- *   unknown start time (`playedAt` 0) come first.
+ *   unknown start time (see `isDated`) come after all the others.
  */
 export function prepare(source: StatsSource): Prepared {
   const failedByGame = new Map<string, boolean>()
@@ -63,7 +65,13 @@ export function prepare(source: StatsSource): Prepared {
       games.push(game)
     }
   }
-  games.sort((a, b) => a.playedAt - b.playedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  let datedGames = 0
+  for (const game of games) if (isDated(game)) datedGames++
+  games.sort((a, b) => {
+    const aDated = isDated(a)
+    if (aDated !== isDated(b)) return aDated ? -1 : 1
+    return (aDated ? a.playedAt - b.playedAt : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  })
 
   const indexById = new Map<string, number>()
   games.forEach((game, index) => indexById.set(game.id, index))
@@ -79,7 +87,12 @@ export function prepare(source: StatsSource): Prepared {
       moves.push({ mistake, gameIndex, blunder: mistake.severity === 'blunder' })
     }
   }
-  return { counts, stored, games, moves, inaccuracies }
+  return { counts, stored, games, datedGames, moves, inaccuracies }
+}
+
+/** True when the start time of a game is known: `playedAt` is a positive, finite number. */
+export function isDated(game: Pick<StoredGame, 'playedAt'>): boolean {
+  return Number.isFinite(game.playedAt) && game.playedAt > 0
 }
 
 /** `a / b`, and 0 when `b` is 0. */

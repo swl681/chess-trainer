@@ -83,6 +83,28 @@ describe('training', () => {
     expect(training([card('a', { reviews: 1, lapses: 4 })], NOW).successRate).toBe(0)
   })
 
+  it('counts answers and lapses that are not finite numbers as 0', () => {
+    const stats = training(
+      [
+        card('a', { reviews: Number.NaN, lapses: Number.NaN }),
+        card('b', { reviews: Number.POSITIVE_INFINITY, lapses: 1 }),
+        card('c', { reviews: 4, lapses: Number.NaN }),
+        card('d', { reviews: 4, lapses: 2 }),
+      ],
+      NOW,
+    )
+    expect(stats.kinds[0]).toEqual({
+      key: 'find-better-move',
+      label: 'Find a better move',
+      cards: 4,
+      answered: 2,
+      answers: 8,
+      lapses: 3,
+      successRate: 1 - 3 / 8,
+    })
+    expect(stats).toMatchObject({ answers: 8, lapses: 3, successRate: 1 - 3 / 8 })
+  })
+
   it('counts a card of an unknown kind in the totals only', () => {
     const stats = training([card('a', { kind: 'new-kind' as DrillKind, reviews: 2, lapses: 1 })], NOW)
     expect(stats.summary.total).toBe(1)

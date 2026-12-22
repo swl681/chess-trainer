@@ -26,6 +26,9 @@ export const LOW_CLOCK_SECONDS = 30
 /** More than this many seconds on the clock counts as "more than 2 minutes". */
 export const AMPLE_CLOCK_SECONDS = 120
 
+/** Starts the key of every speed row except "Unknown", for example "speed:rapid". */
+export const SPEED_KEY_PREFIX = 'speed:'
+
 const PHASES: readonly GamePhase[] = ['opening', 'middlegame', 'endgame']
 const SPEED_ORDER: readonly string[] = Object.keys(SPEED_NAMES)
 
@@ -258,7 +261,8 @@ export function byClockOf(prepared: Prepared): Breakdown {
  * Games, blunders and mistakes per Lichess speed, with the rates per game.
  * Only speeds with at least one analysed game get a row: the Lichess speeds
  * fastest first, then any other stored speed in alphabetical order, then
- * "Unknown" for games without a speed.
+ * "Unknown" for games without a speed. The key of a speed row is the stored
+ * speed after `SPEED_KEY_PREFIX`, and the key of the "Unknown" row is "unknown".
  */
 export function bySpeed(source: StatsSource): SpeedBreakdown {
   return bySpeedOf(prepare(source))
@@ -267,6 +271,7 @@ export function bySpeed(source: StatsSource): SpeedBreakdown {
 /** See `bySpeed`. */
 export function bySpeedOf(prepared: Prepared): SpeedBreakdown {
   interface SpeedTally extends Tally {
+    speed?: string
     games: number
     /** Position among the rows: the Lichess order, then other speeds, then "Unknown". */
     rank: number
@@ -284,8 +289,9 @@ export function bySpeedOf(prepared: Prepared): SpeedBreakdown {
       if (!tally) {
         const order = SPEED_ORDER.indexOf(game.speed)
         tally = {
-          // A stored speed that happens to be called "unknown" must not share the key of the "Unknown" row.
-          key: game.speed === UNKNOWN_KEY ? `speed-${game.speed}` : game.speed,
+          // Prefixed, so that no stored speed can share the key of the "Unknown" row.
+          key: `${SPEED_KEY_PREFIX}${game.speed}`,
+          speed: game.speed,
           label: speedLabel(game.speed),
           count: 0,
           blunders: 0,
@@ -306,6 +312,7 @@ export function bySpeedOf(prepared: Prepared): SpeedBreakdown {
   const sum = totals(prepared.moves)
   const rows: SpeedRow[] = tallies.map((tally) => ({
     ...toRow(tally, sum.total),
+    ...(tally.speed === undefined ? {} : { speed: tally.speed }),
     games: tally.games,
     blundersPerGame: ratio(tally.blunders, tally.games),
     mistakesOrWorsePerGame: ratio(tally.count, tally.games),
