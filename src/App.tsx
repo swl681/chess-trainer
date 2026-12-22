@@ -1,15 +1,59 @@
 import { useCallback, useEffect, useState } from 'react'
+import { AnalysisPanel } from './components/AnalysisPanel'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
+import { MISTAKES_SHOWN, MistakeList } from './components/MistakeList'
+import type { Engine, FlaggedMove, MistakeLabel } from './lib/analysis/types'
+import { createStockfishEngine } from './lib/engine/stockfishEngine'
 import type { StoredGame } from './lib/game'
 import { isValidUsername } from './lib/lichess'
-import { GameStore, type ImportedRange } from './lib/store'
+import { GameStore, type ImportedRange, type SeverityCounts, type StoredMistake } from './lib/store'
 
-function App() {
+/** Everything the screen shows that comes from storage. */
+interface Stored {
+  games: StoredGame[]
+  total: number
+  analysed: number
+  failed: number
+  mistakes: StoredMistake[]
+  counts: SeverityCounts
+}
+
+const NOTHING_STORED: Stored = {
+  games: [],
+  total: 0,
+  analysed: 0,
+  failed: 0,
+  mistakes: [],
+  counts: { blunder: 0, mistake: 0, inaccuracy: 0 },
+}
+
+async function load(db: GameStore): Promise<Stored> {
+  const [games, total, analysed, failed, mistakes, counts] = await Promise.all([
+    db.listGames(SHOWN),
+    db.countGames(),
+    db.countAnalysedGames(),
+    db.countFailedAnalyses(),
+    db.listMistakes(MISTAKES_SHOWN),
+    db.countMistakesBySeverity(),
+  ])
+  return { games, total, analysed, failed, mistakes, counts }
+}
+
+const startStockfish = () => createStockfishEngine()
+
+interface Props {
+  /** Starts the engine used for analysis. Stockfish in a Web Worker by default. */
+  createEngine?: () => Promise<Engine>
+  /** Labels each flagged move, when a classifier is available. */
+  classify?: (flagged: FlaggedMove) => MistakeLabel[]
+}
+
+function App({ createEngine = startStockfish, classify }: Props) {
   const [store, setStore] = useState<GameStore | null>(null)
   const [storeError, setStoreError] = useState(false)
-  const [games, setGames] = useState<StoredGame[]>([])
-  const [total, setTotal] = useState(0)
+  const [stored, setStored] = useState<Stored>(NOTHING_STORED)
+  const { games, total } = stored
   const [username, setUsername] = useState('')
   const [range, setRange] = useState<ImportedRange | null>(null)
 
@@ -19,15 +63,10 @@ function App() {
     GameStore.open()
       .then(async (db) => {
         opened = db
-        const [saved, stored, count] = await Promise.all([
-          db.getSetting('username'),
-          db.listGames(SHOWN),
-          db.countGames(),
-        ])
+        const [saved, found] = await Promise.all([db.getSetting('username'), load(db)])
         if (cancelled) return db.close()
         setUsername(saved ?? '')
-        setGames(stored)
-        setTotal(count)
+        setStored(found)
         setStore(db)
       })
       .catch(() => {
@@ -41,11 +80,8 @@ function App() {
 
   const refresh = useCallback(() => {
     if (!store) return
-    Promise.all([store.listGames(SHOWN), store.countGames()])
-      .then(([stored, count]) => {
-        setGames(stored)
-        setTotal(count)
-      })
+    load(store)
+      .then(setStored)
       .catch(() => setStoreError(true))
   }, [store])
 
@@ -87,6 +123,16 @@ function App() {
             range={range}
             onChange={refresh}
           />
+          <AnalysisPanel
+            store={store}
+            total={total}
+            analysed={stored.analysed}
+            failed={stored.failed}
+            createEngine={createEngine}
+            classify={classify}
+            onChange={refresh}
+          />
+          <MistakeList mistakes={stored.mistakes} counts={stored.counts} analysed={stored.analysed} />
           <GameList games={games} total={total} />
         </>
       )}

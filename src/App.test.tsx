@@ -3,6 +3,7 @@ import { IDBFactory } from 'fake-indexeddb'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
+import { fakeEngine, hangingEngine, scholarsMateScript } from './lib/__fixtures__/engine'
 import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
 
 beforeEach(() => {
@@ -76,4 +77,150 @@ it('imports an uploaded PGN file', async () => {
 
   expect(await screen.findByText('Added 1 game.')).toBeInTheDocument()
   expect(within(await screen.findByRole('table')).getAllByRole('row')[1]).toHaveTextContent('A vs B')
+})
+
+const SCHOLARS_MATE_PGN = `[White "Opponent"]
+[Black "TestUser"]
+[UTCDate "2024.03.05"]
+[Result "1-0"]
+
+1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0`
+
+async function uploadPgn(text: string, username = '') {
+  fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: username } })
+  const file = new File([text], 'games.pgn', { type: 'application/x-chess-pgn' })
+  fireEvent.change(screen.getByLabelText('Or upload PGN files'), { target: { files: [file] } })
+  await screen.findByText(/^Added \d+ games?\.$/)
+  // The Start button works once the screen has counted the new games.
+  await screen.findByText(/^0 of \d+ games? analysed\.$/)
+}
+
+function panel(name: string) {
+  return within(screen.getByRole('region', { name }))
+}
+
+it('has nothing to analyse before games are imported', async () => {
+  const createEngine = vi.fn()
+  render(<App createEngine={createEngine} />)
+
+  expect(await screen.findByText('No games to analyse yet.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Start analysis' })).toBeDisabled()
+  expect(screen.getByText('Analyse your games to see your mistakes here.')).toBeInTheDocument()
+  expect(createEngine).not.toHaveBeenCalled()
+})
+
+it('analyses the imported games and lists the mistakes', async () => {
+  const engine = fakeEngine(scholarsMateScript)
+  const createEngine = vi.fn(async () => engine)
+  render(<App createEngine={createEngine} />)
+  await uploadPgn(SCHOLARS_MATE_PGN, 'TestUser')
+
+  // Nothing starts the engine until the user asks for the analysis.
+  expect(createEngine).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+
+  expect(await screen.findByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
+  expect(await screen.findByText('1 of 1 game analysed. Nothing left to do.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Start analysis' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+  expect(engine.disposed).toBe(true)
+
+  const mistakes = panel('Your mistakes')
+  const counts = within(mistakes.getByRole('list', { name: 'Mistakes by severity' })).getAllByRole('listitem')
+  expect(counts.map((item) => item.textContent)).toEqual(['1 blunder', '0 mistakes', '0 inaccuracies'])
+  const rows = within(mistakes.getByRole('table')).getAllByRole('row')
+  expect(rows).toHaveLength(2)
+  expect(within(rows[0]).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+    'Date',
+    'Move',
+    'Best move',
+    'Severity',
+  ])
+  expect(within(rows[1]).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
+    new Date(Date.UTC(2024, 2, 5)).toLocaleDateString(),
+    '3... Nf6',
+    'g6',
+    'Blunder',
+  ])
+})
+
+it('lists the mistakes of both sides when the user colour is unknown, with their labels', async () => {
+  const script = (fen: string) =>
+    // After 2. Qh5 the script calls White clearly worse, so that move is flagged too.
+    fen.startsWith('rnbqkbnr/pppp1ppp/8/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR b')
+      ? { cp: -300, best: 'b8c6' }
+      : scholarsMateScript(fen)
+  render(
+    <App
+      createEngine={async () => fakeEngine(script)}
+      classify={(flagged) => (flagged.allowedMate ? ['allowed-mate', 'missed-threat'] : [])}
+    />,
+  )
+  await uploadPgn(SCHOLARS_MATE_PGN)
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  await screen.findByText('Analysis finished. 1 game analysed.')
+
+  const rows = within(await panel('Your mistakes').findByRole('table')).getAllByRole('row')
+  const cells = rows.map((row) => Array.from(row.children, (cell) => cell.textContent).slice(1))
+  expect(cells).toEqual([
+    ['Move', 'Best move', 'Severity', 'Type'],
+    ['3... Nf6', 'g6', 'Blunder', 'Allowed mate, Missed threat'],
+    ['2. Qh5', '', 'Blunder', ''],
+  ])
+})
+
+it('shows progress while analysing and stops on request', async () => {
+  const engine = hangingEngine()
+  render(<App createEngine={async () => engine} />)
+  await uploadPgn(SCHOLARS_MATE_PGN)
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+
+  const analysis = panel('Analyse games')
+  expect(await analysis.findByText('Analysing game 1 of 1.')).toBeInTheDocument()
+  expect(analysis.getByRole('status')).toHaveTextContent('Analysing game 1 of 1.')
+  expect(analysis.getByRole('progressbar', { name: 'Analysis progress' })).toHaveAttribute('max', '1')
+  expect(analysis.getByRole('button', { name: 'Start analysis' })).toBeDisabled()
+
+  fireEvent.click(analysis.getByRole('button', { name: 'Stop' }))
+  expect(await analysis.findByText('Analysis stopped. 0 games analysed. Start again to continue.')).toBeInTheDocument()
+  expect(engine.disposed).toBe(true)
+  expect(analysis.getByText('0 of 1 game analysed.')).toBeInTheDocument()
+  expect(analysis.getByRole('button', { name: 'Start analysis' })).toBeEnabled()
+})
+
+it('shows a message when the engine fails, and can be started again', async () => {
+  const createEngine = vi
+    .fn(async () => fakeEngine(scholarsMateScript))
+    .mockRejectedValueOnce(new Error('Engine did not start in time'))
+    .mockRejectedValueOnce(new Error('Engine did not start in time'))
+  render(<App createEngine={createEngine} />)
+  await uploadPgn(SCHOLARS_MATE_PGN)
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'The chess engine stopped working, so the analysis was paused. The games analysed so far are saved. Start again to continue.',
+  )
+  expect(screen.getByText('0 of 1 game analysed.')).toBeInTheDocument()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  expect(await screen.findByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('says when a game could not be read', async () => {
+  // Stored directly, because the importer would not let a broken game in.
+  const { GameStore } = await import('./lib/store')
+  const db = await GameStore.open()
+  await db.addGames([
+    { id: 'broken', source: 'pgn', white: { name: 'A' }, black: { name: 'B' }, result: '*', playedAt: 5, moves: 'e4 Qh7' },
+  ])
+  db.close()
+  render(<App createEngine={async () => fakeEngine()} />)
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Start analysis' }))
+  expect(await screen.findByText('Analysis finished. 0 games analysed.')).toBeInTheDocument()
+  expect(
+    await screen.findByText('1 of 1 game analysed. Nothing left to do. 1 game could not be read and was skipped.'),
+  ).toBeInTheDocument()
+  expect(screen.getByText('No mistakes found in the games analysed so far.')).toBeInTheDocument()
 })
