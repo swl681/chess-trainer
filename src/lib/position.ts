@@ -15,10 +15,7 @@ export interface PlayedMove {
   color: 'w' | 'b'
 }
 
-/** Replays a PGN and returns every position with the move played from it. */
-export function movesFromPgn(pgn: string): PlayedMove[] {
-  const game = new Chess()
-  game.loadPgn(pgn)
+function toPlayedMoves(game: Chess): PlayedMove[] {
   return game.history({ verbose: true }).map((move, ply) => ({
     ply,
     fenBefore: move.before,
@@ -27,4 +24,29 @@ export function movesFromPgn(pgn: string): PlayedMove[] {
     uci: move.from + move.to + (move.promotion ?? ''),
     color: move.color,
   }))
+}
+
+/** Replays a PGN and returns every position with the move played from it. */
+export function movesFromPgn(pgn: string): PlayedMove[] {
+  const game = new Chess()
+  game.loadPgn(pgn)
+  return toPlayedMoves(game)
+}
+
+/**
+ * Replays moves in standard algebraic notation, separated by spaces, from the
+ * standard starting position. This is the format of `StoredGame.moves`.
+ * Throws when a move is illegal or cannot be read.
+ */
+export function movesFromSan(moves: string): PlayedMove[] {
+  const game = new Chess()
+  const sans = moves.split(/\s+/).filter((san) => san !== '')
+  sans.forEach((san, ply) => {
+    try {
+      game.move(san, { strict: true })
+    } catch {
+      throw new Error(`Illegal move "${san}" at ply ${ply}`)
+    }
+  })
+  return toPlayedMoves(game)
 }
