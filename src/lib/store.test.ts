@@ -2,10 +2,12 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { openDB } from 'idb'
+import { openDB, type IDBPDatabase } from 'idb'
 import type { FlaggedMove, GameAnalysis, Severity } from './analysis/types'
 import type { StoredGame } from './game'
 import { GameStore, type LabelledMistake } from './store'
+import { newCard, pickSession } from './training/scheduler'
+import type { DrillKind, ReviewCard } from './training/types'
 
 function game(id: string, playedAt: number, importedFor?: string): StoredGame {
   const stored: StoredGame = {
@@ -41,6 +43,41 @@ function mistake(ply: number, severity: Severity = 'blunder', labels: LabelledMi
     allowedMate: false,
   }
   return { ...flagged, labels }
+}
+
+function card(gameId: string, ply: number, dueAt = 0, kind: DrillKind = 'find-better-move'): ReviewCard {
+  return {
+    id: `${kind}:${gameId}:${ply}`,
+    kind,
+    gameId,
+    ply,
+    dueAt,
+    intervalDays: 3,
+    ease: 2.3,
+    streak: 2,
+    lapses: 1,
+    reviews: 4,
+    createdAt: 1,
+    lastReviewedAt: 2,
+  }
+}
+
+/** Creates the stores of version 1 of the app. */
+function createVersion1(database: IDBPDatabase): void {
+  const games = database.createObjectStore('games', { keyPath: 'id' })
+  games.createIndex('playedAt', 'playedAt')
+  games.createIndex('importedFor', ['importedFor', 'playedAt'])
+  database.createObjectStore('settings')
+}
+
+/** Adds the stores that version 2 of the app added. */
+function createVersion2(database: IDBPDatabase): void {
+  const analyses = database.createObjectStore('analyses', { keyPath: 'gameId' })
+  analyses.createIndex('error', 'error')
+  const mistakes = database.createObjectStore('mistakes', { keyPath: 'id' })
+  mistakes.createIndex('game', ['gameId', 'ply'])
+  mistakes.createIndex('newest', ['playedAt', 'gameId', 'ply'])
+  mistakes.createIndex('severity', 'severity')
 }
 
 let store: GameStore
@@ -158,8 +195,8 @@ describe('GameStore upgrade from version 1', () => {
   })
 
   it('closes when a later version of the app upgrades the database in another tab', async () => {
-    const later = await openDB('chess-trainer', 3)
-    expect(later.version).toBe(3)
+    const later = await openDB('chess-trainer', 4)
+    expect(later.version).toBe(4)
     later.close()
     await expect(store.countGames()).rejects.toThrow()
   })
@@ -459,3 +496,475 @@ describe('GameStore analyses', () => {
     expect(await store.getSetting('x')).toBeUndefined()
   })
 })
+
+describe('GameStore upgrade to version 3', () => {
+  beforeEach(() => {
+    store.close()
+    globalThis.indexedDB = new IDBFactory()
+  })
+
+  it('upgrades a version 1 database that holds data, in one step', async () => {
+    const old = await openDB('chess-trainer', 1, { upgrade: createVersion1 })
+    await old.put('games', game('a', 100, 'testuser'))
+    await old.put('games', game('b', 200, 'testuser'))
+    await old.put('settings', 'TestUser', 'username')
+    expect([...old.objectStoreNames]).toEqual(['games', 'settings'])
+    old.close()
+
+    const upgraded = await GameStore.open()
+    expect(await upgraded.listGames()).toEqual([game('b', 200, 'testuser'), game('a', 100, 'testuser')])
+    expect(await upgraded.importedRange('testuser')).toEqual({ count: 2, newest: 200, oldest: 100 })
+    expect(await upgraded.getSetting('username')).toBe('TestUser')
+
+    // The stores of version 2 and of version 3 are both there and work.
+    await upgraded.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    expect(await upgraded.listGameMistakes('a')).toHaveLength(1)
+    expect(await upgraded.countCards()).toBe(0)
+    await upgraded.putCards([card('a', 1, 50), card('b', 3, 10)])
+    expect((await upgraded.listDueCards(60)).map((c) => c.id)).toEqual(['find-better-move:b:3', 'find-better-move:a:1'])
+    expect(await upgraded.deleteCardsForGame('a')).toBe(1)
+    upgraded.close()
+
+    const raw = await openDB('chess-trainer')
+    expect(raw.version).toBe(3)
+    expect([...raw.objectStoreNames]).toEqual(['analyses', 'cards', 'games', 'mistakes', 'settings'])
+    raw.close()
+  })
+
+  it('upgrades a version 2 database that holds data and keeps all of it', async () => {
+    const old = await openDB('chess-trainer', 2, {
+      upgrade(database) {
+        createVersion1(database)
+        createVersion2(database)
+      },
+    })
+    await old.put('games', game('a', 100, 'testuser'))
+    await old.put('games', game('b', 200, 'testuser'))
+    await old.put('games', game('c', 300))
+    await old.put('settings', 'TestUser', 'username')
+    await old.put('analyses', analysis('a'))
+    await old.put('analyses', { ...analysis('b'), evals: [], error: 'Illegal move' })
+    const first = { ...mistake(3, 'mistake', ['hung-piece']), id: 'a:3', gameId: 'a', playedAt: 100, phase: 'opening' }
+    const second = { ...mistake(9), id: 'a:9', gameId: 'a', playedAt: 100 }
+    await old.put('mistakes', first)
+    await old.put('mistakes', second)
+    expect([...old.objectStoreNames]).toEqual(['analyses', 'games', 'mistakes', 'settings'])
+    old.close()
+
+    const upgraded = await GameStore.open()
+    expect(await upgraded.listGames()).toEqual([game('c', 300), game('b', 200, 'testuser'), game('a', 100, 'testuser')])
+    expect(await upgraded.getSetting('username')).toBe('TestUser')
+    expect(await upgraded.getAnalysis('a')).toEqual(analysis('a'))
+    expect(await upgraded.countAnalysedGames()).toBe(2)
+    expect(await upgraded.countFailedAnalyses()).toBe(1)
+    expect((await upgraded.listUnanalysedGames()).map((g) => g.id)).toEqual(['c'])
+    expect(await upgraded.listGameMistakes('a')).toEqual([first, second])
+    expect((await upgraded.listMistakes()).map((m) => m.id)).toEqual(['a:9', 'a:3'])
+    expect(await upgraded.countMistakesBySeverity()).toEqual({ blunder: 1, mistake: 1, inaccuracy: 0 })
+
+    // The new store is empty and works, with both of its indexes.
+    expect(await upgraded.listCards()).toEqual([])
+    await upgraded.putCards([card('a', 9, 50), card('a', 3, 10), card('b', 1, 99)])
+    expect((await upgraded.listDueCards(60)).map((c) => c.id)).toEqual(['find-better-move:a:3', 'find-better-move:a:9'])
+    // Re-analysis after the upgrade tidies the cards of the old mistakes.
+    await upgraded.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(9)])
+    expect((await upgraded.listCards()).map((c) => c.id)).toEqual(['find-better-move:a:9', 'find-better-move:b:1'])
+    upgraded.close()
+
+    // Opening again does not run the upgrade a second time.
+    const again = await GameStore.open()
+    expect(await again.countGames()).toBe(3)
+    expect(await again.countCards()).toBe(2)
+    expect(await again.listMistakes()).toHaveLength(1)
+    again.close()
+
+    const raw = await openDB('chess-trainer')
+    expect(raw.version).toBe(3)
+    const cards = raw.transaction('cards').store
+    expect(cards.keyPath).toBe('id')
+    expect([...cards.indexNames]).toEqual(['due', 'game'])
+    expect(cards.index('due').keyPath).toBe('dueAt')
+    expect(cards.index('game').keyPath).toEqual(['gameId', 'ply'])
+    raw.close()
+  })
+})
+
+describe('GameStore cards', () => {
+  const ids = (cards: ReviewCard[]) => cards.map((c) => c.id)
+
+  it('stores cards and reads them back', async () => {
+    expect(await store.countCards()).toBe(0)
+    expect(await store.listCards()).toEqual([])
+    expect(await store.getCard('find-better-move:a:1')).toBeUndefined()
+
+    await store.putCards([card('b', 2, 20), card('a', 1, 10, 'spot-threat'), card('a', 1, 10)])
+
+    expect(await store.countCards()).toBe(3)
+    expect(await store.getCard('spot-threat:a:1')).toEqual(card('a', 1, 10, 'spot-threat'))
+    // In the order of their ids.
+    expect(await store.listCards()).toEqual([card('a', 1, 10), card('b', 2, 20), card('a', 1, 10, 'spot-threat')])
+    await store.putCards([])
+    expect(await store.countCards()).toBe(3)
+  })
+
+  it('replaces a card that is stored under the same id', async () => {
+    await store.putCards([card('a', 1, 10), card('a', 2, 10)])
+    const reviewed = { ...card('a', 1, 500), streak: 3, reviews: 5 }
+    await store.putCards([reviewed])
+
+    expect(await store.countCards()).toBe(2)
+    expect(await store.getCard(reviewed.id)).toEqual(reviewed)
+    // The index follows the new due time.
+    expect(ids(await store.listDueCards(100))).toEqual(['find-better-move:a:2'])
+    expect(ids(await store.listDueCards(500))).toEqual(['find-better-move:a:2', 'find-better-move:a:1'])
+  })
+
+  it('stores a card without a last review, as made for a new drill', async () => {
+    const { lastReviewedAt: _never, ...fresh } = card('a', 1, 10)
+    await store.putCards([fresh])
+    expect(await store.getCard(fresh.id)).toEqual(fresh)
+  })
+
+  it('saves none of a batch of cards when one cannot be stored', async () => {
+    await store.putCards([card('a', 1, 10)])
+    const broken = { ...card('a', 3, 10), id: undefined } as unknown as ReviewCard
+    await expect(store.putCards([{ ...card('a', 1, 999), streak: 9 }, card('a', 2, 10), broken])).rejects.toThrow()
+    expect(await store.listCards()).toEqual([card('a', 1, 10)])
+  })
+
+  it('lists the cards that are due, the longest overdue first', async () => {
+    await store.putCards([
+      card('a', 1, 300),
+      card('z', 1, 100),
+      card('b', 1, 200),
+      card('c', 1, 301),
+      card('d', 1, -50),
+      card('e', 1, 1e15),
+    ])
+
+    expect(ids(await store.listDueCards(300))).toEqual([
+      'find-better-move:d:1',
+      'find-better-move:z:1',
+      'find-better-move:b:1',
+      'find-better-move:a:1',
+    ])
+    // A card due exactly now is due, one due a millisecond later is not.
+    expect(ids(await store.listDueCards(299))).not.toContain('find-better-move:a:1')
+    expect(ids(await store.listDueCards(301))).toContain('find-better-move:c:1')
+    expect(await store.listDueCards(-51)).toEqual([])
+    expect(await store.listDueCards(Infinity)).toHaveLength(6)
+  })
+
+  it('lists cards due at the same moment in the order of their ids', async () => {
+    await store.putCards([
+      card('b', 1, 100, 'spot-threat'),
+      card('b', 1, 100),
+      card('a', 7, 100, 'safe-or-blunder'),
+      card('a', 7, 100),
+      card('c', 1, 99, 'spot-threat'),
+    ])
+    expect(ids(await store.listDueCards(100))).toEqual([
+      'spot-threat:c:1',
+      'find-better-move:a:7',
+      'find-better-move:b:1',
+      'safe-or-blunder:a:7',
+      'spot-threat:b:1',
+    ])
+  })
+
+  it('gives a session its overdue card even when many new cards are due longer', async () => {
+    const day = 86_400_000
+    const now = 100 * day
+    // Twenty drills that were never practised: due since they were created.
+    const fresh = Array.from({ length: 20 }, (_, i) => newCard({ id: `find-better-move:n:${i}`, kind: 'find-better-move', gameId: 'n', ply: i }, day))
+    // One practised card that fell due yesterday.
+    const reviewed: ReviewCard = { ...card('r', 1, now - day), lastReviewedAt: now - 4 * day }
+    await store.putCards([...fresh, reviewed])
+
+    const due = await store.listDueCards(now)
+    expect(due).toHaveLength(21)
+    const session = pickSession(due, now, { size: 10, newLimit: 3 })
+    expect(session.map((c) => c.id)).toEqual([
+      reviewed.id,
+      'find-better-move:n:0',
+      'find-better-move:n:1',
+      'find-better-move:n:2',
+    ])
+  })
+
+  it('refuses a card that the indexes could not hold, and stores none of the batch', async () => {
+    await store.putCards([card('a', 1, 10)])
+    const bad: Partial<ReviewCard>[] = [
+      { ply: Number.NaN },
+      { ply: undefined },
+      { ply: Infinity },
+      { ply: '3' as unknown as number },
+      { dueAt: Number.NaN },
+      { dueAt: undefined },
+      { dueAt: -Infinity },
+      { dueAt: null as unknown as number },
+    ]
+    for (const fields of bad) {
+      const broken = { ...card('a', 3, 10), ...fields } as ReviewCard
+      await expect(store.putCards([card('a', 2, 10), broken])).rejects.toThrow('not a finite number')
+    }
+    expect(await store.listCards()).toEqual([card('a', 1, 10)])
+  })
+
+  it('deletes none of the cards of a game when one cannot be deleted', async () => {
+    await store.putCards([card('a', 1), card('a', 2), card('a', 3), card('b', 1)])
+
+    await expect(failOnSecondCardDelete(() => store.deleteCardsForGame('a'))).rejects.toThrow('disk is full')
+
+    expect(await store.listCards()).toEqual([card('a', 1), card('a', 2), card('a', 3), card('b', 1)])
+    expect(await store.deleteCardsForGame('a')).toBe(3)
+    expect(await store.countCards()).toBe(1)
+  })
+
+  it('deletes the cards of one game and no others', async () => {
+    await store.putCards([
+      card('a', 1),
+      card('a', 1, 0, 'spot-threat'),
+      card('a', 30, 0, 'safe-or-blunder'),
+      card('a:1', 2),
+      card('b', 1),
+      card('', 1),
+    ])
+
+    expect(await store.deleteCardsForGame('a')).toBe(3)
+    expect(ids(await store.listCards())).toEqual(['find-better-move::1', 'find-better-move:a:1:2', 'find-better-move:b:1'])
+    expect(await store.deleteCardsForGame('a')).toBe(0)
+    expect(await store.deleteCardsForGame('nope')).toBe(0)
+    expect(await store.countCards()).toBe(3)
+  })
+
+  it('keeps cards after the database is reopened', async () => {
+    await store.putCards([card('a', 1, 10)])
+    store.close()
+    const reopened = await GameStore.open()
+    expect(await reopened.listCards()).toEqual([card('a', 1, 10)])
+    reopened.close()
+  })
+})
+
+describe('GameStore cards and their source', () => {
+  const ids = (cards: ReviewCard[]) => cards.map((c) => c.id)
+
+  beforeEach(async () => {
+    await store.addGames([game('a', 100), game('b', 200)])
+  })
+
+  it('keeps the cards of moves that are still mistakes when a game is analysed again', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5), mistake(9)])
+    await store.saveAnalysis(analysis('b'), 200, [mistake(5)])
+    await store.putCards([
+      card('a', 1),
+      card('a', 5),
+      card('a', 5, 0, 'spot-threat'),
+      card('a', 9, 0, 'safe-or-blunder'),
+      card('b', 5),
+      card('b', 7),
+    ])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(5, 'inaccuracy'), mistake(7)])
+
+    // Ply 5 is still a mistake: both of its cards keep their progress.
+    // Plies 1 and 9 are not mistakes any more. The other game is untouched.
+    expect(await store.listCards()).toEqual([
+      card('a', 5),
+      card('b', 5),
+      card('b', 7),
+      card('a', 5, 0, 'spot-threat'),
+    ])
+  })
+
+  it('deletes the card of a move that is a mistake only since the new analysis', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    // A drill on a move that was fine: the answer it taught has changed.
+    await store.putCards([card('a', 1, 0, 'safe-or-blunder'), card('a', 4, 0, 'safe-or-blunder')])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(1), mistake(4)])
+
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:1'])
+  })
+
+  it('keeps both kinds of card when the same analysis is saved again', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    const cards = [
+      // On mistakes.
+      card('a', 1),
+      card('a', 5, 0, 'spot-threat'),
+      card('a', 5, 0, 'safe-or-blunder'),
+      // On a move that was fine, practised for a while.
+      { ...card('a', 8, 0, 'safe-or-blunder'), reviews: 5, intervalDays: 30 },
+    ]
+    await store.putCards(cards)
+
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(5), mistake(1)])
+
+    expect(await store.listCards()).toEqual([cards[0], cards[2], cards[3], cards[1]])
+  })
+
+  it('deletes the card of a safe move that becomes a mistake', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    await store.putCards([card('a', 8, 0, 'safe-or-blunder'), card('a', 10, 0, 'safe-or-blunder')])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(1), mistake(8)])
+
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:10'])
+  })
+
+  it('deletes every card of a mistake that stops being one', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    await store.putCards([
+      card('a', 1),
+      card('a', 5),
+      card('a', 5, 0, 'spot-threat'),
+      // It taught that the move was a blunder, which is no longer so.
+      card('a', 5, 0, 'safe-or-blunder'),
+    ])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(1)])
+
+    expect(ids(await store.listCards())).toEqual(['find-better-move:a:1'])
+  })
+
+  it('deletes a card of another kind that sits on a move that is not a mistake', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    await store.putCards([card('a', 8), card('a', 8, 0, 'spot-threat'), card('a', 8, 0, 'safe-or-blunder')])
+
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:8'])
+  })
+
+  it('applies the same rule to a first analysis and to one saved with an error', async () => {
+    await store.putCards([card('a', 3), card('a', 3, 0, 'safe-or-blunder'), card('a', 8, 0, 'safe-or-blunder')])
+    // No analysis before: ply 3 becomes a mistake, ply 8 stays fine.
+    await store.saveAnalysis(analysis('a'), 100, [mistake(3)])
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:8'])
+
+    await store.putCards([card('a', 3)])
+    await store.saveAnalysis({ ...analysis('a'), evals: [], error: 'Illegal move' }, 100, [])
+    expect(ids(await store.listCards())).toEqual(['safe-or-blunder:a:8'])
+  })
+
+  it('deletes all cards of a game whose new analysis has no mistakes or failed', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(3)])
+    await store.saveAnalysis(analysis('b'), 200, [mistake(1)])
+    await store.putCards([card('a', 1), card('a', 3), card('b', 1)])
+
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [])
+    expect(ids(await store.listCards())).toEqual(['find-better-move:b:1'])
+
+    await store.saveAnalysis({ ...analysis('b'), evals: [], error: 'Illegal move' }, 200, [])
+    expect(await store.countCards()).toBe(0)
+  })
+
+  it('does not mix up the cards of games whose ids start the same way', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1)])
+    await store.saveAnalysis(analysis('a:1'), 100, [mistake(1)])
+    await store.putCards([card('a', 1), card('a:1', 1)])
+
+    await store.saveAnalysis(analysis('a'), 100, [])
+
+    expect(ids(await store.listCards())).toEqual(['find-better-move:a:1:1'])
+  })
+
+  it('keeps the same card through several analyses of the same mistake', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(5)])
+    await store.putCards([card('a', 5, 777)])
+    for (let i = 2; i < 5; i++) await store.saveAnalysis({ ...analysis('a'), analysedAt: i }, 100, [mistake(5)])
+    expect(await store.listCards()).toEqual([card('a', 5, 777)])
+  })
+
+  it('leaves the cards as they were when the new analysis cannot be stored', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5)])
+    await store.putCards([card('a', 1), card('a', 5)])
+
+    const unstorable = { ...mistake(7), evalAfter: { cp: 0, toJSON: () => 0 } } as unknown as LabelledMistake
+    await expect(store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [mistake(5), unstorable])).rejects.toThrow()
+
+    expect(await store.listCards()).toEqual([card('a', 1), card('a', 5)])
+    expect((await store.listGameMistakes('a')).map((m) => m.ply)).toEqual([1, 5])
+  })
+
+  it('restores a card that was already deleted when a later step of the analysis fails', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(5), mistake(9)])
+    await store.putCards([card('a', 1), card('a', 5), card('a', 9)])
+
+    const second = { ...analysis('a'), analysedAt: 2 }
+    await expect(failOnSecondCardDelete(() => store.saveAnalysis(second, 100, [mistake(5)]))).rejects.toThrow('disk is full')
+
+    expect(await store.listCards()).toEqual([card('a', 1), card('a', 5), card('a', 9)])
+    expect(await store.getAnalysis('a')).toEqual(analysis('a'))
+    expect((await store.listGameMistakes('a')).map((m) => m.ply)).toEqual([1, 5, 9])
+    // Without the error the same call goes through.
+    await store.saveAnalysis(second, 100, [mistake(5)])
+    expect(await store.listCards()).toEqual([card('a', 5)])
+  })
+
+  it('restores a card that was already deleted when replacing a game fails', async () => {
+    const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn' }
+    await store.addGames([pgnCopy])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1), mistake(4)])
+    await store.putCards([card('p', 1), card('p', 4)])
+
+    await expect(failOnSecondCardDelete(() => store.addGames([game('p', 400, 'testuser')]))).rejects.toThrow('disk is full')
+
+    expect(await store.listCards()).toEqual([card('p', 1), card('p', 4)])
+    expect(await store.getGame('p')).toEqual(pgnCopy)
+    expect(await store.getAnalysis('p')).toEqual(analysis('p'))
+    expect((await store.listGameMistakes('p')).map((m) => m.ply)).toEqual([1, 4])
+  })
+
+  it('drops the cards of a PGN copy that a Lichess copy replaces', async () => {
+    const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn' }
+    await store.addGames([pgnCopy])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1), mistake(4)])
+    await store.saveAnalysis(analysis('a'), 100, [mistake(2)])
+    await store.putCards([card('p', 1), card('p', 4, 0, 'spot-threat'), card('a', 2), card('b', 3)])
+
+    expect(await store.addGames([game('p', 400, 'testuser'), game('a', 100), game('c', 300)])).toEqual({
+      added: 1,
+      duplicates: 2,
+    })
+
+    // A duplicate that replaced nothing keeps its cards, and so does a game that was not in the batch.
+    expect(ids(await store.listCards())).toEqual(['find-better-move:a:2', 'find-better-move:b:3'])
+  })
+
+  it('keeps the cards when the batch that would replace the game is not saved', async () => {
+    const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn' }
+    await store.addGames([pgnCopy])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1)])
+    await store.putCards([card('p', 1), card('p', 1, 0, 'spot-threat')])
+
+    const broken = { ...game('x', 500) } as unknown as StoredGame
+    Object.defineProperty(broken, 'id', { value: undefined, enumerable: true })
+    await expect(store.addGames([game('p', 400, 'testuser'), broken])).rejects.toThrow()
+
+    expect(await store.listCards()).toEqual([card('p', 1), card('p', 1, 0, 'spot-threat')])
+    expect((await store.listGames(1))[0]).toEqual(pgnCopy)
+  })
+})
+
+/**
+ * Runs `action` with a storage error on the second card that is deleted. The
+ * first card is really deleted before that, inside the same transaction.
+ */
+async function failOnSecondCardDelete<T>(action: () => Promise<T>): Promise<T> {
+  const original = IDBObjectStore.prototype.delete
+  let deleted = 0
+  IDBObjectStore.prototype.delete = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+    if (this.name === 'cards' && ++deleted === 2) throw new DOMException('The disk is full', 'QuotaExceededError')
+    return original.call(this, key)
+  }
+  try {
+    return await action()
+  } finally {
+    IDBObjectStore.prototype.delete = original
+    expect(deleted).toBeGreaterThanOrEqual(2)
+  }
+}
