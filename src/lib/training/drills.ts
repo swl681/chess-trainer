@@ -1,0 +1,573 @@
+/**
+ * Builds drills from the user's own analysed games. Everything here is pure
+ * and synchronous: no engine, no storage, no randomness. The same input
+ * always gives the same drills in the same order.
+ *
+ * Drills are only built for the user's own moves. A game whose
+ * `userColor` is unknown gives no drills, and so does a game whose moves
+ * cannot be replayed. A mistake that does not match the game (wrong colour,
+ * wrong ply, a move or position that differs from the game) is skipped, and
+ * so is any drill that `validateDrill` rejects.
+ */
+import { Chess, type Move, type PieceSymbol, type Square } from 'chess.js'
+import type { GameAnalysis, PositionEval } from '../analysis/types'
+import { forcedMateFor, winChance } from '../analysis/winChance'
+import { MIN_MATERIAL } from '../classify'
+import { PIECE_VALUE, afterPass, matesInOne, seeMove, tryMove, winningCaptures } from '../classify/board'
+import type { StoredGame } from '../game'
+import { movesFromSan, type PlayedMove } from '../position'
+import type { LabelledMistake } from '../store'
+import type {
+  BoardColor,
+  Drill,
+  DrillKind,
+  FindBetterMoveDrill,
+  SafeOrBlunderDrill,
+  SpotThreatDrill,
+  Uci,
+} from './types'
+
+type Side = 'w' | 'b'
+
+/** The stored fields of a mistake that the drill builders read. */
+export type DrillMistake = LabelledMistake
+
+export interface SafeOrBlunderOptions {
+  /**
+   * The largest loss of winning chance, from 0 to 1, that a move may have and
+   * still be offered as a safe move. Default 0.02, well under the 0.05 at
+   * which a move is flagged as an inaccuracy.
+   */
+  safeMaxLoss?: number
+  /**
+   * Safe moves to add for each blunder case, when the game has enough.
+   * Default 1. Rounded down to a whole number. A negative number counts as 0
+   * and a value that is not a finite number counts as the default.
+   */
+  safePerBlunder?: number
+}
+
+/** Default for `SafeOrBlunderOptions.safeMaxLoss`. */
+export const SAFE_MAX_LOSS = 0.02
+
+/**
+ * Beyond this many centipawns for either side the winning chance curve is
+ * flat, so a safe move is also checked for its raw centipawn drop.
+ */
+export const LOPSIDED_CP = 600
+
+/** The largest centipawn drop a safe move may have in a lopsided position. */
+export const SAFE_MAX_CP_DROP = 100
+
+const UCI_PATTERN = /^[a-h][1-8][a-h][1-8][qrbn]?$/
+
+const SIDE_OF: Record<BoardColor, Side> = { white: 'w', black: 'b' }
+
+function other(side: Side): Side {
+  return side === 'w' ? 'b' : 'w'
+}
+
+/** The UCI notation of a chess.js move. */
+function uciOf(move: Move): Uci {
+  return move.from + move.to + (move.promotion ?? '')
+}
+
+/** Loads a FEN, or returns undefined when chess.js does not accept it. */
+function load(fen: string): Chess | undefined {
+  try {
+    return new Chess(fen)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Finds the legal move a UCI string stands for, without changing the
+ * position. Returns undefined when the string is not a legal move. A pawn
+ * move to the last rank needs its promotion piece.
+ */
+export function legalMove(chess: Chess, uci: string | undefined): Move | undefined {
+  if (!uci || !UCI_PATTERN.test(uci)) return undefined
+  const move = tryMove(chess, {
+    from: uci.slice(0, 2) as Square,
+    to: uci.slice(2, 4) as Square,
+    promotion: (uci[4] as PieceSymbol | undefined) ?? undefined,
+  })
+  if (!move) return undefined
+  chess.undo()
+  // chess.js ignores a promotion piece on a move that does not promote.
+  return uciOf(move) === uci ? move : undefined
+}
+
+/**
+ * Like `legalMove`, but also accepts castling written as "king takes own
+ * rook" (e1h1), which some engines and boards use. The move returned is the
+ * normal king move (e1g1).
+ */
+export function engineMove(chess: Chess, uci: string | undefined): Move | undefined {
+  const direct = legalMove(chess, uci)
+  if (direct || !uci || !UCI_PATTERN.test(uci)) return direct
+  const from = uci.slice(0, 2) as Square
+  if (chess.get(from)?.type !== 'k' || from[0] !== 'e' || uci.length !== 4 || uci[3] !== from[1]) return undefined
+  if (uci[2] === 'h') return legalMove(chess, `${from}g${from[1]}`)
+  if (uci[2] === 'a') return legalMove(chess, `${from}c${from[1]}`)
+  return undefined
+}
+
+/** What the builders know about one game: the user's side and the replayed moves. */
+interface GameContext {
+  gameId: string
+  side: Side
+  orientation: BoardColor
+  moves: PlayedMove[]
+}
+
+/** The game replayed, or undefined when no drills can be built from it. */
+function contextOf(game: StoredGame): GameContext | undefined {
+  if (game.userColor === undefined) return undefined
+  let moves: PlayedMove[]
+  try {
+    moves = movesFromSan(game.moves)
+  } catch {
+    return undefined
+  }
+  return { gameId: game.id, side: SIDE_OF[game.userColor], orientation: game.userColor, moves }
+}
+
+/**
+ * The user's mistakes that really are moves of this game, in ply order, at
+ * most one per ply (the first one given wins).
+ */
+function userMistakes(context: GameContext, mistakes: readonly DrillMistake[]): DrillMistake[] {
+  const byPly = new Map<number, DrillMistake>()
+  for (const mistake of mistakes) {
+    const move = context.moves[mistake.ply]
+    if (!move || move.color !== context.side || mistake.color !== context.side) continue
+    if (move.uci !== mistake.uci || move.fenBefore !== mistake.fenBefore || move.fenAfter !== mistake.fenAfter) {
+      continue
+    }
+    if (!byPly.has(mistake.ply)) byPly.set(mistake.ply, mistake)
+  }
+  return [...byPly.values()].sort((a, b) => a.ply - b.ply)
+}
+
+function drillId(kind: DrillKind, gameId: string, ply: number): string {
+  return `${kind}:${gameId}:${ply}`
+}
+
+function valid<T extends Drill>(drills: T[]): T[] {
+  return drills.filter((drill) => validateDrill(drill) === null)
+}
+
+function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[]): FindBetterMoveDrill[] {
+  const drills: FindBetterMoveDrill[] = []
+  for (const mistake of userMistakes(context, mistakes)) {
+    if (mistake.severity !== 'mistake' && mistake.severity !== 'blunder') continue
+    const before = load(mistake.fenBefore)
+    const best = before && engineMove(before, mistake.bestMove)
+    if (!best || uciOf(best) === mistake.uci) continue
+    drills.push({
+      kind: 'find-better-move',
+      id: drillId('find-better-move', context.gameId, mistake.ply),
+      gameId: context.gameId,
+      ply: mistake.ply,
+      orientation: context.orientation,
+      labels: [...mistake.labels],
+      fen: mistake.fenBefore,
+      playedUci: mistake.uci,
+      playedSan: mistake.san,
+      bestUci: uciOf(best),
+    })
+  }
+  return valid(drills)
+}
+
+function byGainThenUci(a: { uci: Uci; gain: number }, b: { uci: Uci; gain: number }): number {
+  return b.gain - a.gain || (a.uci < b.uci ? -1 : a.uci > b.uci ? 1 : 0)
+}
+
+/** The mates in one of the side to move, in UCI order. */
+function mateThreats(position: Chess): Uci[] {
+  return matesInOne(position).map(uciOf).sort()
+}
+
+/**
+ * The opponent's concrete threats in a position where the opponent is to
+ * move. When there is a mate in one, the threats are the mates in one and
+ * nothing else: next to a mate, winning a pawn or a piece is not the threat.
+ * Otherwise they are the captures that win at least `MIN_MATERIAL` (2 pawns)
+ * by `seeMove`, largest gain first and then in UCI order. This is the
+ * classifier's rule for a missed threat, which never concerns a pawn. Every
+ * such capture is listed, so that taking the same piece with another piece is
+ * not marked wrong. An even trade or the win of a pawn is not a threat.
+ */
+export function concreteThreats(position: Chess): Uci[] {
+  const mates = mateThreats(position)
+  if (mates.length > 0) return mates
+  const captures: { uci: Uci; gain: number }[] = []
+  if (winningCaptures(position).some((capture) => capture.gain >= MIN_MATERIAL)) {
+    for (const move of position.moves({ verbose: true })) {
+      if (!move.captured) continue
+      const gain = seeMove(position, move)
+      if (gain >= MIN_MATERIAL) captures.push({ uci: uciOf(move), gain })
+    }
+  }
+  return captures.sort(byGainThenUci).map((capture) => capture.uci)
+}
+
+function spotThreat(context: GameContext, mistakes: readonly DrillMistake[]): SpotThreatDrill[] {
+  const drills: SpotThreatDrill[] = []
+  for (const mistake of userMistakes(context, mistakes)) {
+    if (!mistake.labels.includes('missed-threat') && !mistake.labels.includes('allowed-mate')) continue
+    if (!load(mistake.fenBefore)) continue
+    const passed = afterPass(mistake.fenBefore)
+    if (!passed) continue
+    // An allowed mate that is not also a missed threat is only a drill when
+    // the mate was already there before the move.
+    const threats = mistake.labels.includes('missed-threat') ? concreteThreats(passed) : mateThreats(passed)
+    if (threats.length === 0) continue
+    drills.push({
+      kind: 'spot-threat',
+      id: drillId('spot-threat', context.gameId, mistake.ply),
+      gameId: context.gameId,
+      ply: mistake.ply,
+      orientation: context.orientation,
+      labels: [...mistake.labels],
+      fen: mistake.fenBefore,
+      threatFen: passed.fen(),
+      threats,
+    })
+  }
+  return valid(drills)
+}
+
+/**
+ * The opponent's reply that punishes a flagged move, or undefined when none
+ * can be named. In order: a mate in one when the move is labelled
+ * `allowed-mate`; the winning capture with the largest gain when it is
+ * labelled `hung-piece`; the engine's best reply from the analysis.
+ */
+function refutationOf(mistake: DrillMistake, analysis: GameAnalysis | undefined): Uci | undefined {
+  const after = load(mistake.fenAfter)
+  if (!after) return undefined
+  if (mistake.labels.includes('allowed-mate')) {
+    const mates = mateThreats(after)
+    if (mates.length > 0) return mates[0]
+  }
+  if (mistake.labels.includes('hung-piece')) {
+    const captures = winningCaptures(after)
+      .map((capture) => ({ uci: uciOf(capture.move), gain: capture.gain }))
+      .sort(byGainThenUci)
+    if (captures.length > 0) return captures[0].uci
+  }
+  const best = engineMove(after, analysis?.evals[mistake.ply + 1]?.best)
+  return best && uciOf(best)
+}
+
+/** A user's move that may be offered as a safe move, with what ranks it. */
+interface SafeCandidate {
+  move: PlayedMove
+  /** 0: a capture onto an attacked square. 1: a quiet move onto one. 2: any other capture. */
+  tier: number
+  /** Value of the piece that moved, in pawns. */
+  value: number
+}
+
+function hasValue(evaluation: PositionEval | undefined): boolean {
+  return evaluation !== undefined && (evaluation.cp !== undefined || evaluation.mate !== undefined)
+}
+
+/**
+ * How many centipawns the mover lost, for a pair of evaluations of which at
+ * least one is lopsided (beyond `LOPSIDED_CP` for either side). 0 when
+ * neither is, or when either has no centipawn value.
+ */
+function cpDrop(before: PositionEval, after: PositionEval, side: Side): number {
+  if (before.cp === undefined || after.cp === undefined) return 0
+  if (Math.abs(before.cp) <= LOPSIDED_CP && Math.abs(after.cp) <= LOPSIDED_CP) return 0
+  return side === 'w' ? before.cp - after.cp : after.cp - before.cp
+}
+
+/** The number of safe moves to add for each blunder case. */
+function safePerBlunderOf(options: SafeOrBlunderOptions): number {
+  const value = options.safePerBlunder
+  if (value === undefined || !Number.isFinite(value)) return 1
+  return Math.max(0, Math.floor(value))
+}
+
+/** See `safeOrBlunderDrills` for the rule. */
+function safeCandidates(
+  context: GameContext,
+  analysis: GameAnalysis,
+  flaggedPlies: ReadonlySet<number>,
+  maxLoss: number,
+): SafeCandidate[] {
+  const { moves, side } = context
+  if (analysis.evals.length !== moves.length + 1) return []
+  const opponent = other(side)
+  const candidates: SafeCandidate[] = []
+  // The last move of the game is left out: nothing was played against it.
+  for (const move of moves.slice(0, -1)) {
+    if (move.color !== side || flaggedPlies.has(move.ply)) continue
+    const evalBefore = analysis.evals[move.ply]
+    const evalAfter = analysis.evals[move.ply + 1]
+    if (!hasValue(evalBefore) || !hasValue(evalAfter)) continue
+    if (forcedMateFor(evalAfter, opponent) === opponent) continue
+    const loss = winChance(evalBefore, side, side) - winChance(evalAfter, side, opponent)
+    if (loss > maxLoss) continue
+    if (cpDrop(evalBefore, evalAfter, side) > SAFE_MAX_CP_DROP) continue
+
+    const before = new Chess(move.fenBefore)
+    const made = legalMove(before, move.uci)
+    if (!made) continue
+    if (seeMove(before, made) < 0) continue
+    const after = new Chess(move.fenAfter)
+    if (after.isGameOver() || matesInOne(after).length > 0) continue
+    // The move must not leave anything else to be won, whether it was
+    // already hanging or not. The square the piece moved to is judged by
+    // `seeMove` above, which counts what the move itself took; a plain
+    // recapture there is a trade.
+    if (winningCaptures(after).some((capture) => capture.square !== made.to)) continue
+    const attacked = after.attackers(made.to, opponent).length > 0
+    const capture = made.captured !== undefined
+    if (!attacked && !capture) continue
+    candidates.push({ move, tier: attacked ? (capture ? 0 : 1) : 2, value: PIECE_VALUE[made.piece] })
+  }
+  return candidates.sort((a, b) => a.tier - b.tier || b.value - a.value || a.move.ply - b.move.ply)
+}
+
+function safeOrBlunder(
+  context: GameContext,
+  analysis: GameAnalysis | undefined,
+  mistakes: readonly DrillMistake[],
+  options: SafeOrBlunderOptions,
+): SafeOrBlunderDrill[] {
+  const base = { kind: 'safe-or-blunder' as const, gameId: context.gameId, orientation: context.orientation }
+  const usable = analysis !== undefined && analysis.gameId === context.gameId ? analysis : undefined
+
+  const blunders: SafeOrBlunderDrill[] = []
+  for (const mistake of userMistakes(context, mistakes)) {
+    if (mistake.severity !== 'mistake' && mistake.severity !== 'blunder') continue
+    if (!mistake.labels.includes('hung-piece') && !mistake.labels.includes('allowed-mate')) continue
+    const refutationUci = refutationOf(mistake, usable)
+    if (!refutationUci) continue
+    blunders.push({
+      ...base,
+      id: drillId('safe-or-blunder', context.gameId, mistake.ply),
+      ply: mistake.ply,
+      labels: [...mistake.labels],
+      fen: mistake.fenBefore,
+      candidateUci: mistake.uci,
+      candidateSan: mistake.san,
+      isBlunder: true,
+      refutationUci,
+    })
+  }
+  const validBlunders = valid(blunders)
+
+  const wanted = validBlunders.length * safePerBlunderOf(options)
+  const safe: SafeOrBlunderDrill[] = []
+  if (usable && wanted > 0) {
+    // Any flagged move is left out, whoever made it and whatever its severity.
+    const flaggedPlies = new Set(mistakes.map((mistake) => mistake.ply))
+    const candidates = safeCandidates(context, usable, flaggedPlies, options.safeMaxLoss ?? SAFE_MAX_LOSS)
+    for (const { move } of candidates) {
+      if (safe.length === wanted) break
+      const drill: SafeOrBlunderDrill = {
+        ...base,
+        id: drillId('safe-or-blunder', context.gameId, move.ply),
+        ply: move.ply,
+        labels: [],
+        fen: move.fenBefore,
+        candidateUci: move.uci,
+        candidateSan: move.san,
+        isBlunder: false,
+      }
+      if (validateDrill(drill) === null) safe.push(drill)
+    }
+  }
+  return [...validBlunders, ...safe].sort((a, b) => a.ply - b.ply)
+}
+
+/**
+ * "Find the better move" drills: one for each of the user's mistakes of
+ * severity `mistake` or `blunder` whose `bestMove` is legal in the position
+ * before the mistake and differs from the move played. Inaccuracies give no
+ * drill. A best move that an engine wrote as "king takes rook" castling is
+ * stored as the normal king move.
+ *
+ * Returns the drills in ply order. Returns none when `game.userColor` is
+ * unknown or the moves cannot be replayed.
+ */
+export function findBetterMoveDrills(game: StoredGame, mistakes: readonly DrillMistake[]): FindBetterMoveDrill[] {
+  const context = contextOf(game)
+  return context ? findBetterMove(context, mistakes) : []
+}
+
+/**
+ * "Spot the threat" drills: one for each of the user's mistakes, of any
+ * severity, that is labelled `missed-threat` or `allowed-mate` and where the
+ * opponent already had a concrete threat before the move. The threat is
+ * looked for in the position before the mistake with the opponent to move,
+ * as if the user had passed (`afterPass`).
+ * - A mistake labelled `missed-threat` uses `concreteThreats`: the mates in
+ *   one when there are any, otherwise the captures that win at least 2 pawns.
+ * - A mistake labelled `allowed-mate` without `missed-threat` only counts
+ *   mates in one. A capture there would have nothing to do with the mate.
+ *
+ * No drill is built when the user was in check (passing is not possible) or
+ * when no such threat exists, for example when the mate that was allowed only
+ * became possible through the move played.
+ *
+ * Returns the drills in ply order. Returns none when `game.userColor` is
+ * unknown or the moves cannot be replayed.
+ */
+export function spotThreatDrills(game: StoredGame, mistakes: readonly DrillMistake[]): SpotThreatDrill[] {
+  const context = contextOf(game)
+  return context ? spotThreat(context, mistakes) : []
+}
+
+/**
+ * "Safe or blunder" drills, for the habit of checking a move before playing
+ * it: the user is shown a move they played and says whether it was safe.
+ *
+ * Blunder cases (`isBlunder: true`): each of the user's mistakes of severity
+ * `mistake` or `blunder` that is labelled `hung-piece` or `allowed-mate` and
+ * has a refutation. The refutation is the opponent's reply from the position
+ * after the move, the first of these that exists:
+ * 1. for `allowed-mate`, a mate in one (the first in UCI order);
+ * 2. for `hung-piece`, the capture from `winningCaptures` with the largest
+ *    gain (ties broken in UCI order);
+ * 3. `analysis.evals[ply + 1].best`, when present and legal.
+ * A mistake without any of these gives no drill.
+ *
+ * Safe cases (`isBlunder: false`, no labels): as many as there are blunder
+ * cases (times `safePerBlunder`), or fewer when the game does not have
+ * enough. Without them the answer would always be "blunder". A move of the
+ * user qualifies when all of these hold:
+ * - it is not in `mistakes` at any severity, and it is not the last move of
+ *   the game;
+ * - the analysis has an evaluation with a value before and after it, the
+ *   user's winning chance fell by at most `safeMaxLoss` (0.02), and the
+ *   opponent has no forced mate after it;
+ * - when either evaluation is beyond 600 centipawns for one side, where the
+ *   winning chance hardly moves, the user lost at most 100 centipawns;
+ * - it loses no material by `seeMove`, it does not end the game, and the
+ *   opponent has no mate in one after it;
+ * - it leaves nothing else to be taken: after it the opponent has no capture
+ *   that wins material (`winningCaptures`) on another square than the one
+ *   moved to. It does not matter whether the piece was already hanging
+ *   before the move: ignoring a threat is not safe either;
+ * - it looks like it needs checking: it is a capture, or the piece lands on
+ *   a square that an opponent piece attacks.
+ * The qualifying moves are ranked: captures onto an attacked square first,
+ * then quiet moves onto an attacked square, then other captures; within a
+ * group the more valuable moved piece first, then the earlier move. The top
+ * ones are taken. Nothing is random.
+ *
+ * Safe cases need an analysis for this game with one evaluation per position.
+ * Without one (or when `analysis` is undefined) only blunder cases are built.
+ *
+ * Returns the drills in ply order. Returns none when `game.userColor` is
+ * unknown or the moves cannot be replayed.
+ */
+export function safeOrBlunderDrills(
+  game: StoredGame,
+  analysis: GameAnalysis | undefined,
+  mistakes: readonly DrillMistake[],
+  options: SafeOrBlunderOptions = {},
+): SafeOrBlunderDrill[] {
+  const context = contextOf(game)
+  return context ? safeOrBlunder(context, analysis, mistakes, options) : []
+}
+
+/**
+ * Every drill that can be built from one analysed game: find the better
+ * move, spot the threat, then safe or blunder, each in ply order. Ids are
+ * `${kind}:${gameId}:${ply}` and are unique within the result. `orientation`
+ * is the user's colour. Returns none when `game.userColor` is unknown or the
+ * moves cannot be replayed.
+ */
+export function buildDrills(
+  game: StoredGame,
+  analysis: GameAnalysis | undefined,
+  mistakes: readonly DrillMistake[],
+): Drill[] {
+  const context = contextOf(game)
+  if (!context) return []
+  return [
+    ...findBetterMove(context, mistakes),
+    ...spotThreat(context, mistakes),
+    ...safeOrBlunder(context, analysis, mistakes, {}),
+  ]
+}
+
+/** Why a position cannot be the start of a drill, or null when it can. */
+function positionProblem(fen: string, orientation: BoardColor, ply: number): string | null {
+  const chess = load(fen)
+  if (!chess) return `fen is not a position: ${fen}`
+  const side = SIDE_OF[orientation]
+  if (side === undefined) return `orientation is not a colour: ${String(orientation)}`
+  if (chess.turn() !== side) return 'the user is not to move in fen'
+  const [king] = chess.findPiece({ type: 'k', color: other(side) })
+  if (!king || chess.attackers(king, side).length > 0) return 'the side that is not to move is in check in fen'
+  if (chess.isGameOver()) return 'the game is over in fen'
+  if (!Number.isInteger(ply) || ply < 0) return `ply is not a move number: ${ply}`
+  // Games start from the standard position, so White moves on even plies.
+  if ((ply % 2 === 0) !== (side === 'w')) return 'ply does not belong to the user'
+  return null
+}
+
+/**
+ * Checks that a drill is consistent in itself. Returns null when it is, and
+ * otherwise a short description of the first problem found.
+ *
+ * Checked for every drill: the id is `${kind}:${gameId}:${ply}`; `fen` is a
+ * legal position that is not finished, with the user (`orientation`) to move;
+ * and `ply` is one of that side's plies. Then, by kind:
+ * - find-better-move: `playedUci` and `bestUci` are legal in `fen` and
+ *   differ, and `playedSan` is the notation of `playedUci`;
+ * - spot-threat: `threatFen` is `fen` with the opponent to move, and
+ *   `threats` is not empty, has no repeats, and every move in it is legal in
+ *   `threatFen`;
+ * - safe-or-blunder: `candidateUci` is legal in `fen` and `candidateSan` is
+ *   its notation; a blunder has a `refutationUci` that is legal after the
+ *   candidate; a safe move has no refutation and no labels.
+ */
+export function validateDrill(drill: Drill): string | null {
+  if (drill.id !== drillId(drill.kind, drill.gameId, drill.ply)) return `id does not match: ${drill.id}`
+  const problem = positionProblem(drill.fen, drill.orientation, drill.ply)
+  if (problem) return problem
+  const chess = new Chess(drill.fen)
+
+  if (drill.kind === 'find-better-move') {
+    const played = legalMove(chess, drill.playedUci)
+    if (!played) return `playedUci is not legal: ${drill.playedUci}`
+    if (played.san !== drill.playedSan) return `playedSan does not match playedUci: ${drill.playedSan}`
+    if (!legalMove(chess, drill.bestUci)) return `bestUci is not legal: ${drill.bestUci}`
+    if (drill.bestUci === drill.playedUci) return 'bestUci is the move played'
+    return null
+  }
+
+  if (drill.kind === 'spot-threat') {
+    const passed = afterPass(drill.fen)
+    if (!passed) return 'the user is in check, so there is no position to show the threat in'
+    if (passed.fen() !== drill.threatFen) return 'threatFen is not fen with the opponent to move'
+    if (drill.threats.length === 0) return 'threats is empty'
+    if (new Set(drill.threats).size !== drill.threats.length) return 'threats has a repeated move'
+    const illegal = drill.threats.find((uci) => !legalMove(passed, uci))
+    return illegal === undefined ? null : `threat is not legal: ${illegal}`
+  }
+
+  const candidate = legalMove(chess, drill.candidateUci)
+  if (!candidate) return `candidateUci is not legal: ${drill.candidateUci}`
+  if (candidate.san !== drill.candidateSan) return `candidateSan does not match candidateUci: ${drill.candidateSan}`
+  if (!drill.isBlunder) {
+    if (drill.refutationUci !== undefined) return 'a safe move has a refutation'
+    if (drill.labels.length > 0) return 'a safe move has labels'
+    return null
+  }
+  if (drill.refutationUci === undefined) return 'a blunder has no refutation'
+  const after = new Chess(candidate.after)
+  return legalMove(after, drill.refutationUci) ? null : `refutationUci is not legal: ${drill.refutationUci}`
+}
