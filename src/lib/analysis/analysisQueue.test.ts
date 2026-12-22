@@ -382,6 +382,24 @@ describe('runAnalysisQueue', () => {
     expect((await store.listGameMistakes('old'))[0].labels).toEqual(['allowed-mate', 'missed-threat'])
   })
 
+  it('stores the game phase and the clock with each mistake', async () => {
+    await store.addGames([
+      storedGame({ id: 'pgn', playedAt: 100 }),
+      storedGame({
+        id: 'lichess',
+        playedAt: 200,
+        division: { middle: 4 },
+        clocks: [6000, 6000, 5900, 5800, 5700, 5432, 5600],
+      }),
+    ])
+    await runAnalysisQueue({ store, createEngine: factory().createEngine })
+
+    const [fromPgn] = await store.listGameMistakes('pgn')
+    expect(fromPgn.phase).toBe('opening')
+    expect(fromPgn).not.toHaveProperty('clockSeconds')
+    expect((await store.listGameMistakes('lichess'))[0]).toMatchObject({ phase: 'middlegame', clockSeconds: 54.32 })
+  })
+
   it('flags only the user moves when the user colour is known', async () => {
     await store.addGames([
       storedGame({ id: 'white', playedAt: 100, userColor: 'white' }),

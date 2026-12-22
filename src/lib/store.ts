@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import type { FlaggedMove, GameAnalysis, MistakeLabel, Severity } from './analysis/types'
+import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { StoredGame } from './game'
 
 /**
@@ -13,10 +13,14 @@ export interface StoredAnalysis extends GameAnalysis {
   error?: string
 }
 
-/** A flagged move together with what kind of mistake it was. */
+/** A flagged move together with what was worked out about it. */
 export interface LabelledMistake extends FlaggedMove {
-  /** Empty when the move has not been classified. */
+  /** What kind of mistake it was. Empty when no rule matched or it was never classified. */
   labels: MistakeLabel[]
+  /** The phase of the game. Absent on records made before phases were stored. */
+  phase?: GamePhase
+  /** The mover's clock after the move, in seconds. Absent when the game has no clocks. */
+  clockSeconds?: number
 }
 
 /** One flagged move of one game, as kept in the browser. */
@@ -28,7 +32,20 @@ export interface StoredMistake extends LabelledMistake {
   playedAt: number
 }
 
+/** The parts of a stored mistake that are worked out without the engine. */
+export type MistakeDetailFields = Pick<LabelledMistake, 'labels' | 'phase' | 'clockSeconds'>
+
 export type SeverityCounts = Record<Severity, number>
+
+/** How often each kind of mistake and each game phase occurs in the stored mistakes. */
+export interface MistakePatterns {
+  /** Mistakes per label. A mistake with several labels counts under each. */
+  labels: Partial<Record<MistakeLabel, number>>
+  /** Mistakes without any label. */
+  unlabelled: number
+  /** Mistakes per game phase. Records without a phase are not counted. */
+  phases: Record<GamePhase, number>
+}
 
 interface Schema extends DBSchema {
   games: {
@@ -304,6 +321,70 @@ export class GameStore {
       index.count('blunder'),
     ])
     return { inaccuracy, mistake, blunder }
+  }
+
+  /**
+   * Counts the stored mistakes by label and by game phase. This reads every
+   * stored mistake once.
+   */
+  async mistakePatterns(): Promise<MistakePatterns> {
+    const patterns: MistakePatterns = { labels: {}, unlabelled: 0, phases: { opening: 0, middlegame: 0, endgame: 0 } }
+    let cursor = await this.db.transaction('mistakes').store.openCursor()
+    while (cursor) {
+      const { labels, phase } = cursor.value
+      if (labels.length === 0) patterns.unlabelled++
+      for (const label of new Set(labels)) patterns.labels[label] = (patterns.labels[label] ?? 0) + 1
+      if (phase !== undefined) patterns.phases[phase]++
+      cursor = await cursor.continue()
+    }
+    return patterns
+  }
+
+  getGame(id: string): Promise<StoredGame | undefined> {
+    return this.db.get('games', id)
+  }
+
+  /**
+   * Stored mistakes in the order of their ids, for going through all of them
+   * in batches.
+   *
+   * @param after Continue after this mistake id. Start at the beginning when absent.
+   */
+  listMistakesAfter(after: string | undefined, limit: number): Promise<StoredMistake[]> {
+    const range = after === undefined ? null : IDBKeyRange.lowerBound(after, true)
+    return this.db.getAll('mistakes', range, limit)
+  }
+
+  /**
+   * Replaces the labels, phase and clock of stored mistakes, in one
+   * transaction. Everything else on each record is kept. A mistake that is
+   * no longer stored is skipped. Returns the number of records rewritten.
+   */
+  async saveMistakeDetails(updates: { id: string; details: MistakeDetailFields }[]): Promise<number> {
+    const tx = this.db.transaction('mistakes', 'readwrite')
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
+    let rewritten = 0
+    try {
+      for (const { id, details } of updates) {
+        const current = await tx.store.get(id)
+        if (!current) continue
+        // Start from the record without the old values, so that a clock that
+        // no longer applies does not stay behind.
+        const { labels: _labels, phase: _phase, clockSeconds: _clock, ...rest } = current
+        await tx.store.put({ ...rest, ...details })
+        rewritten++
+      }
+      await tx.done
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
+    }
+    return rewritten
   }
 }
 
