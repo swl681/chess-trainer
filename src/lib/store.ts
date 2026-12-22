@@ -2,6 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { knownLabels } from './analysis/mistakeDetails'
 import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { StoredGame } from './game'
+import type { ReviewCard } from './training/types'
 
 /**
  * The stored analysis of one game. A game that could not be analysed (its
@@ -84,13 +85,23 @@ interface Schema extends DBSchema {
       severity: string
     }
   }
+  cards: {
+    key: string
+    value: ReviewCard
+    indexes: {
+      /** All cards in the order in which they are due. */
+      due: number
+      /** The cards of one game, in move order. */
+      game: [string, number]
+    }
+  }
 }
 
 /**
  * Database version. Version 1 has `games` and `settings`. Version 2 adds
- * `analyses` and `mistakes`.
+ * `analyses` and `mistakes`. Version 3 adds `cards`.
  */
-const DB_VERSION = 2
+const DB_VERSION = 3
 
 export interface ImportedRange {
   count: number
@@ -136,6 +147,11 @@ export class GameStore {
           mistakes.createIndex('newest', ['playedAt', 'gameId', 'ply'])
           mistakes.createIndex('severity', 'severity')
         }
+        if (oldVersion < 3) {
+          const cards = database.createObjectStore('cards', { keyPath: 'id' })
+          cards.createIndex('due', 'dueAt')
+          cards.createIndex('game', ['gameId', 'ply'])
+        }
       },
       // A newer version of the app in another tab wants to upgrade the
       // database. Let it, instead of blocking it for as long as this tab lives.
@@ -155,18 +171,19 @@ export class GameStore {
    * is left as it is and counted as a duplicate, with one exception: a copy
    * from the Lichess API replaces a copy of the same game from a PGN upload,
    * because it carries clocks and computer analysis that the PGN copy lacks.
-   * The analysis and the mistakes of the replaced copy are deleted with it,
-   * so the game is analysed again with what the new copy knows: the user's
-   * colour and the Lichess evaluations.
+   * The analysis, the mistakes and the review cards of the replaced copy are
+   * deleted with it, so the game is analysed again with what the new copy
+   * knows: the user's colour and the Lichess evaluations.
    *
    * The batch is saved as a whole or, on a storage error, not at all.
    */
   async addGames(games: StoredGame[]): Promise<{ added: number; duplicates: number }> {
-    const tx = this.db.transaction(['games', 'analyses', 'mistakes'], 'readwrite')
+    const tx = this.db.transaction(['games', 'analyses', 'mistakes', 'cards'], 'readwrite')
     // The rejection is reported through the awaits below.
     tx.done.catch(() => {})
     const stored = tx.objectStore('games')
     const mistakes = tx.objectStore('mistakes')
+    const cards = tx.objectStore('cards')
     let added = 0
     let duplicates = 0
     const seen = new Set<string>()
@@ -181,6 +198,7 @@ export class GameStore {
             await stored.put(game)
             await tx.objectStore('analyses').delete(game.id)
             for (const key of await mistakes.index('game').getAllKeys(gameRange(game.id))) await mistakes.delete(key)
+            for (const key of await cards.index('game').getAllKeys(gameRange(game.id))) await cards.delete(key)
           }
           duplicates++
         }
@@ -240,21 +258,40 @@ export class GameStore {
    * any earlier analysis and all earlier mistakes of that game. Everything is
    * saved in one transaction: as a whole or, on a storage error, not at all.
    *
+   * The review cards of the game are tidied up in the same transaction,
+   * because the drills are built from the mistakes. A card keeps its progress
+   * when the move it belongs to was a mistake before and still is one. Every
+   * other card of the game is deleted: its position is no longer a mistake,
+   * or it is one only now, so what the card recorded no longer applies.
+   *
    * @param playedAt Start time of the game, copied onto each mistake so that
    *   mistakes can be listed newest first.
    */
   async saveAnalysis(analysis: StoredAnalysis, playedAt: number, mistakes: LabelledMistake[]): Promise<void> {
     const gameId = analysis.gameId
-    const tx = this.db.transaction(['analyses', 'mistakes'], 'readwrite')
+    const tx = this.db.transaction(['analyses', 'mistakes', 'cards'], 'readwrite')
     // The rejection is reported through the awaits below.
     tx.done.catch(() => {})
     const stored = tx.objectStore('mistakes')
+    const cards = tx.objectStore('cards')
     try {
-      const old = await stored.index('game').getAllKeys(gameRange(gameId))
-      for (const key of old) await stored.delete(key)
+      const oldPlies = new Set<number>()
+      let old = await stored.index('game').openKeyCursor(gameRange(gameId))
+      while (old) {
+        oldPlies.add(old.key[1])
+        await stored.delete(old.primaryKey)
+        old = await old.continue()
+      }
       await tx.objectStore('analyses').put(analysis)
+      const kept = new Set<number>()
       for (const mistake of mistakes) {
         await stored.put({ ...mistake, id: `${gameId}:${mistake.ply}`, gameId, playedAt })
+        if (oldPlies.has(mistake.ply)) kept.add(mistake.ply)
+      }
+      let card = await cards.index('game').openKeyCursor(gameRange(gameId))
+      while (card) {
+        if (!kept.has(card.key[1])) await cards.delete(card.primaryKey)
+        card = await card.continue()
       }
       await tx.done
     } catch (error) {
@@ -401,9 +438,62 @@ export class GameStore {
   async deleteSetting(key: string): Promise<void> {
     await this.db.delete('settings', key)
   }
+
+  /**
+   * Stores review cards, replacing those already stored under the same id.
+   * The batch is saved as a whole or, on a storage error, not at all.
+   */
+  async putCards(cards: ReviewCard[]): Promise<void> {
+    const tx = this.db.transaction('cards', 'readwrite')
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
+    try {
+      for (const card of cards) await tx.store.put(card)
+      await tx.done
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
+    }
+  }
+
+  getCard(id: string): Promise<ReviewCard | undefined> {
+    return this.db.get('cards', id)
+  }
+
+  /**
+   * The cards due at `now` or earlier, the longest overdue first. Cards due
+   * at the same moment come in the order of their ids.
+   *
+   * @param now Milliseconds since the epoch.
+   */
+  listDueCards(now: number, limit?: number): Promise<ReviewCard[]> {
+    return this.db.getAllFromIndex('cards', 'due', IDBKeyRange.upperBound(now), limit)
+  }
+
+  /** All review cards, in the order of their ids. */
+  listCards(): Promise<ReviewCard[]> {
+    return this.db.getAll('cards')
+  }
+
+  countCards(): Promise<number> {
+    return this.db.count('cards')
+  }
+
+  /** Deletes the review cards of one game. Returns how many were deleted. */
+  async deleteCardsForGame(gameId: string): Promise<number> {
+    const tx = this.db.transaction('cards', 'readwrite')
+    const keys = await tx.store.index('game').getAllKeys(gameRange(gameId))
+    await Promise.all(keys.map((key) => tx.store.delete(key)))
+    await tx.done
+    return keys.length
+  }
 }
 
-/** The `game` index keys of one game's mistakes. */
+/** The `game` index keys of one game's mistakes or cards. */
 function gameRange(gameId: string): IDBKeyRange {
   return IDBKeyRange.bound([gameId, -Infinity], [gameId, Infinity])
 }
