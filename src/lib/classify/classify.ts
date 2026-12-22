@@ -7,6 +7,12 @@ import { createsDiscoveredAttack, createsFork, createsPin, createsSkewer } from 
  * Smallest material swing, in pawns, that counts as winning or losing
  * material. 2 leaves out a single pawn: winning a piece for nothing, a piece
  * for a pawn, or a rook for a minor piece all count, a loose pawn does not.
+ *
+ * The rules below rely on this being at least 2 to keep pawns out. Capturing
+ * a pawn never wins more than 1 (a pawn cannot stand where a capture would
+ * promote), and a pawn move never loses more than 1 (a promoted piece that
+ * is taken costs the pawn only). So no rule needs a separate "not a pawn"
+ * test. Lowering this to 1 would need those tests added.
  */
 export const MIN_MATERIAL = 2
 
@@ -34,9 +40,17 @@ function resolveUci(chess: Chess, uci: string | undefined): Move | undefined {
   return undefined
 }
 
-/** The opponent's winning captures of pieces (not pawns) worth at least `MIN_MATERIAL`. */
+/**
+ * The captures by the side to move that win at least `MIN_MATERIAL`. The
+ * piece taken is never a pawn, see `MIN_MATERIAL`.
+ */
 function pieceThreats(chess: Chess): CaptureThreat[] {
-  return winningCaptures(chess).filter((threat) => threat.piece !== 'p' && threat.gain >= MIN_MATERIAL)
+  return winningCaptures(chess).filter((threat) => threat.gain >= MIN_MATERIAL)
+}
+
+/** Whether one of the threats is a capture on the square. */
+function losable(threats: CaptureThreat[], square: Square): boolean {
+  return threats.some((threat) => threat.square === square)
 }
 
 /** The position after a move, on a fresh board. */
@@ -76,7 +90,10 @@ function positionAfter(fenBefore: string, move: Move): Chess {
  *   (a) if the mover had passed, the opponent could win a piece (not a pawn)
  *   by a capture on some square; after the played move that same piece is
  *   still on that square and can still be won there; and after the best move
- *   it either has left the square or cannot be won there, or
+ *   it cannot be won there (which includes having moved away). When the best
+ *   move gives check the opponent has no time to capture, so "cannot be won"
+ *   would be true of any piece; in that case the best move only counts as an
+ *   answer when the threatened piece itself has left the square, or
  *   (b) if the mover had passed, the opponent had a mate in one; after the
  *   played move the opponent has a mate in one; after the best move there is
  *   none.
@@ -89,6 +106,8 @@ function positionAfter(fenBefore: string, move: Move): Chess {
  * Labels that need the best move are left out when `bestMove` is missing, is
  * not legal in `fenBefore`, or equals the played move. When `uci` is not
  * legal in `fenBefore` only the two mate labels are decided.
+ *
+ * Throws when `fenBefore` is not a FEN that chess.js accepts.
  */
 export function classifyMistake(flagged: FlaggedMove): MistakeLabel[] {
   const labels: MistakeLabel[] = []
@@ -108,13 +127,11 @@ export function classifyMistake(flagged: FlaggedMove): MistakeLabel[] {
   const threatsAfter = pieceThreats(after)
   const playedSee = seeMove(before, played)
 
-  const movedPieceHung = played.piece !== 'p' && playedSee <= -MIN_MATERIAL
+  // A pawn move never loses this much, see MIN_MATERIAL.
+  const movedPieceHung = playedSee <= -MIN_MATERIAL
   const otherPieceHung =
     threatsBefore !== undefined &&
-    threatsAfter.some(
-      (threat) =>
-        threat.square !== played.to && !threatsBefore.some((old) => old.square === threat.square),
-    )
+    threatsAfter.some((threat) => threat.square !== played.to && !losable(threatsBefore, threat.square))
   if (movedPieceHung || otherPieceHung) labels.push('hung-piece')
 
   if (best?.captured) {
@@ -125,14 +142,13 @@ export function classifyMistake(flagged: FlaggedMove): MistakeLabel[] {
 
   if (best && afterBest && passed && threatsBefore) {
     const threatsAfterBest = pieceThreats(afterBest)
-    const ignoredCapture = threatsBefore.some(({ square, piece }) => {
-      const stillThere = (chess: Chess) => {
-        const occupant = chess.get(square)
-        return occupant?.type === piece && occupant.color === played.color
-      }
-      const losable = (threats: CaptureThreat[]) => threats.some((threat) => threat.square === square)
-      if (played.from === square || !stillThere(after) || !losable(threatsAfter)) return false
-      return best.from === square || !stillThere(afterBest) || !losable(threatsAfterBest)
+    const checks = afterBest.isCheck()
+    const ignoredCapture = threatsBefore.some(({ square }) => {
+      // A piece that is still losable on the square is the same piece: the
+      // mover cannot have put another one there.
+      if (!losable(threatsAfter, square)) return false
+      if (checks) return afterBest.get(square)?.color !== played.color
+      return !losable(threatsAfterBest, square)
     })
     const ignoredMate =
       matesInOne(passed).length > 0 && matesInOne(after).length > 0 && matesInOne(afterBest).length === 0

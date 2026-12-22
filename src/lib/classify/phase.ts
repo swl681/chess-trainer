@@ -1,10 +1,13 @@
 import { Chess } from 'chess.js'
 import type { GamePhase } from '../analysis/types'
 
-/** Plies at which Lichess says the middlegame and the endgame begin. */
+/**
+ * Plies at which Lichess says the middlegame and the endgame begin. A phase
+ * that was never reached is absent, or null in raw JSON.
+ */
 export interface Division {
-  middle?: number
-  end?: number
+  middle?: number | null
+  end?: number | null
 }
 
 /** With at most this many pieces (no kings, no pawns) on the board it is an endgame. */
@@ -24,7 +27,7 @@ export const ENDGAME_PLY = 60
  *
  * 1. With a Lichess `division`: endgame when `ply >= division.end`, otherwise
  *    middlegame when `ply >= division.middle`, otherwise opening. A missing
- *    value means that phase was never reached. This assumes Lichess counts
+ *    or null value means that phase was never reached. This assumes Lichess counts
  *    plies the same way as `ply` here.
  * 2. Otherwise, with the FEN of the position the move was played from, a
  *    material rule modelled on the one Lichess uses. Count the knights,
@@ -37,11 +40,13 @@ export const ENDGAME_PLY = 60
  *    Unlike Lichess, how far the two armies are mixed is not measured.
  * 3. With neither: opening before ply 20, endgame from ply 60, middlegame in
  *    between. This is a rough guess from typical game lengths.
+ *
+ * Throws when the FEN is used and is not one that chess.js accepts.
  */
 export function gamePhase(ply: number, division?: Division, fen?: string): GamePhase {
   if (division) {
-    if (division.end !== undefined && ply >= division.end) return 'endgame'
-    if (division.middle !== undefined && ply >= division.middle) return 'middlegame'
+    if (division.end != null && ply >= division.end) return 'endgame'
+    if (division.middle != null && ply >= division.middle) return 'middlegame'
     return 'opening'
   }
   if (fen) return phaseFromPosition(fen)

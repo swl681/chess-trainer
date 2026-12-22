@@ -70,6 +70,11 @@ describe('seeMove', () => {
     expect(chess.fen()).toBe(fen)
   })
 
+  it('counts a promotion made by a recapturing pawn', () => {
+    // Nd1 exd1=Q+ Kxd1 costs White a knight for a pawn.
+    expect(see('4k3/8/8/8/8/4N3/4p3/2K5 w - - 0 1', 'e3', 'd1')).toBe(-2)
+  })
+
   it('throws on an illegal move', () => {
     expect(() => see('4k3/8/8/3n4/8/8/8/3RK3 w - - 0 1', 'd1', 'e5')).toThrow()
   })
@@ -90,6 +95,8 @@ describe('exchangeGain', () => {
   it('uses the least valuable attacker first', () => {
     // Pawn takes the defended knight (wins 3 for 1), not the queen (would lose 6).
     expect(exchangeGain(legalPosition('4k3/8/4p3/3n4/4P3/8/8/3QK3 w - - 0 1'), 'd5')).toBe(3)
+    // The same with the queen on d8, where chess.js lists it before the pawn.
+    expect(exchangeGain(legalPosition('3Q4/7k/4p3/3n4/4P3/8/8/4K3 w - - 0 1'), 'd5')).toBe(3)
   })
 })
 

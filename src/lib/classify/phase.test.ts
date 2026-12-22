@@ -28,6 +28,11 @@ describe('gamePhase with a Lichess division', () => {
     expect(gamePhase(30, { end: 30 })).toBe('endgame')
   })
 
+  it('treats null like a missing value', () => {
+    expect(gamePhase(5, { middle: null, end: null })).toBe('opening')
+    expect(gamePhase(30, { middle: 22, end: null })).toBe('middlegame')
+  })
+
   it('takes the division over the position', () => {
     const bareKings = '8/8/4k3/8/8/4K3/8/8 w - - 0 40'
     expect(gamePhase(10, division, bareKings)).toBe('opening')
@@ -47,6 +52,21 @@ describe('gamePhase from the position', () => {
     // One move earlier the queen was still at home.
     const earlier = fenAfter('e4 e5 Nf3 Nc6 Bc4 Bc5 O-O Nf6 d3 d6 Nc3 O-O Bg5 Be6')
     expect(gamePhase(14, undefined, earlier)).toBe('opening')
+  })
+
+  it('looks at the home rank of both sides', () => {
+    // Black has castled and developed everything, White has not moved a piece.
+    const fen = 'r4rk1/pppqbppp/2npbn2/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQ - 0 9'
+    expect(gamePhase(16, undefined, fen)).toBe('middlegame')
+  })
+
+  it('is still the opening with eleven pieces that are at home', () => {
+    const fen = 'rnbq1rk1/ppp2ppp/2n5/8/8/2N5/PPP2PPP/R1BQ1RK1 w - - 0 12'
+    expect(gamePhase(22, undefined, fen)).toBe('opening')
+  })
+
+  it('throws on a malformed position', () => {
+    expect(() => gamePhase(3, undefined, 'not a fen')).toThrow()
   })
 
   it('is the middlegame with ten or fewer pieces even when they are at home', () => {

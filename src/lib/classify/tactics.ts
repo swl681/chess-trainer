@@ -2,6 +2,7 @@ import { Chess, type Move, type Square } from 'chess.js'
 import {
   RANK_VALUE,
   defenders,
+  exchangeGain,
   opposite,
   piecesOnRay,
   seeMove,
@@ -19,8 +20,13 @@ import {
  * - "Value" is P1 N3 B3 R5 Q9, with the king above everything.
  * - A piece is "loose" when it is not a pawn and is either undefended (see
  *   `defenders`) or worth more than the piece attacking it.
- * - The moved piece must be "safe": `seeMove` of the move is not negative,
- *   so the opponent cannot simply win the piece that makes the tactic.
+ * - The move must not lose material: `seeMove` of the move is not negative.
+ * - For a fork, pin or skewer the moved piece must also be "secure" on its
+ *   new square: the opponent has no capture of it that pays (`exchangeGain`
+ *   on the square is 0). A piece that is attacked but defended well enough is
+ *   secure. A piece that captures and is simply recaptured in an even trade
+ *   is not, because the tactic disappears with it. A discovered attack does
+ *   not need this, since it is made by the piece left behind.
  * - A move that gives checkmate creates no tactic.
  */
 
@@ -39,12 +45,14 @@ function isLoose(chess: Chess, square: Square, attackerValue: number): boolean {
 
 /**
  * Plays the move on a copy and returns the new position, or undefined when
- * the move is illegal, gives checkmate, or leaves the moved piece unsafe.
+ * the move is illegal, gives checkmate, loses material, or (with `secure`)
+ * leaves the moved piece where the opponent can profitably capture it.
  */
-function playSafely(fenBefore: string, move: Move): Chess | undefined {
+function playSafely(fenBefore: string, move: Move, secure: boolean): Chess | undefined {
   const chess = new Chess(fenBefore)
   if (seeMove(chess, move) < 0) return undefined
   if (!tryMove(chess, move) || chess.isCheckmate()) return undefined
+  if (secure && exchangeGain(chess, move.to) > 0) return undefined
   return chess
 }
 
@@ -70,12 +78,12 @@ function newLineups(fenBefore: string, after: Chess, move: Move): Lineup[] {
 }
 
 /**
- * Fork: after the move, the moved piece is safe and attacks two or more
+ * Fork: after the move, the moved piece is secure and attacks two or more
  * enemy targets, where a target is the king or a loose piece. Pawns are never
  * targets. Attacks are direct attacks by the moved piece only.
  */
 export function createsFork(fenBefore: string, move: Move): boolean {
-  const after = playSafely(fenBefore, move)
+  const after = playSafely(fenBefore, move, true)
   if (!after) return false
   const forker = after.get(move.to)
   if (!forker) return false
@@ -92,19 +100,19 @@ export function createsFork(fenBefore: string, move: Move): boolean {
 }
 
 /**
- * Pin: the moved piece is a bishop, rook or queen that is safe after the move
+ * Pin: the moved piece is a bishop, rook or queen that is secure after the move
  * and newly has two enemy pieces lined up in front of it, where
  * - the front piece is neither a pawn nor the king,
  * - the back piece is the king, or is worth more than both the front piece
  *   and the pinning piece, and
  * - the front piece cannot capture the pinning piece, unless it is worth more
  *   than the pinning piece (it would then lose material by doing so, since
- *   the pinning piece is safe).
+ *   the pinning piece is secure).
  * "Newly" means the piece did not already have the same two pieces lined up
  * from the square it came from.
  */
 export function createsPin(fenBefore: string, move: Move): boolean {
-  const after = playSafely(fenBefore, move)
+  const after = playSafely(fenBefore, move, true)
   if (!after) return false
   const pinner = after.get(move.to)
   if (!pinner) return false
@@ -124,7 +132,7 @@ export function createsPin(fenBefore: string, move: Move): boolean {
 }
 
 /**
- * Skewer: the moved piece is a bishop, rook or queen that is safe after the
+ * Skewer: the moved piece is a bishop, rook or queen that is secure after the
  * move and newly has two enemy pieces lined up in front of it, where
  * - the front piece is the king (so the move gives check along that line) or
  *   is loose against the skewering piece, so it has to move or be lost,
@@ -132,7 +140,7 @@ export function createsPin(fenBefore: string, move: Move): boolean {
  * - the back piece is loose against the skewering piece.
  */
 export function createsSkewer(fenBefore: string, move: Move): boolean {
-  const after = playSafely(fenBefore, move)
+  const after = playSafely(fenBefore, move, true)
   if (!after) return false
   const attacker = after.get(move.to)
   if (!attacker) return false
@@ -152,13 +160,14 @@ export function createsSkewer(fenBefore: string, move: Move): boolean {
  * queen of the same colour standing behind it now attacks an enemy target
  * that the moved piece was blocking before. The target is the king
  * (discovered check) or a piece that is loose against the uncovered piece.
- * The moved piece must be safe after the move. Castling does not count, and
- * lines opened only by the pawn removed in an en passant capture are not
- * looked at.
+ * The move must not lose material, but the moved piece may be traded off.
+ * Lines opened only by the pawn removed in an en passant capture are not
+ * looked at. Castling can never match: the king leaves a line only along the
+ * back rank, and there the castling rook lands between it and any piece
+ * behind it.
  */
 export function createsDiscoveredAttack(fenBefore: string, move: Move): boolean {
-  if (move.isKingsideCastle() || move.isQueensideCastle()) return false
-  const after = playSafely(fenBefore, move)
+  const after = playSafely(fenBefore, move, false)
   if (!after) return false
   const before = new Chess(fenBefore)
   for (const row of before.board()) {

@@ -67,6 +67,13 @@ describe('hung-piece', () => {
     expect(black('4k3/8/5n2/8/2P5/8/8/4K3', 'Nd5', 'Ne4')).toEqual(['hung-piece'])
   })
 
+  it('matches a loss of exactly two pawns of material', () => {
+    // Nd4 cxd4 cxd4 gives a knight for a pawn.
+    expect(white('4k3/8/8/2p5/8/2P2N2/8/4K3', 'Nd4', 'Ne5')).toEqual(['hung-piece'])
+    // Rxd5 exd5 gives a rook for a knight.
+    expect(white('4k3/8/4p3/3n4/8/8/8/3RK3', 'Rxd5', 'Kf2')).toEqual(['hung-piece'])
+  })
+
   it('matches a queen that takes a protected pawn', () => {
     expect(white('4k3/8/4p3/3p4/8/8/8/3QK3', 'Qxd5', 'Kf2')).toEqual(['hung-piece'])
   })
@@ -76,6 +83,26 @@ describe('hung-piece', () => {
     expect(white('2r1k3/8/8/8/2B5/1Q6/8/4K3', 'Qa3', 'Bd5')).toEqual(['hung-piece'])
     // The king protected the rook on d1.
     expect(white('3rk3/8/8/8/8/8/8/3RK3', 'Kf2', 'Rxd8+')).toEqual(['hung-piece'])
+    // Black: the queen protected the bishop against the rook on c1.
+    expect(black('4k3/8/1q6/2b5/8/8/8/2R1K3', 'Qa6', 'Bd4')).toEqual(['hung-piece'])
+  })
+
+  it('matches a piece left behind by queenside castling written as king takes rook', () => {
+    const whiteCastle = flag('4kr2/8/8/8/8/8/5N2/R3K3 w Q - 0 1', 'O-O-O', 'Nd3', { uci: 'e1a1' })
+    expect(classifyMistake(whiteCastle)).toEqual(['hung-piece'])
+    const blackCastle = flag('r3k3/5n2/8/8/8/8/8/4KR2 b q - 0 1', 'O-O-O', 'Nd6', { uci: 'e8a8' })
+    expect(classifyMistake(blackCastle)).toEqual(['hung-piece'])
+  })
+
+  it('does not match a promoted pawn that is taken at once', () => {
+    // e8=Q+ Rxe8+ costs the pawn only. Taking the rook was the move.
+    expect(white('3r2k1/4P3/8/8/8/8/8/4K3', 'e8=Q+', 'exd8=Q+')).toEqual(['missed-capture'])
+  })
+
+  it('does not look for a newly undefended piece when the mover was in check', () => {
+    // Kf2 abandons the knight on d2, but with the king in check there is no
+    // "before" to compare with. Known gap.
+    expect(white('3rr1k1/8/8/8/8/8/3N4/4K3', 'Kf2', 'Kd1')).toEqual([])
   })
 
   it('matches a piece left behind by castling, with castling written as king takes rook', () => {
@@ -118,6 +145,14 @@ describe('missed-capture', () => {
   it('matches when the wrong, losing capture was played instead', () => {
     // Rxd5 wins a knight. Rxh5 takes a pawn and loses the rook to the g6 pawn.
     expect(white('4k3/8/6p1/3n3p/8/8/8/3RK2R', 'Rxh5', 'Rxd5')).toEqual(['hung-piece', 'missed-capture'])
+  })
+
+  it('matches a missed capture that promotes', () => {
+    expect(white('3r2k1/4P3/8/8/8/8/8/4K3', 'Kf2', 'exd8=Q+')).toEqual(['missed-capture'])
+  })
+
+  it('does not match a missed en passant capture, which wins only a pawn', () => {
+    expect(classifyMistake(flag('4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2', 'Kd2', 'exd6'))).toEqual([])
   })
 
   it('does not match a best move that is an even trade', () => {
@@ -165,6 +200,16 @@ describe('missed-threat', () => {
     ])
   })
 
+  it('matches when the best move is a check by the threatened piece', () => {
+    expect(white('r2k4/8/8/N7/8/8/8/4K3', 'Kd2', 'Nb7+')).toEqual(['missed-threat'])
+  })
+
+  it('does not match when the best move is a check that leaves the piece hanging', () => {
+    // After the check the knight cannot be taken at once, but it still hangs.
+    expect(white('r3k3/8/8/N7/8/8/4B3/4K3', 'Kd2', 'Bb5+')).toEqual([])
+    expect(black('4k3/4b3/8/8/n7/8/8/R3K3', 'Kd7', 'Bb4+')).toEqual([])
+  })
+
   it('does not match an attacked piece that is defended well enough', () => {
     expect(white('4k3/6b1/8/8/3N4/2P5/8/4K3', 'Kd2', 'Kf2')).toEqual([])
   })
@@ -201,6 +246,16 @@ describe('missed-fork', () => {
 
   it('matches a queen check that also attacks an undefended piece', () => {
     expect(white('4k3/8/8/8/8/8/n7/3QK3', 'Kf2', 'Qa4+')).toEqual(['missed-fork'])
+  })
+
+  it('does not match a capture that is simply recaptured', () => {
+    // Queen trades: the capturing queen checks and attacks pieces, then is taken.
+    const queens = 'rnbqkbnr/ppp2ppp/8/4p3/4P3/8/PPP2PPP/RNBQKBNR'
+    expect(classifyMistake(flag(`${queens} w KQkq - 0 4`, 'Nf3', 'Qxd8+'))).toEqual([])
+    expect(classifyMistake(flag(`${queens} b KQkq - 0 4`, 'Nf6', 'Qxd1+'))).toEqual([])
+    // exd5 attacks knight and bishop, but the pawn is just taken back.
+    const pawns = 'r2qkbnr/ppp2ppp/2n1b3/3pp3/4P3/3P1N2/PPP2PPP/RNBQKB1R w KQkq - 0 5'
+    expect(classifyMistake(flag(pawns, 'a3', 'exd5'))).toEqual([])
   })
 
   it('does not match a best move that is checkmate', () => {
@@ -245,6 +300,17 @@ describe('missed-pin', () => {
     expect(white('3qk3/8/5r2/8/8/8/8/2B1K3', 'Ke2', 'Bg5')).toEqual(['missed-pin'])
   })
 
+  it('does not match a capture that is simply recaptured', () => {
+    const bishop = 'r1bqkb1r/ppp1nppp/5n2/3pp1B1/4P3/2NP4/PPP2PPP/R2QKBNR w KQkq - 0 6'
+    expect(classifyMistake(flag(bishop, 'a3', 'Bxf6'))).toEqual([])
+    expect(black('6k1/8/8/8/6b1/5N2/4N1P1/3QK3', 'Kh8', 'Bxf3')).toEqual([])
+  })
+
+  it('does not match when the piece behind is worth no more than the pinning piece', () => {
+    // A rook lined up against a defended knight with a rook behind it.
+    expect(white('4r1k1/8/4n3/8/8/8/8/R4K2', 'Kg2', 'Re1')).toEqual([])
+  })
+
   it('does not match a pawn in front of the king', () => {
     expect(white('4k3/4p3/8/8/8/8/8/R5K1', 'Kf2', 'Re1')).toEqual([])
   })
@@ -266,6 +332,12 @@ describe('missed-pin', () => {
 describe('missed-skewer', () => {
   it('matches a rook check with an undefended rook behind the king', () => {
     expect(white('4r3/8/8/4k3/8/8/8/R5K1', 'Kf2', 'Re1+')).toEqual(['missed-skewer'])
+    expect(black('r5k1/8/8/8/4K3/8/8/4R3', 'Kf7', 'Re8+')).toEqual(['missed-skewer'])
+  })
+
+  it('does not match a rook trade with check', () => {
+    expect(white('3rk2r/8/8/8/8/8/8/3RK3', 'Ke2', 'Rxd8+')).toEqual([])
+    expect(black('3rk3/8/8/8/8/8/8/3RK2R', 'Ke7', 'Rxd1+')).toEqual([])
   })
 
   it('matches a protected bishop attacking the queen with a rook behind it', () => {
@@ -305,6 +377,11 @@ describe('missed-discovered-attack', () => {
     expect(black('2k5/1b6/8/3n4/8/8/6Q1/4K3', 'Kd7', 'Nb4')).toEqual(['missed-discovered-attack'])
   })
 
+  it('matches even when the moved piece can be traded off', () => {
+    // Nxc6 bxc6 is an even trade, and the bishop on b2 then takes the queen.
+    expect(white('4k3/1p4q1/2b5/8/3N4/8/1B6/2K5', 'Kd2', 'Nxc6')).toEqual(['missed-discovered-attack'])
+  })
+
   it('does not match when the moved piece stays on the line', () => {
     expect(white('3q3k/8/8/8/3R4/8/8/3Q2K1', 'Kf2', 'Rd7')).toEqual([])
   })
@@ -319,6 +396,11 @@ describe('missed-discovered-attack', () => {
 })
 
 describe('classifyMistake', () => {
+  it('throws on a malformed position', () => {
+    const flagged = flag('r3k3/8/8/N7/8/8/8/4K3 w - - 0 1', 'Kd2', 'Nb3')
+    expect(() => classifyMistake({ ...flagged, fenBefore: 'not a fen' })).toThrow()
+  })
+
   it('decides only the mate labels when the played move is not legal', () => {
     const flagged = flag('r3k3/8/8/N7/8/8/8/4K3 w - - 0 1', 'Kd2', 'Nb3', { uci: 'a1a2', missedMate: true })
     expect(classifyMistake(flagged)).toEqual(['missed-mate'])
