@@ -47,7 +47,7 @@ describe('syncCards', () => {
 
     const result = await syncCards(store, { now: () => 1234 })
 
-    expect(result).toEqual({ completed: true, games: 2, trainable: 2, unknownSide: 0, created: 8, deleted: 0 })
+    expect(result).toEqual({ completed: true, games: 2, trainable: 2, unknownSide: 0, failed: 0, created: 8, deleted: 0 })
     const cards = await store.listCards()
     expect(cards.map((card) => card.id)).toEqual(drillIds(scandinavian(), scotch()))
     for (const card of cards) {
@@ -64,7 +64,7 @@ describe('syncCards', () => {
 
     const result = await syncCards(store)
 
-    expect(result).toEqual({ completed: true, games: 3, trainable: 0, unknownSide: 1, created: 0, deleted: 0 })
+    expect(result).toEqual({ completed: true, games: 3, trainable: 0, unknownSide: 1, failed: 0, created: 0, deleted: 0 })
     expect(await store.countCards()).toBe(0)
   })
 
@@ -111,7 +111,7 @@ describe('syncCards', () => {
     expect(await cardIds()).toEqual(drillIds(scandinavian()))
   })
 
-  it('deletes stray cards of a game it has gone through before', async () => {
+  it('deletes the cards of a stored game that has no analysis', async () => {
     await seed(scandinavian())
     await syncCards(store)
     await store.addGames([scotch().game])
@@ -122,6 +122,43 @@ describe('syncCards', () => {
     expect(await cardIds()).toEqual(drillIds(scandinavian()))
   })
 
+  it('puts right the cards of a game that was gone through before, and of no other', async () => {
+    await seed(scandinavian(), scotch())
+    await syncCards(store, { now: () => 1000 })
+    const cards = await store.listCards()
+    const mistakes = vi.spyOn(store, 'listGameMistakes')
+
+    // A card too many in one game, a card missing in the other.
+    await store.putCards([strayCard('scandi01', 3)])
+    expect(await syncCards(store)).toMatchObject({ created: 0, deleted: 1 })
+    expect(mistakes.mock.calls).toEqual([['scandi01']])
+    const missing = cards.find((card) => card.gameId === 'scotch01') as ReviewCard
+    await store.deleteCards([missing.id])
+    expect(await syncCards(store, { now: () => 1000 })).toMatchObject({ created: 1, deleted: 0 })
+    expect(mistakes.mock.calls).toEqual([['scandi01'], ['scotch01']])
+
+    expect(await store.listCards()).toEqual(cards)
+  })
+
+  it('goes on with the other games when the drills of one cannot be built', async () => {
+    await seed(scandinavian(), scotch(), scholars())
+    await store.putCards([strayCard('scotch01', 3), strayCard('gone')])
+    const build: typeof buildDrills = (game, analysis, mistakes) => {
+      if (game.id === 'scotch01') throw new Error('no such piece')
+      return buildDrills(game, analysis, mistakes)
+    }
+
+    const result = await syncCards(store, { build })
+
+    // The other games are done and the cards of no game are cleared. The broken game keeps its cards.
+    expect(result).toMatchObject({ completed: true, trainable: 3, failed: 1, created: 8, deleted: 1 })
+    expect(await cardIds()).toEqual([...drillIds(scandinavian(), scholars()), 'find-better-move:scotch01:3'].sort())
+
+    // It is tried again by the next run.
+    expect(await syncCards(store)).toMatchObject({ completed: true, failed: 0, created: 3, deleted: 1 })
+    expect(await cardIds()).toEqual(drillIds(scandinavian(), scotch(), scholars()))
+  })
+
   it('does nothing the second time and does not build the drills again', async () => {
     await seed(scandinavian(), scotch())
     await syncCards(store, { now: () => 1000 })
@@ -130,21 +167,30 @@ describe('syncCards', () => {
 
     const result = await syncCards(store, { now: () => 2000 })
 
-    expect(result).toEqual({ completed: true, games: 2, trainable: 2, unknownSide: 0, created: 0, deleted: 0 })
+    expect(result).toEqual({ completed: true, games: 2, trainable: 2, unknownSide: 0, failed: 0, created: 0, deleted: 0 })
     expect(await store.listCards()).toEqual(cards)
     expect(mistakes).not.toHaveBeenCalled()
   })
 
-  it('goes through a game again when it was analysed again', async () => {
+  it('goes through a game again when a new analysis flags other moves', async () => {
     const fixture = scandinavian()
     await seed(fixture, scotch())
     await syncCards(store)
     const mistakes = vi.spyOn(store, 'listGameMistakes')
 
+    // The same moves flagged again: nothing to do, and no record is read.
     await store.saveAnalysis({ ...fixture.analysis, analysedAt: fixture.analysis.analysedAt + 1 }, 0, fixture.mistakes)
-    await syncCards(store)
+    expect(await syncCards(store)).toMatchObject({ created: 0, deleted: 0 })
+    expect(mistakes).not.toHaveBeenCalled()
 
+    // One flagged move fewer: the store drops its cards, and the game is gone through again.
+    const fewer = fixture.mistakes.filter((mistake) => mistake.ply !== 24)
+    await store.saveAnalysis({ ...fixture.analysis, analysedAt: fixture.analysis.analysedAt + 2 }, 0, fewer)
+    await syncCards(store)
     expect(mistakes.mock.calls).toEqual([['scandi01']])
+    expect(await cardIds()).toEqual(
+      [...buildDrills(fixture.game, fixture.analysis, fewer).map((drill) => drill.id), ...drillIds(scotch())].sort(),
+    )
   })
 
   it('goes through every game again when the mistake labels get a new version', async () => {
@@ -244,7 +290,7 @@ describe('syncCards', () => {
 
     const stopped = await syncCards(store, { signal: controller.signal, pause: async () => controller.abort() })
 
-    expect(stopped).toMatchObject({ completed: false, games: 1 })
+    expect(stopped).toMatchObject({ completed: false, trainable: 1 })
     expect(mistakes).toHaveBeenCalledTimes(1)
     // Cards of other games are only cleared by a run that saw every game.
     expect(await store.getCard('find-better-move:gone:1')).toBeDefined()

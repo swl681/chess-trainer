@@ -39,6 +39,15 @@ export type MistakeDetailFields = Pick<LabelledMistake, 'labels' | 'phase' | 'cl
 
 export type SeverityCounts = Record<Severity, number>
 
+/** See `GameStore.listKeys`. */
+export interface StoredKeys {
+  games: string[]
+  analysed: string[]
+  failed: string[]
+  mistakes: string[]
+  cards: string[]
+}
+
 /** How often each kind of mistake and each game phase occurs in the stored mistakes. */
 export interface MistakePatterns {
   /** Mistakes per label. A mistake with several labels counts under each. */
@@ -531,6 +540,26 @@ export class GameStore {
       }
       throw error
     }
+  }
+
+  /**
+   * The keys of everything that drills are built from, read without the
+   * records themselves, so that this stays cheap with thousands of games:
+   * the ids of the stored games, of the games with an analysis, of those
+   * whose analysis failed, of the mistakes (`${gameId}:${ply}`) and of the
+   * review cards (`${kind}:${gameId}:${ply}`). All from one moment in time.
+   */
+  async listKeys(): Promise<StoredKeys> {
+    const tx = this.db.transaction(['games', 'analyses', 'mistakes', 'cards'])
+    const [games, analysed, failed, mistakes, cards] = await Promise.all([
+      tx.objectStore('games').getAllKeys(),
+      tx.objectStore('analyses').getAllKeys(),
+      tx.objectStore('analyses').index('error').getAllKeys(),
+      tx.objectStore('mistakes').getAllKeys(),
+      tx.objectStore('cards').getAllKeys(),
+    ])
+    await tx.done
+    return { games, analysed, failed, mistakes, cards }
   }
 
   /**

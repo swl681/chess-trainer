@@ -8,18 +8,21 @@ import type { GameStore } from '../store'
 import { createYielder } from '../yieldToPage'
 import { buildDrills } from './drills'
 import { newCard } from './scheduler'
-import type { ReviewCard } from './types'
+import type { Drill, ReviewCard } from './types'
 
 /**
- * Version of the rules by which drills are built. Raise it when
- * `buildDrills` changes what it builds, and every game is gone through again.
+ * Version of the rules by which drills are built, and of the record below.
+ * Raise it when `buildDrills` changes what it builds, and every game is gone
+ * through again: cards of drills that no longer exist are deleted, and the
+ * cards of the drills that still exist keep their progress.
  */
-export const SYNC_VERSION = '2'
+export const SYNC_VERSION = '3'
 
 /**
  * The setting that records which games were gone through, as JSON:
- * `{ stamp, games }`, where `games` maps a game id to the state of the game
- * at that time. A game whose state is unchanged is skipped by the next run.
+ * `{ stamp, games }`. `stamp` names the versions of the rules. `games` maps
+ * a game id to `{ m, c }`: the plies of its flagged moves and the ids of its
+ * cards, both as they were when the game was gone through.
  */
 export const SYNC_SETTING = 'cardSync'
 
@@ -35,6 +38,8 @@ export interface SyncOptions {
   pause?: () => Promise<void>
   /** Called when the run begins, which is later than the call when another run is under way. */
   onStart?: () => void
+  /** Builds the drills of one game. `buildDrills` by default. */
+  build?: typeof buildDrills
 }
 
 export interface SyncResult {
@@ -46,15 +51,25 @@ export interface SyncResult {
   trainable: number
   /** Games with a usable analysis whose user colour is not known. */
   unknownSide: number
+  /** Games whose drills could not be built because of an error. Their cards are left alone. */
+  failed: number
   /** Cards created in this run. */
   created: number
   /** Cards deleted in this run. */
   deleted: number
 }
 
+/** What was true of a game when it was last gone through. */
+interface GameRecord {
+  /** The plies of its flagged moves, in order, joined by commas. */
+  m: string
+  /** The ids of its cards, in order. */
+  c: string[]
+}
+
 interface Progress {
   stamp: string
-  games: Record<string, string>
+  games: Record<string, GameRecord>
 }
 
 /** The runs of one store: the last one started, and one that still waits. */
@@ -78,9 +93,16 @@ const slots = new WeakMap<GameStore, Slot>()
  *
  * The work is cheap to repeat and can be stopped at any time. Each game is
  * finished on its own, and the games gone through are recorded in the
- * setting `SYNC_SETTING`. A later run skips a game whose analysis time and
- * user colour are the same as recorded. Every game is gone through again
- * when `SYNC_VERSION` or the version of the mistake labels changes.
+ * setting `SYNC_SETTING`. A later run reads only the keys of the stored
+ * records (`GameStore.listKeys`) and skips a game whose flagged moves and
+ * whose cards are the ones recorded. So a card that appeared or went missing
+ * since then sends its game through again, and so does an analysis that
+ * flags other moves. An analysis that flags the same moves with other
+ * evaluations does not. Every game is gone through again when `SYNC_VERSION`
+ * or the version of the mistake labels changes.
+ *
+ * A game on which `buildDrills` throws is counted in `failed` and left as it
+ * is. It does not stop the run, and it is tried again by the next one.
  *
  * Runs on the same store never overlap. A call made while another run is
  * under way starts a new run after it, because the games may have changed in
@@ -113,7 +135,7 @@ export function syncCards(store: GameStore, options: SyncOptions = {}): Promise<
   return next
 }
 
-async function readProgress(store: GameStore, stamp: string): Promise<Record<string, string>> {
+async function readProgress(store: GameStore, stamp: string): Promise<Record<string, GameRecord>> {
   try {
     const saved = JSON.parse((await store.getSetting(SYNC_SETTING)) ?? 'null') as Partial<Progress> | null
     if (!saved || saved.stamp !== stamp || typeof saved.games !== 'object' || saved.games === null) return {}
@@ -123,49 +145,97 @@ async function readProgress(store: GameStore, stamp: string): Promise<Record<str
   }
 }
 
+/** Groups keys by the game they belong to. */
+function byGame(keys: string[], gameOf: (key: string) => string): Map<string, string[]> {
+  const groups = new Map<string, string[]>()
+  for (const key of keys) {
+    const gameId = gameOf(key)
+    const group = groups.get(gameId)
+    if (group) group.push(key)
+    else groups.set(gameId, [key])
+  }
+  return groups
+}
+
+/** The game of a mistake id, `${gameId}:${ply}`. */
+function gameOfMistake(id: string): string {
+  return id.slice(0, id.lastIndexOf(':'))
+}
+
+/** The game of a card id, `${kind}:${gameId}:${ply}`. */
+function gameOfCard(id: string): string {
+  return id.slice(id.indexOf(':') + 1, id.lastIndexOf(':'))
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index])
+}
+
 async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> {
-  const { signal, now = Date.now, pause = createYielder() } = options
-  const result: SyncResult = { completed: false, games: 0, trainable: 0, unknownSide: 0, created: 0, deleted: 0 }
+  const { signal, now = Date.now, pause = createYielder(), build = buildDrills } = options
+  const result: SyncResult = {
+    completed: false,
+    games: 0,
+    trainable: 0,
+    unknownSide: 0,
+    failed: 0,
+    created: 0,
+    deleted: 0,
+  }
   options.onStart?.()
   if (signal?.aborted) return result
 
   const stamp = `${SYNC_VERSION}|${(await store.getSetting(DETAILS_SETTING)) ?? ''}`
   const before = await readProgress(store, stamp)
-  const games = await store.listGames()
-  const cardIds = new Map<string, string[]>()
-  for (const card of await store.listCards()) {
-    const ids = cardIds.get(card.gameId)
-    if (ids) ids.push(card.id)
-    else cardIds.set(card.gameId, [card.id])
-  }
+  const keys = await store.listKeys()
+  const failedAnalyses = new Set(keys.failed)
+  const stored = new Set(keys.games)
+  const flagged = byGame(keys.mistakes, gameOfMistake)
+  const cardIds = byGame(keys.cards, gameOfCard)
+  result.games = keys.games.length
 
-  const done: Record<string, string> = {}
+  const done: Record<string, GameRecord> = {}
   const trainable = new Set<string>()
   let built = 0
   let stopped = false
-  for (const game of games) {
+  for (const gameId of keys.analysed) {
     if (signal?.aborted) {
       stopped = true
       break
     }
-    result.games++
-    const analysis = await store.getAnalysis(game.id)
-    if (!analysis || analysis.error !== undefined) continue
+    if (failedAnalyses.has(gameId) || !stored.has(gameId)) continue
+    const plies = (flagged.get(gameId) ?? [])
+      .map((id) => Number(id.slice(id.lastIndexOf(':') + 1)))
+      .sort((a, b) => a - b)
+      .join(',')
+    const existing = [...(cardIds.get(gameId) ?? [])].sort()
+    const known = before[gameId]
+    if (known && known.m === plies && sameIds(known.c, existing)) {
+      trainable.add(gameId)
+      result.trainable++
+      done[gameId] = known
+      continue
+    }
+
+    // Only now are the records themselves read.
+    const game = await store.getGame(gameId)
+    if (!game) continue
     if (game.userColor === undefined) {
       result.unknownSide++
       continue
     }
-    trainable.add(game.id)
+    trainable.add(gameId)
     result.trainable++
-    const state = `${analysis.analysedAt}|${game.userColor}`
-    if (before[game.id] === state) {
-      done[game.id] = state
+    const [analysis, mistakes] = await Promise.all([store.getAnalysis(gameId), store.listGameMistakes(gameId)])
+    let drills: Drill[]
+    try {
+      drills = build(game, analysis, mistakes)
+    } catch {
+      // Its cards stay as they are, and the next run tries the game again.
+      result.failed++
       continue
     }
-
-    const drills = buildDrills(game, analysis, await store.listGameMistakes(game.id))
     const wanted = new Set(drills.map((drill) => drill.id))
-    const existing = cardIds.get(game.id) ?? []
     const have = new Set(existing)
     const orphans = existing.filter((id) => !wanted.has(id))
     await store.deleteCards(orphans)
@@ -181,7 +251,7 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
     if (fresh.length > 0) await store.putCards(fresh)
     result.created += fresh.length
 
-    done[game.id] = state
+    done[gameId] = { m: plies, c: [...wanted].sort() }
     if (++built % SAVE_EVERY === 0) await saveProgress(store, { stamp, games: { ...before, ...done } })
     await pause()
   }

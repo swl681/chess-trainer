@@ -738,6 +738,21 @@ describe('GameStore cards', () => {
     expect(await store.countCards()).toBe(3)
   })
 
+  it('lists the keys of games, analyses, mistakes and cards without their records', async () => {
+    await store.addGames([game('a', 1), game('b', 2), game('c', 3)])
+    await store.saveAnalysis(analysis('a'), 1, [mistake(4), mistake(10)])
+    await store.saveAnalysis({ ...analysis('b'), error: 'broken' }, 2, [])
+    await store.putCards([card('a', 4), card('a', 4, 0, 'spot-threat')])
+
+    expect(await store.listKeys()).toEqual({
+      games: ['a', 'b', 'c'],
+      analysed: ['a', 'b'],
+      failed: ['b'],
+      mistakes: ['a:10', 'a:4'],
+      cards: ['find-better-move:a:4', 'spot-threat:a:4'],
+    })
+  })
+
   it('deletes cards by id and leaves the others of the game', async () => {
     await store.putCards([card('a', 1), card('a', 2), card('a', 2, 0, 'spot-threat'), card('b', 1)])
 
