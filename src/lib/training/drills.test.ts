@@ -2,12 +2,14 @@
 import { Chess } from 'chess.js'
 import { describe, expect, it } from 'vitest'
 import { BEFORE_BLUNDER_FEN } from '../__fixtures__/engine'
+import { winChance } from '../analysis/winChance'
 import { movesFromSan } from '../position'
 import type { LabelledMistake } from '../store'
 import { type DrillFixture, drillFixture, legals, scandinavian, scholars, scotch } from './drillFixtures'
 import {
   buildDrills,
   concreteThreats,
+  engineMove,
   findBetterMoveDrills,
   safeOrBlunderDrills,
   spotThreatDrills,
@@ -177,7 +179,7 @@ describe('spotThreatDrills', () => {
     expect(spotThreatDrills(game, mistakes)).toEqual(expected)
   })
 
-  it('lists a mate in one first, for Black as the user', () => {
+  it('lists only the mate in one when there is one, for Black as the user', () => {
     const { game, mistakes } = scholars()
     expect(spotThreatDrills(game, mistakes)).toEqual([
       {
@@ -189,19 +191,47 @@ describe('spotThreatDrills', () => {
         labels: ['allowed-mate', 'missed-threat'],
         fen: BEFORE_BLUNDER_FEN,
         threatFen: 'r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 3 3',
-        // Qxf7# is mate. Bxf7+ wins a pawn.
-        threats: ['h5f7', 'c4f7'],
+        // Qxf7# is the threat. Bxf7+ only wins a pawn and is not listed.
+        threats: ['h5f7'],
       },
     ])
   })
 
-  it('lists every capture that wins material, largest gain first', () => {
-    const { game, mistakes } = legals()
+  it('lists every capture that wins a piece, and no capture that wins only a pawn', () => {
+    const { game, mistakes } = withMistake(legals(), 9, { labels: ['allowed-mate', 'missed-threat'] })
     const [drill] = spotThreatDrills(game, mistakes)
     expect(drill.ply).toBe(9)
     expect(drill.fen).toBe(BEFORE_BXD1)
-    // Two ways to win the bishop on g4, then two ways to win the pawn on f7.
-    expect(drill.threats).toEqual(['d1g4', 'e5g4', 'c4f7', 'e5f7'])
+    // Two ways to win the bishop on g4. The two ways to win the pawn on f7 are left out.
+    expect(drill.threats).toEqual(['d1g4', 'e5g4'])
+  })
+
+  it('builds nothing for an allowed mate when no mate in one was there before the move', () => {
+    // 5... Bxd1 allows a mate in two. Before it White could only win the bishop.
+    const { game, mistakes } = legals()
+    expect(mistakes.find((mistake) => mistake.ply === 9)?.labels).toEqual(['allowed-mate'])
+    expect(spotThreatDrills(game, mistakes)).toEqual([])
+  })
+
+  it('builds nothing about an unrelated pawn for an allowed mate', () => {
+    // 5... Qd8 lets 6. Qxf7# in. Before it White could only take the pawn on b5.
+    const { game, mistakes } = drillFixture('unrelat1', 'e4 e5 Qh5 Nc6 Bc4 Qe7 Nc3 b5 a3 Qd8 Qxf7#', 'black', {
+      9: { cp: 60, best: 'b5c4' },
+      10: { mate: 1, best: 'h5f7' },
+      11: { mate: 0 },
+    })
+    expect(mistakes.map((mistake) => [mistake.ply, mistake.san, mistake.labels])).toEqual([
+      [9, 'Qd8', ['allowed-mate', 'missed-capture']],
+    ])
+    expect(spotThreatDrills(game, mistakes)).toEqual([])
+    // Even as a missed threat, the pawn is not a threat worth a drill.
+    const relabelled = mistakes.map((mistake): LabelledMistake => ({ ...mistake, labels: ['missed-threat'] }))
+    expect(spotThreatDrills(game, relabelled)).toEqual([])
+  })
+
+  it('builds a drill for an allowed mate when the mate was already threatened', () => {
+    const { game, mistakes } = withMistake(scholars(), 5, { labels: ['allowed-mate'] })
+    expect(spotThreatDrills(game, mistakes).map((drill) => drill.threats)).toEqual([['h5f7']])
   })
 
   it('needs the missed-threat or allowed-mate label', () => {
@@ -210,8 +240,11 @@ describe('spotThreatDrills', () => {
       const { game, mistakes } = withMistake(base, 24, { labels })
       expect(spotThreatDrills(game, mistakes)).toEqual([])
     }
+    // A capture threat is no drill for a mistake that is only an allowed mate.
     const { game, mistakes } = withMistake(base, 24, { labels: ['allowed-mate'] })
-    expect(plies(spotThreatDrills(game, mistakes))).toEqual([24])
+    expect(spotThreatDrills(game, mistakes)).toEqual([])
+    const both = withMistake(base, 24, { labels: ['allowed-mate', 'missed-threat'] })
+    expect(plies(spotThreatDrills(both.game, both.mistakes))).toEqual([24])
   })
 
   it('builds nothing when the opponent had no threat before the move', () => {
@@ -238,7 +271,8 @@ describe('spotThreatDrills', () => {
     }
     expect(spotThreatDrills(base.game, [inCheck])).toEqual([])
     // The same record one move earlier, where Black is not in check, does give a drill.
-    expect(plies(spotThreatDrills(base.game, base.mistakes))).toEqual([9])
+    const earlier = withMistake(base, 9, { labels: ['allowed-mate', 'missed-threat'] })
+    expect(plies(spotThreatDrills(earlier.game, earlier.mistakes))).toEqual([9])
   })
 
   it("builds nothing from the opponent's mistakes or without a user colour", () => {
@@ -256,8 +290,24 @@ describe('concreteThreats', () => {
   it('does not list a capture that loses material', () => {
     // Qxe5+ would lose the queen to the knight. Qxh7 would lose it to the rook.
     const threats = concreteThreats(new Chess('r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 3 3'))
-    expect(threats).not.toContain('h5e5')
-    expect(threats).not.toContain('h5h7')
+    expect(threats).toEqual(['h5f7'])
+  })
+
+  it('lists a capture only when it wins at least two pawns', () => {
+    const threats = (fen: string) => concreteThreats(new Chess(fen))
+    // A rook for a rook.
+    expect(threats('3rk3/8/8/8/8/8/8/3RK3 w - - 0 1')).toEqual([])
+    // A free pawn.
+    expect(threats('4k3/8/8/3p4/8/8/8/3RK3 w - - 0 1')).toEqual([])
+    // A knight for a defended rook wins two.
+    expect(threats('3rk3/8/4N3/8/8/8/8/4K3 w - - 0 1')).toEqual(['e6d8'])
+    // A free knight.
+    expect(threats('4k3/8/8/3n4/8/8/8/3RK3 w - - 0 1')).toEqual(['d1d5'])
+  })
+
+  it('lists only the mates when there is a mate, even next to a free rook', () => {
+    // Ra8 is mate. Kxh2 would win the rook.
+    expect(concreteThreats(new Chess('6k1/5ppp/8/8/8/8/R6r/R5K1 w - - 0 1'))).toEqual(['a2a8'])
   })
 })
 
@@ -468,6 +518,106 @@ describe('safeOrBlunderDrills', () => {
     ])
   })
 
+  describe('a move that leaves another piece to be taken', () => {
+    const range = (from: number, to: number, cp: number) =>
+      Object.fromEntries(Array.from({ length: to - from + 1 }, (_, at) => [from + at, { cp }]))
+    // 7. Nf5 leaves the bishop on g5, which h6 attacks, to hxg5. White is a queen up, so the
+    // winning chance hardly moves.
+    const whiteMoves = 'e4 e5 Nf3 Qh4 Nxh4 Ba3 Nxa3 d6 d4 Nf6 Bg5 h6 Nf5 hxg5 Qh5 Rxh5 Nc4'
+    // The same for Black: 7... Nf4 leaves the bishop on g4 to hxg4.
+    const blackMoves = 'e4 e5 Qh5 Nf6 a3 Nxh5 Ba6 Nxa6 d3 d5 Nf3 Bg4 h3 Nf4 hxg4 Qh4 Rxh4 Nc5'
+    const safeSans = (fixture: DrillFixture) =>
+      safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9 })
+        .filter((drill) => !drill.isBlunder)
+        .map((drill) => drill.candidateSan)
+
+    it('is not offered as safe, for White', () => {
+      const fixture = drillFixture('hangs0w', whiteMoves, 'white', {
+        ...range(4, 5, 900),
+        ...range(6, 12, 1300),
+        ...range(13, 14, 950),
+        ...range(15, 17, 50),
+      })
+      const drills = safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes)
+      expect(drills.some((drill) => drill.isBlunder)).toBe(true)
+      expect(safeSans(fixture)).not.toContain('Nf5')
+      expect(safeSans(fixture)).toEqual(['Nxh4', 'Nxa3', 'd4'])
+    })
+
+    it('is not offered as safe, for Black', () => {
+      const fixture = drillFixture('hangs0b', blackMoves, 'black', {
+        ...range(4, 6, -900),
+        ...range(7, 13, -1300),
+        ...range(14, 15, -950),
+        ...range(16, 18, -50),
+      })
+      const drills = safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes)
+      expect(drills.some((drill) => drill.isBlunder)).toBe(true)
+      expect(safeSans(fixture)).not.toContain('Nf4')
+      expect(safeSans(fixture)).toEqual(['Nxh5', 'Nxa6', 'd5'])
+    })
+
+    it('is not offered as safe even when the evaluation did not move at all', () => {
+      // Only the queen blunder is flagged, and the evaluation stays put over the knight move.
+      const white = drillFixture('hangs1w', whiteMoves, 'white', { ...range(4, 14, 1300), ...range(15, 17, 50) })
+      expect(white.mistakes.map((mistake) => mistake.san)).toEqual(['Qh4', 'Qh5'])
+      expect(safeSans(white)).toEqual(['Nxh4', 'Nxa3', 'd4'])
+      const black = drillFixture('hangs1b', blackMoves, 'black', { ...range(4, 15, -1300), ...range(16, 18, -50) })
+      expect(black.mistakes.map((mistake) => mistake.san)).toEqual(['Qh4'])
+      expect(safeSans(black)).toEqual(['Nxh5', 'Nxa6', 'd5'])
+    })
+  })
+
+  it('does not offer a move as safe when it drops over 100 centipawns in a lopsided position', () => {
+    const base = scotch()
+    // 8... Nxe4 is Black's move at ply 15. For Black a higher evaluation is a drop.
+    const pick = (before: number, after: number) => {
+      const evals = base.analysis.evals.map((evaluation, at) =>
+        at === 15 ? { cp: before } : at === 16 ? { cp: after } : evaluation,
+      )
+      return safeOrBlunderDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss: 1 })
+        .filter((drill) => !drill.isBlunder)
+        .map((drill) => drill.candidateSan)
+    }
+    expect(pick(-1300, -1100)).toEqual(['exd4'])
+    expect(pick(-1300, -1199)).toEqual(['exd4'])
+    expect(pick(-1300, -1200)).toEqual(['Nxe4'])
+    expect(pick(-1300, -1500)).toEqual(['Nxe4'])
+    // Lost positions count too, and so does a position that only becomes lopsided.
+    expect(pick(1300, 1500)).toEqual(['exd4'])
+    expect(pick(-650, -500)).toEqual(['exd4'])
+    expect(pick(-500, -350)).toEqual(['Nxe4'])
+    expect(pick(-600, -450)).toEqual(['Nxe4'])
+    // With the sides swapped these would be gains for White, not drops for Black.
+    expect(pick(-1100, -1300)).toEqual(['Nxe4'])
+  })
+
+  it('offers a move whose loss equals safeMaxLoss and not one just above it', () => {
+    const base = scotch()
+    const evals = base.analysis.evals.map((evaluation, at) => (at === 15 ? { cp: 20 } : at === 16 ? { cp: 60 } : evaluation))
+    const loss = winChance({ cp: 20 }, 'b', 'b') - winChance({ cp: 60 }, 'b', 'w')
+    expect(loss).toBeGreaterThan(0.02)
+    const pick = (safeMaxLoss: number) =>
+      safeOrBlunderDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss })
+        .filter((drill) => !drill.isBlunder)
+        .map((drill) => drill.candidateSan)
+    expect(pick(loss)).toEqual(['Nxe4'])
+    expect(pick(loss - 1e-9)).toEqual(['exd4'])
+  })
+
+  it('reads safePerBlunder as a whole number that is not negative', () => {
+    const { game, analysis, mistakes } = scotch()
+    const count = (safePerBlunder: number) =>
+      safeOrBlunderDrills(game, analysis, mistakes, { safePerBlunder }).filter((drill) => !drill.isBlunder).length
+    expect(count(2.9)).toBe(2)
+    expect(count(0.9)).toBe(0)
+    expect(count(-3)).toBe(0)
+    // Not a finite number: the default of 1.
+    expect(count(Number.NaN)).toBe(1)
+    expect(count(Number.POSITIVE_INFINITY)).toBe(1)
+    expect(count(Number.NEGATIVE_INFINITY)).toBe(1)
+  })
+
   it('offers no safe moves without a complete analysis, and still builds the blunder', () => {
     const { game, analysis, mistakes } = scotch()
     const short = { ...analysis, evals: analysis.evals.slice(0, -1) }
@@ -531,6 +681,26 @@ describe('buildDrills', () => {
     const known = scandinavian()
     expect(buildDrills({ ...known.game, moves: 'e4 e5 Qh8' }, known.analysis, known.mistakes)).toEqual([])
     expect(buildDrills(known.game, known.analysis, [])).toEqual([])
+  })
+})
+
+describe('engineMove', () => {
+  it('reads castling written as king takes rook, for both colours and both sides', () => {
+    const uci = (fen: string, move: string) => {
+      const found = engineMove(new Chess(fen), move)
+      return found && found.from + found.to
+    }
+    const white = 'r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1'
+    const black = 'r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1'
+    expect(uci(white, 'e1h1')).toBe('e1g1')
+    expect(uci(white, 'e1a1')).toBe('e1c1')
+    expect(uci(white, 'e1g1')).toBe('e1g1')
+    expect(uci(black, 'e8h8')).toBe('e8g8')
+    expect(uci(black, 'e8a8')).toBe('e8c8')
+    // Not when castling is not allowed, and not for another piece.
+    expect(uci('r3k2r/8/8/8/8/8/8/R3K2R w kq - 0 1', 'e1h1')).toBeUndefined()
+    expect(uci(white, 'a1h1')).toBeUndefined()
+    expect(uci(white, 'e1h4')).toBeUndefined()
   })
 })
 

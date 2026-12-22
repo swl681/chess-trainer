@@ -93,7 +93,7 @@ describe('judgeFindBetterMove', () => {
 
   it('rejects a move that is not legal', async () => {
     const engine = fakeEngine()
-    for (const attempt of ['d2d5', 'e1a1', 'nonsense', '']) {
+    for (const attempt of ['d2d5', 'e1b1', 'a1e1', 'nonsense', '']) {
       expect(await judgeFindBetterMove(white, attempt, engine)).toEqual({
         correct: false,
         message: 'That is not a legal move. The best move was O-O-O.',
@@ -101,6 +101,93 @@ describe('judgeFindBetterMove', () => {
       })
     }
     expect(engine.calls).toEqual([])
+  })
+
+  it('reads castling written as king takes rook', async () => {
+    // Castling long is the best move here.
+    expect(await judgeFindBetterMove(white, 'e1a1')).toEqual({ correct: true, message: 'Correct.' })
+    // Castling short is legal too, and is judged like any other move.
+    expect(await judgeFindBetterMove(white, 'e1h1')).toEqual({
+      correct: false,
+      message: 'Not quite. The best move was O-O-O.',
+      showUci: 'e1c1',
+    })
+    const engine = scripted(white.fen, { e1g1: { cp: 20 }, e1c1: { cp: 20 } })
+    expect((await judgeFindBetterMove(white, 'e1h1', engine)).correct).toBe(true)
+    // A drill where castling was the move played in the game.
+    const castled: FindBetterMoveDrill = { ...white, playedUci: 'e1g1', playedSan: 'O-O', bestUci: 'd2e3' }
+    expect(validateDrill(castled)).toBeNull()
+    expect((await judgeFindBetterMove(castled, 'e1h1')).message).toBe(
+      'That is the move you played in the game. The best move was Be3.',
+    )
+  })
+
+  it('rejects a move that allows mate when the best move does not, whatever the winning chance', async () => {
+    // Black is lost after the best move too, so the winning chance is 0 either way.
+    const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
+      judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
+    expect(await judge(black, 'd7d6', { cp: 1000 }, { mate: 1 })).toEqual({
+      correct: false,
+      message: 'That allows mate. The best move was g6.',
+      showUci: 'g7g6',
+    })
+    expect(await judge(white, 'd2e3', { cp: -1000 }, { mate: -1 })).toEqual({
+      correct: false,
+      message: 'That allows mate. The best move was O-O-O.',
+      showUci: 'e1c1',
+    })
+    // When the best move is mated as well, a slower or faster mate makes no difference.
+    expect((await judge(black, 'd7d6', { mate: 5 }, { mate: 1 })).correct).toBe(true)
+    expect((await judge(white, 'd2e3', { mate: -5 }, { mate: -1 })).correct).toBe(true)
+    // A mate for the user is not a mate allowed.
+    expect((await judge(black, 'd7d6', { cp: -1000 }, { mate: -1 })).correct).toBe(true)
+    expect((await judge(white, 'd2e3', { cp: 1000 }, { mate: 1 })).correct).toBe(true)
+  })
+
+  it('rejects a move that gives up a forced mate, whatever the winning chance', async () => {
+    const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
+      judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
+    expect(await judge(black, 'd7d6', { mate: -2 }, { cp: -900 })).toEqual({
+      correct: false,
+      message: 'That lets the mate slip. The best move was g6.',
+      showUci: 'g7g6',
+    })
+    expect(await judge(white, 'd2e3', { mate: 2 }, { cp: 900 })).toEqual({
+      correct: false,
+      message: 'That lets the mate slip. The best move was O-O-O.',
+      showUci: 'e1c1',
+    })
+    // A slower mate is still a mate.
+    expect((await judge(black, 'd7d6', { mate: -2 }, { mate: -6 })).correct).toBe(true)
+    expect((await judge(white, 'd2e3', { mate: 2 }, { mate: 6 })).correct).toBe(true)
+  })
+
+  it('rejects a move that stalemates when the best move wins, without searching the stalemate', async () => {
+    // Qg6 leaves the black king without a move. Qe5+ keeps the win.
+    const drill: FindBetterMoveDrill = {
+      kind: 'find-better-move',
+      id: 'find-better-move:endgame1:78',
+      gameId: 'endgame1',
+      ply: 78,
+      orientation: 'white',
+      labels: [],
+      fen: '7k/5K2/8/6Q1/8/8/8/8 w - - 0 40',
+      playedUci: 'g5a5',
+      playedSan: 'Qa5',
+      bestUci: 'g5e5',
+    }
+    expect(validateDrill(drill)).toBeNull()
+    expect(new Chess(after(drill.fen, 'g5g6')).isStalemate()).toBe(true)
+    const engine = scripted(drill.fen, { g5e5: { cp: 900 } })
+    expect(await judgeFindBetterMove(drill, 'g5g6', engine)).toEqual({
+      correct: false,
+      message: 'Not quite. The best move was Qe5+.',
+      showUci: 'g5e5',
+    })
+    expect(engine.calls).toEqual([{ fen: after(drill.fen, 'g5e5'), depth: 10 }])
+    // And it is as good as the best move when that only draws.
+    const drawn = scripted(drill.fen, { g5e5: { cp: 0 } })
+    expect((await judgeFindBetterMove(drill, 'g5g6', drawn)).correct).toBe(true)
   })
 
   it('always accepts checkmate', async () => {
@@ -195,7 +282,7 @@ describe('judgeFindBetterMove', () => {
     const engine = scripted(mating.fen, { c4f7: { cp: 300 } })
     expect(await judgeFindBetterMove(mating, 'c4f7', engine)).toEqual({
       correct: false,
-      message: 'Not quite. The best move was Qxf7#.',
+      message: 'That lets the mate slip. The best move was Qxf7#.',
       showUci: 'h5f7',
     })
     expect(engine.calls).toHaveLength(1)
@@ -253,14 +340,16 @@ describe('judgeSpotThreat', () => {
   const capture: SpotThreatDrill = pick(drillsOf(scandinavian()), 'spot-threat', 24)
 
   it('accepts any of the threats and names it', () => {
-    expect(mate.threats).toEqual(['h5f7', 'c4f7'])
+    expect(mate.threats).toEqual(['h5f7'])
     expect(judgeSpotThreat(mate, 'h5f7')).toEqual({ correct: true, message: 'Correct. Qxf7# was the threat.' })
-    expect(judgeSpotThreat(mate, 'c4f7')).toEqual({ correct: true, message: 'Correct. Bxf7+ was the threat.' })
+    const two: SpotThreatDrill = { ...capture, threats: ['b5c4', 'f4f3'] }
+    expect(judgeSpotThreat(two, 'f4f3')).toEqual({ correct: true, message: 'Correct. Qxf3 was the threat.' })
     expect(judgeSpotThreat(capture, 'b5c4')).toEqual({ correct: true, message: 'Correct. bxc4 was the threat.' })
   })
 
   it('rejects any other move and shows the first threat', () => {
-    for (const attempt of ['h5e5', 'g1f3', 'f7h5', '']) {
+    // Bxf7+ wins a pawn, but the threat is the mate.
+    for (const attempt of ['c4f7', 'h5e5', 'g1f3', 'f7h5', '']) {
       expect(judgeSpotThreat(mate, attempt)).toEqual({
         correct: false,
         message: 'Not quite. The threat was Qxf7#.',

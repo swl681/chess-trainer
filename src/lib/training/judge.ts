@@ -5,8 +5,8 @@
 import { Chess, type Move } from 'chess.js'
 import { DEFAULT_THRESHOLDS } from '../analysis/findMistakes'
 import type { Engine, PositionEval } from '../analysis/types'
-import { winChance } from '../analysis/winChance'
-import { legalMove } from './drills'
+import { forcedMateFor, winChance } from '../analysis/winChance'
+import { engineMove, legalMove } from './drills'
 import type { DrillResult, FindBetterMoveDrill, SafeOrBlunderDrill, SpotThreatDrill, Uci } from './types'
 
 /** Default search depth for judging a move that is not the stored best move. */
@@ -56,15 +56,19 @@ async function evaluateAfter(move: Move, engine: Engine, depth: number, signal?:
  * Judges an attempt at a "find the better move" drill.
  *
  * In order:
- * 1. A move that is not legal is wrong.
+ * 1. A move that is not legal is wrong. Castling may be written as the king
+ *    move (e1g1) or as king takes rook (e1h1).
  * 2. The stored best move is correct.
  * 3. A move that gives checkmate is correct.
  * 4. The move played in the game is wrong, and the message says so.
  * 5. Without an engine every other move is wrong.
  * 6. With an engine, the position after the attempt and the position after
  *    the best move are searched to `depth` (10), the attempt first. The
- *    attempt is correct when the user's winning chance after it is less than
- *    `margin` (0.05) below the winning chance after the best move.
+ *    attempt is wrong when it gives the opponent a forced mate and the best
+ *    move does not, and when the best move keeps a forced mate for the user
+ *    and the attempt does not. Otherwise the attempt is correct when the
+ *    user's winning chance after it is less than `margin` (0.05) below the
+ *    winning chance after the best move.
  *    Evaluations are from White's point of view and are turned into the
  *    user's winning chance, whichever colour the user has.
  *
@@ -90,11 +94,13 @@ export async function judgeFindBetterMove(
   const bestSan = best?.san ?? drill.bestUci
   const wrong = (message: string): DrillResult => ({ correct: false, message, showUci: drill.bestUci })
 
-  const attempt = legalMove(chess, attemptUci)
+  // Castling may arrive written as king takes rook.
+  const attempt = engineMove(chess, attemptUci)
   if (!attempt) return wrong(`That is not a legal move. The best move was ${bestSan}.`)
-  if (attemptUci === drill.bestUci) return { correct: true, message: 'Correct.' }
+  const attempted = attempt.from + attempt.to + (attempt.promotion ?? '')
+  if (attempted === drill.bestUci) return { correct: true, message: 'Correct.' }
   if (attempt.san.endsWith('#')) return { correct: true, message: 'Correct, that is checkmate.' }
-  if (attemptUci === drill.playedUci) {
+  if (attempted === drill.playedUci) {
     return wrong(`That is the move you played in the game. The best move was ${bestSan}.`)
   }
   const notQuite = wrong(`Not quite. The best move was ${bestSan}.`)
@@ -103,7 +109,16 @@ export async function judgeFindBetterMove(
   const afterAttempt = await evaluateAfter(attempt, engine, depth, signal)
   const afterBest = await evaluateAfter(best, engine, depth, signal)
   if (signal?.aborted) throw abortError()
-  // In both positions the opponent is to move.
+  // In both positions the opponent is to move. The mate rules are those of
+  // `findMistakes`: winning chance alone cannot tell a mate from a big edge.
+  const mateAfterAttempt = forcedMateFor(afterAttempt, opponent)
+  const mateAfterBest = forcedMateFor(afterBest, opponent)
+  if (mateAfterAttempt === opponent && mateAfterBest !== opponent) {
+    return wrong(`That allows mate. The best move was ${bestSan}.`)
+  }
+  if (mateAfterBest === user && mateAfterAttempt !== user) {
+    return wrong(`That lets the mate slip. The best move was ${bestSan}.`)
+  }
   const loss = winChance(afterBest, user, opponent) - winChance(afterAttempt, user, opponent)
   if (loss < margin) {
     return { correct: true, message: `Good, that also works. The engine's choice was ${bestSan}.` }

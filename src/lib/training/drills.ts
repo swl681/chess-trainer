@@ -10,8 +10,9 @@
  * so is any drill that `validateDrill` rejects.
  */
 import { Chess, type Move, type PieceSymbol, type Square } from 'chess.js'
-import type { GameAnalysis } from '../analysis/types'
+import type { GameAnalysis, PositionEval } from '../analysis/types'
 import { forcedMateFor, winChance } from '../analysis/winChance'
+import { MIN_MATERIAL } from '../classify'
 import { PIECE_VALUE, afterPass, matesInOne, seeMove, tryMove, winningCaptures } from '../classify/board'
 import type { StoredGame } from '../game'
 import { movesFromSan, type PlayedMove } from '../position'
@@ -38,12 +39,25 @@ export interface SafeOrBlunderOptions {
    * which a move is flagged as an inaccuracy.
    */
   safeMaxLoss?: number
-  /** Safe moves to add for each blunder case, when the game has enough. Default 1. */
+  /**
+   * Safe moves to add for each blunder case, when the game has enough.
+   * Default 1. Rounded down to a whole number. A negative number counts as 0
+   * and a value that is not a finite number counts as the default.
+   */
   safePerBlunder?: number
 }
 
 /** Default for `SafeOrBlunderOptions.safeMaxLoss`. */
 export const SAFE_MAX_LOSS = 0.02
+
+/**
+ * Beyond this many centipawns for either side the winning chance curve is
+ * flat, so a safe move is also checked for its raw centipawn drop.
+ */
+export const LOPSIDED_CP = 600
+
+/** The largest centipawn drop a safe move may have in a lopsided position. */
+export const SAFE_MAX_CP_DROP = 100
 
 const UCI_PATTERN = /^[a-h][1-8][a-h][1-8][qrbn]?$/
 
@@ -87,14 +101,14 @@ export function legalMove(chess: Chess, uci: string | undefined): Move | undefin
 
 /**
  * Like `legalMove`, but also accepts castling written as "king takes own
- * rook" (e1h1), which some engines use. The move returned is the normal
- * king move (e1g1).
+ * rook" (e1h1), which some engines and boards use. The move returned is the
+ * normal king move (e1g1).
  */
-function engineMove(chess: Chess, uci: string | undefined): Move | undefined {
+export function engineMove(chess: Chess, uci: string | undefined): Move | undefined {
   const direct = legalMove(chess, uci)
   if (direct || !uci || !UCI_PATTERN.test(uci)) return direct
   const from = uci.slice(0, 2) as Square
-  if (chess.get(from)?.type !== 'k' || from[0] !== 'e' || uci.length !== 4) return undefined
+  if (chess.get(from)?.type !== 'k' || from[0] !== 'e' || uci.length !== 4 || uci[3] !== from[1]) return undefined
   if (uci[2] === 'h') return legalMove(chess, `${from}g${from[1]}`)
   if (uci[2] === 'a') return legalMove(chess, `${from}c${from[1]}`)
   return undefined
@@ -168,26 +182,37 @@ function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[])
   return valid(drills)
 }
 
+function byGainThenUci(a: { uci: Uci; gain: number }, b: { uci: Uci; gain: number }): number {
+  return b.gain - a.gain || (a.uci < b.uci ? -1 : a.uci > b.uci ? 1 : 0)
+}
+
+/** The mates in one of the side to move, in UCI order. */
+function mateThreats(position: Chess): Uci[] {
+  return matesInOne(position).map(uciOf).sort()
+}
+
 /**
  * The opponent's concrete threats in a position where the opponent is to
- * move: every mate in one, then every capture that wins material by
- * `seeMove`, largest gain first and then in UCI order. `winningCaptures`
- * decides whether there is a capture threat at all; every other capture that
- * also wins material is listed too, so that taking the same piece with
- * another piece is not marked wrong.
+ * move. When there is a mate in one, the threats are the mates in one and
+ * nothing else: next to a mate, winning a pawn or a piece is not the threat.
+ * Otherwise they are the captures that win at least `MIN_MATERIAL` (2 pawns)
+ * by `seeMove`, largest gain first and then in UCI order. This is the
+ * classifier's rule for a missed threat, which never concerns a pawn. Every
+ * such capture is listed, so that taking the same piece with another piece is
+ * not marked wrong. An even trade or the win of a pawn is not a threat.
  */
 export function concreteThreats(position: Chess): Uci[] {
-  const mates = matesInOne(position).map(uciOf).sort()
+  const mates = mateThreats(position)
+  if (mates.length > 0) return mates
   const captures: { uci: Uci; gain: number }[] = []
-  if (winningCaptures(position).length > 0) {
+  if (winningCaptures(position).some((capture) => capture.gain >= MIN_MATERIAL)) {
     for (const move of position.moves({ verbose: true })) {
       if (!move.captured) continue
       const gain = seeMove(position, move)
-      if (gain > 0) captures.push({ uci: uciOf(move), gain })
+      if (gain >= MIN_MATERIAL) captures.push({ uci: uciOf(move), gain })
     }
   }
-  captures.sort((a, b) => b.gain - a.gain || (a.uci < b.uci ? -1 : a.uci > b.uci ? 1 : 0))
-  return [...new Set([...mates, ...captures.map((capture) => capture.uci)])]
+  return captures.sort(byGainThenUci).map((capture) => capture.uci)
 }
 
 function spotThreat(context: GameContext, mistakes: readonly DrillMistake[]): SpotThreatDrill[] {
@@ -197,7 +222,9 @@ function spotThreat(context: GameContext, mistakes: readonly DrillMistake[]): Sp
     if (!load(mistake.fenBefore)) continue
     const passed = afterPass(mistake.fenBefore)
     if (!passed) continue
-    const threats = concreteThreats(passed)
+    // An allowed mate that is not also a missed threat is only a drill when
+    // the mate was already there before the move.
+    const threats = mistake.labels.includes('missed-threat') ? concreteThreats(passed) : mateThreats(passed)
     if (threats.length === 0) continue
     drills.push({
       kind: 'spot-threat',
@@ -224,13 +251,13 @@ function refutationOf(mistake: DrillMistake, analysis: GameAnalysis | undefined)
   const after = load(mistake.fenAfter)
   if (!after) return undefined
   if (mistake.labels.includes('allowed-mate')) {
-    const mates = matesInOne(after).map(uciOf).sort()
+    const mates = mateThreats(after)
     if (mates.length > 0) return mates[0]
   }
   if (mistake.labels.includes('hung-piece')) {
     const captures = winningCaptures(after)
       .map((capture) => ({ uci: uciOf(capture.move), gain: capture.gain }))
-      .sort((a, b) => b.gain - a.gain || (a.uci < b.uci ? -1 : 1))
+      .sort(byGainThenUci)
     if (captures.length > 0) return captures[0].uci
   }
   const best = engineMove(after, analysis?.evals[mistake.ply + 1]?.best)
@@ -246,8 +273,26 @@ interface SafeCandidate {
   value: number
 }
 
-function hasValue(evaluation: { cp?: number; mate?: number } | undefined): boolean {
+function hasValue(evaluation: PositionEval | undefined): boolean {
   return evaluation !== undefined && (evaluation.cp !== undefined || evaluation.mate !== undefined)
+}
+
+/**
+ * How many centipawns the mover lost, for a pair of evaluations of which at
+ * least one is lopsided (beyond `LOPSIDED_CP` for either side). 0 when
+ * neither is, or when either has no centipawn value.
+ */
+function cpDrop(before: PositionEval, after: PositionEval, side: Side): number {
+  if (before.cp === undefined || after.cp === undefined) return 0
+  if (Math.abs(before.cp) <= LOPSIDED_CP && Math.abs(after.cp) <= LOPSIDED_CP) return 0
+  return side === 'w' ? before.cp - after.cp : after.cp - before.cp
+}
+
+/** The number of safe moves to add for each blunder case. */
+function safePerBlunderOf(options: SafeOrBlunderOptions): number {
+  const value = options.safePerBlunder
+  if (value === undefined || !Number.isFinite(value)) return 1
+  return Math.max(0, Math.floor(value))
 }
 
 /** See `safeOrBlunderDrills` for the rule. */
@@ -270,6 +315,7 @@ function safeCandidates(
     if (forcedMateFor(evalAfter, opponent) === opponent) continue
     const loss = winChance(evalBefore, side, side) - winChance(evalAfter, side, opponent)
     if (loss > maxLoss) continue
+    if (cpDrop(evalBefore, evalAfter, side) > SAFE_MAX_CP_DROP) continue
 
     const before = new Chess(move.fenBefore)
     const made = legalMove(before, move.uci)
@@ -277,6 +323,11 @@ function safeCandidates(
     if (seeMove(before, made) < 0) continue
     const after = new Chess(move.fenAfter)
     if (after.isGameOver() || matesInOne(after).length > 0) continue
+    // The move must not leave anything else to be won, whether it was
+    // already hanging or not. The square the piece moved to is judged by
+    // `seeMove` above, which counts what the move itself took; a plain
+    // recapture there is a trade.
+    if (winningCaptures(after).some((capture) => capture.square !== made.to)) continue
     const attacked = after.attackers(made.to, opponent).length > 0
     const capture = made.captured !== undefined
     if (!attacked && !capture) continue
@@ -314,7 +365,7 @@ function safeOrBlunder(
   }
   const validBlunders = valid(blunders)
 
-  const wanted = Math.max(0, Math.floor(validBlunders.length * (options.safePerBlunder ?? 1)))
+  const wanted = validBlunders.length * safePerBlunderOf(options)
   const safe: SafeOrBlunderDrill[] = []
   if (usable && wanted > 0) {
     // Any flagged move is left out, whoever made it and whatever its severity.
@@ -358,9 +409,11 @@ export function findBetterMoveDrills(game: StoredGame, mistakes: readonly DrillM
  * severity, that is labelled `missed-threat` or `allowed-mate` and where the
  * opponent already had a concrete threat before the move. The threat is
  * looked for in the position before the mistake with the opponent to move,
- * as if the user had passed (`afterPass`): a mate in one, or a capture that
- * wins material by `seeMove`. `threats` lists them as `concreteThreats`
- * does, mates first.
+ * as if the user had passed (`afterPass`).
+ * - A mistake labelled `missed-threat` uses `concreteThreats`: the mates in
+ *   one when there are any, otherwise the captures that win at least 2 pawns.
+ * - A mistake labelled `allowed-mate` without `missed-threat` only counts
+ *   mates in one. A capture there would have nothing to do with the mate.
  *
  * No drill is built when the user was in check (passing is not possible) or
  * when no such threat exists, for example when the mate that was allowed only
@@ -397,8 +450,14 @@ export function spotThreatDrills(game: StoredGame, mistakes: readonly DrillMista
  * - the analysis has an evaluation with a value before and after it, the
  *   user's winning chance fell by at most `safeMaxLoss` (0.02), and the
  *   opponent has no forced mate after it;
+ * - when either evaluation is beyond 600 centipawns for one side, where the
+ *   winning chance hardly moves, the user lost at most 100 centipawns;
  * - it loses no material by `seeMove`, it does not end the game, and the
  *   opponent has no mate in one after it;
+ * - it leaves nothing else to be taken: after it the opponent has no capture
+ *   that wins material (`winningCaptures`) on another square than the one
+ *   moved to. It does not matter whether the piece was already hanging
+ *   before the move: ignoring a threat is not safe either;
  * - it looks like it needs checking: it is a capture, or the piece lands on
  *   a square that an opponent piece attacks.
  * The qualifying moves are ranked: captures onto an attacked square first,
