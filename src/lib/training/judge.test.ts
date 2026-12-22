@@ -144,22 +144,57 @@ describe('judgeFindBetterMove', () => {
     expect((await judge(white, 'd2e3', { cp: 1000 }, { mate: 1 })).correct).toBe(true)
   })
 
-  it('rejects a move that gives up a forced mate, whatever the winning chance', async () => {
+  it('rejects a move that gives up a short forced mate, whatever the winning chance', async () => {
     const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
       judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
-    expect(await judge(black, 'd7d6', { mate: -2 }, { cp: -900 })).toEqual({
+    // One more move to mate after the best move: a mate in two from the drill's position.
+    expect(await judge(black, 'd7d6', { mate: -1 }, { cp: -900 })).toEqual({
       correct: false,
       message: 'That lets the mate slip. The best move was g6.',
       showUci: 'g7g6',
     })
-    expect(await judge(white, 'd2e3', { mate: 2 }, { cp: 900 })).toEqual({
+    expect(await judge(white, 'd2e3', { mate: 1 }, { cp: 900 })).toEqual({
       correct: false,
       message: 'That lets the mate slip. The best move was O-O-O.',
       showUci: 'e1c1',
     })
     // A slower mate is still a mate.
-    expect((await judge(black, 'd7d6', { mate: -2 }, { mate: -6 })).correct).toBe(true)
-    expect((await judge(white, 'd2e3', { mate: 2 }, { mate: 6 })).correct).toBe(true)
+    expect((await judge(black, 'd7d6', { mate: -1 }, { mate: -6 })).correct).toBe(true)
+    expect((await judge(white, 'd2e3', { mate: 1 }, { mate: 6 })).correct).toBe(true)
+  })
+
+  it('accepts another crushing move next to a longer forced mate', async () => {
+    const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
+      judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
+    // Two or more moves to mate after the best move: a mate in three or more.
+    for (const mate of [2, 3, 9]) {
+      expect(await judge(white, 'd2e3', { mate }, { cp: 900 })).toEqual({
+        correct: true,
+        message: "Good, that also works. The engine's choice was O-O-O.",
+      })
+      expect(await judge(black, 'd7d6', { mate: -mate }, { cp: -900 })).toEqual({
+        correct: true,
+        message: "Good, that also works. The engine's choice was g6.",
+      })
+      // A move that throws most of the win away is still wrong, by the margin and without the mate message.
+      expect(await judge(white, 'd2e3', { mate }, { cp: 200 })).toEqual({
+        correct: false,
+        message: 'Not quite. The best move was O-O-O.',
+        showUci: 'e1c1',
+      })
+      expect(await judge(black, 'd7d6', { mate: -mate }, { cp: -200 })).toEqual({
+        correct: false,
+        message: 'Not quite. The best move was g6.',
+        showUci: 'g7g6',
+      })
+      // Allowing mate stays wrong whatever the best move had.
+      expect((await judge(white, 'd2e3', { mate }, { mate: -4 })).message).toBe(
+        'That allows mate. The best move was O-O-O.',
+      )
+      expect((await judge(black, 'd7d6', { mate: -mate }, { mate: 4 })).message).toBe(
+        'That allows mate. The best move was g6.',
+      )
+    }
   })
 
   it('rejects a move that stalemates when the best move wins, without searching the stalemate', async () => {
@@ -367,8 +402,8 @@ describe('judgeSpotThreat', () => {
 describe('judgeSafeOrBlunder', () => {
   const mated: SafeOrBlunderDrill = pick(drillsOf(scholars()), 'safe-or-blunder', 5)
   const hung: SafeOrBlunderDrill = pick(drillsOf(scandinavian()), 'safe-or-blunder', 20)
-  const safeWhite: SafeOrBlunderDrill = pick(drillsOf(scandinavian()), 'safe-or-blunder', 2)
-  const safeBlack: SafeOrBlunderDrill = pick(drillsOf(scotch()), 'safe-or-blunder', 15)
+  const safeWhite: SafeOrBlunderDrill = pick(drillsOf(scandinavian()), 'safe-or-blunder', 14)
+  const safeBlack: SafeOrBlunderDrill = pick(drillsOf(scotch()), 'safe-or-blunder', 5)
 
   it('uses one blunder and one safe move of each colour', () => {
     expect([mated, hung, safeWhite, safeBlack].map((drill) => [drill.orientation, drill.isBlunder])).toEqual([
@@ -403,9 +438,9 @@ describe('judgeSafeOrBlunder', () => {
   })
 
   it('says that a safe move was safe', () => {
-    expect(judgeSafeOrBlunder(safeWhite, 'safe')).toEqual({ correct: true, message: 'Correct. exd5 was safe.' })
-    expect(judgeSafeOrBlunder(safeWhite, 'blunder')).toEqual({ correct: false, message: 'Not quite. exd5 was safe.' })
-    expect(judgeSafeOrBlunder(safeBlack, 'safe')).toEqual({ correct: true, message: 'Correct. Nxe4 was safe.' })
-    expect(judgeSafeOrBlunder(safeBlack, 'blunder')).toEqual({ correct: false, message: 'Not quite. Nxe4 was safe.' })
+    expect(judgeSafeOrBlunder(safeWhite, 'safe')).toEqual({ correct: true, message: 'Correct. h3 was safe.' })
+    expect(judgeSafeOrBlunder(safeWhite, 'blunder')).toEqual({ correct: false, message: 'Not quite. h3 was safe.' })
+    expect(judgeSafeOrBlunder(safeBlack, 'safe')).toEqual({ correct: true, message: 'Correct. exd4 was safe.' })
+    expect(judgeSafeOrBlunder(safeBlack, 'blunder')).toEqual({ correct: false, message: 'Not quite. exd4 was safe.' })
   })
 })

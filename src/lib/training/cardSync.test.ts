@@ -3,7 +3,7 @@ import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DETAILS_SETTING } from '../analysis/backfill'
 import { GameStore } from '../store'
-import { SYNC_SETTING, syncCards } from './cardSync'
+import { SYNC_SETTING, SYNC_VERSION, syncCards } from './cardSync'
 import { type DrillFixture, legals, scandinavian, scholars, scotch } from './drillFixtures'
 import { buildDrills } from './drills'
 import { newCard, review } from './scheduler'
@@ -155,6 +155,32 @@ describe('syncCards', () => {
     await store.setSetting(DETAILS_SETTING, 'next')
     await syncCards(store)
 
+    expect(mistakes).toHaveBeenCalledTimes(2)
+  })
+
+  it('goes through every game again when the rules for building drills get a new version', async () => {
+    await seed(scandinavian(), scotch())
+    await syncCards(store, { now: () => 1000 })
+    const recorded = JSON.parse((await store.getSetting(SYNC_SETTING)) as string) as { stamp: string }
+    expect(recorded.stamp).toBe(`${SYNC_VERSION}|`)
+    // What an older version of the app left behind: its own record that every
+    // game is done, a card for a drill the new rules no longer build, an
+    // answered card whose drill still exists, and no card for a new drill.
+    const [kept, gone, ...others] = await store.listCards()
+    const answered = review(kept, true, 2000)
+    await store.putCards([answered, strayCard('scandi01', 6), strayCard('scotch01', 3)])
+    await store.deleteCards([gone.id])
+    await store.setSetting(SYNC_SETTING, JSON.stringify({ ...recorded, stamp: `${Number(SYNC_VERSION) - 1}|` }))
+    const mistakes = vi.spyOn(store, 'listGameMistakes')
+
+    const result = await syncCards(store, { now: () => 3000 })
+
+    expect(result).toMatchObject({ completed: true, created: 1, deleted: 2 })
+    expect(mistakes).toHaveBeenCalledTimes(2)
+    expect(await store.listCards()).toEqual([answered, { ...gone, dueAt: 3000, createdAt: 3000 }, ...others])
+    // The new version is recorded, so the next run skips the games again.
+    expect(JSON.parse((await store.getSetting(SYNC_SETTING)) as string)).toMatchObject({ stamp: `${SYNC_VERSION}|` })
+    await syncCards(store)
     expect(mistakes).toHaveBeenCalledTimes(2)
   })
 

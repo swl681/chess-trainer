@@ -6,6 +6,7 @@ import { scandinavian, scholars } from './drillFixtures'
 import { buildDrills } from './drills'
 import { newCard, review } from './scheduler'
 import {
+  SESSION_GAME_LIMIT,
   SESSION_NEW_LIMIT,
   SESSION_SIZE,
   createDrillLoader,
@@ -92,12 +93,52 @@ describe('planSession', () => {
 
     // The first card of a position stays, the others wait for a later session.
     expect(ids(session)).toEqual(['find-better-move:a:20', 'find-better-move:a:24', 'safe-or-blunder:b:20'])
+    // With room for more of one game, the same position is still used once.
+    expect(ids(await planSession(cards, NOW, loaderWithout(), { gameLimit: 9 }))).toEqual([
+      'find-better-move:a:20',
+      'find-better-move:a:24',
+      'safe-or-blunder:b:20',
+    ])
   })
 
   it('keeps the overdue card when a new card shares its position', async () => {
     const cards = [fresh('find-better-move', 'a', 20), overdue('safe-or-blunder', 'a', 20, 1)]
 
     expect(ids(await planSession(cards, NOW, loaderWithout()))).toEqual(['safe-or-blunder:a:20'])
+  })
+
+  it('takes at most two drills of one game and fills the places from other games', async () => {
+    const cards = [
+      ...[2, 4, 6, 8].map((ply, n) => overdue('find-better-move', 'a', ply, 40 - n)),
+      overdue('find-better-move', 'b', 2, 10),
+      overdue('spot-threat', 'b', 4, 9),
+      overdue('safe-or-blunder', 'b', 6, 8),
+      overdue('find-better-move', 'c', 2, 1),
+    ]
+
+    const session = await planSession(cards, NOW, loaderWithout())
+
+    expect(ids(session)).toEqual([
+      'find-better-move:a:2',
+      'find-better-move:a:4',
+      'find-better-move:b:2',
+      'spot-threat:b:4',
+      'find-better-move:c:2',
+    ])
+    expect(SESSION_GAME_LIMIT).toBe(2)
+    expect(ids(await planSession(cards, NOW, loaderWithout(), { gameLimit: 1 }))).toEqual([
+      'find-better-move:a:2',
+      'find-better-move:b:2',
+      'find-better-move:c:2',
+    ])
+  })
+
+  it('does not count a card without a drill against the limit of its game', async () => {
+    const cards = [2, 4, 6].map((ply, n) => overdue('find-better-move', 'a', ply, 40 - n))
+
+    const session = await planSession(cards, NOW, loaderWithout('find-better-move:a:2'))
+
+    expect(ids(session)).toEqual(['find-better-move:a:4', 'find-better-move:a:6'])
   })
 
   it('drops cards without a drill and fills their places', async () => {

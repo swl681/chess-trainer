@@ -41,6 +41,14 @@ function withEval(fixture: DrillFixture, index: number, best: string | undefined
   return { ...fixture, analysis: { ...fixture.analysis, evals } }
 }
 
+/**
+ * `safeOrBlunderDrills` without the rule that the position must stay calm.
+ * The tests of the other rules for safe moves use games in which a blunder
+ * follows a few moves later, so they switch that one rule off.
+ */
+const safeDrills: typeof safeOrBlunderDrills = (game, analysis, mistakes, options = {}) =>
+  safeOrBlunderDrills(game, analysis, mistakes, { calmMovesAfter: 0, ...options })
+
 const all = (fixture: DrillFixture) => buildDrills(fixture.game, fixture.analysis, fixture.mistakes)
 const plies = (drills: Drill[]) => drills.map((drill) => drill.ply)
 
@@ -116,7 +124,7 @@ describe('findBetterMoveDrills', () => {
 
   it("builds nothing from the opponent's mistakes", () => {
     // As Black, the only flagged Black move is 3... Qa5.
-    const { game, mistakes } = scandinavian('black')
+    const { game, mistakes } = withMistake(scandinavian('black'), 5, { labels: ['missed-capture'] })
     expect(plies(findBetterMoveDrills(game, mistakes))).toEqual([5])
     // As White, that move gives nothing, and neither do Black's in the other games.
     expect(plies(findBetterMoveDrills(scandinavian().game, mistakes))).not.toContain(5)
@@ -311,6 +319,141 @@ describe('concreteThreats', () => {
   })
 })
 
+describe('findBetterMoveDrills, which mistakes are worth a drill', () => {
+  /** Whether the hung bishop of the fixture still gives a drill after a change to its mistake. */
+  const white = (change: Partial<LabelledMistake>) => {
+    const { game, mistakes } = withMistake(scandinavian(), 20, change)
+    return plies(findBetterMoveDrills(game, mistakes)).includes(20)
+  }
+  const black = (change: Partial<LabelledMistake>) => {
+    const { game, mistakes } = withMistake(scotch(), 19, change)
+    return plies(findBetterMoveDrills(game, mistakes)).includes(19)
+  }
+
+  it('builds a drill for a blunder with or without a label', () => {
+    expect(white({ labels: [] })).toBe(true)
+    expect(black({ labels: [] })).toBe(true)
+    expect(plies(findBetterMoveDrills(legals().game, legals().mistakes))).toEqual([7, 9])
+  })
+
+  it('builds a drill for a mistake only when it has a label', () => {
+    expect(white({ severity: 'mistake' })).toBe(true)
+    expect(white({ severity: 'mistake', labels: [] })).toBe(false)
+    expect(white({ severity: 'mistake', labels: ['missed-fork'] })).toBe(true)
+    expect(black({ severity: 'mistake' })).toBe(true)
+    expect(black({ severity: 'mistake', labels: [] })).toBe(false)
+    expect(white({ severity: 'inaccuracy' })).toBe(false)
+    expect(black({ severity: 'inaccuracy', labels: ['hung-piece'] })).toBe(false)
+  })
+
+  it('builds no drill when the user was still clearly winning after the move', () => {
+    // 298 centipawns are just under a winning chance of 0.75 and 299 just over.
+    expect(winChance({ cp: 298 }, 'w', 'b')).toBeLessThan(0.75)
+    expect(winChance({ cp: 299 }, 'w', 'b')).toBeGreaterThan(0.75)
+    expect(white({ evalAfter: { cp: 298 } })).toBe(true)
+    expect(white({ evalAfter: { cp: 299 } })).toBe(false)
+    expect(white({ evalBefore: { cp: 900 }, evalAfter: { cp: 500 } })).toBe(false)
+    expect(white({ evalBefore: { mate: 6 }, evalAfter: { mate: 9 } })).toBe(false)
+    // The same numbers are bad news for White, so the drill stays.
+    expect(white({ evalAfter: { cp: -299 } })).toBe(true)
+    // Evaluations are from White's side: for Black the sign turns round.
+    expect(black({ evalAfter: { cp: -298 } })).toBe(true)
+    expect(black({ evalAfter: { cp: -299 } })).toBe(false)
+    expect(black({ evalBefore: { mate: -6 }, evalAfter: { mate: -9 } })).toBe(false)
+    expect(black({ evalAfter: { cp: 299 } })).toBe(true)
+  })
+
+  it('still builds a drill for a missed mate in one or two in a won position', () => {
+    for (const evalAfter of [{ cp: 900 }, { mate: 7 }]) {
+      expect(white({ evalBefore: { mate: 1 }, evalAfter })).toBe(true)
+      expect(white({ evalBefore: { mate: 2 }, evalAfter })).toBe(true)
+      expect(white({ evalBefore: { mate: 3 }, evalAfter })).toBe(false)
+      expect(white({ evalBefore: { mate: 6 }, evalAfter })).toBe(false)
+      // A mate for the other side before the move is no mate the user missed.
+      expect(white({ evalBefore: { mate: -2 }, evalAfter })).toBe(false)
+      expect(white({ evalBefore: { mate: 0 }, evalAfter })).toBe(false)
+    }
+    for (const evalAfter of [{ cp: -900 }, { mate: -7 }]) {
+      expect(black({ evalBefore: { mate: -1 }, evalAfter })).toBe(true)
+      expect(black({ evalBefore: { mate: -2 }, evalAfter })).toBe(true)
+      expect(black({ evalBefore: { mate: -3 }, evalAfter })).toBe(false)
+      expect(black({ evalBefore: { mate: 2 }, evalAfter })).toBe(false)
+    }
+    // A long mate missed is still a drill when the win is gone with it.
+    expect(white({ evalBefore: { mate: 6 }, evalAfter: { cp: 100 } })).toBe(true)
+    expect(black({ evalBefore: { mate: -6 }, evalAfter: { cp: -100 } })).toBe(true)
+  })
+
+  /**
+   * White can take on d5 from the second move on and never does. Flagged for
+   * White: plies 2, 4, 6, 8, 10 and 12, each time a blunder with exd5 best.
+   */
+  const neverTakes = () => {
+    const evals: Record<number, { cp: number; best?: string }> = {}
+    for (const ply of [2, 4, 6, 8, 10, 12]) evals[ply] = { cp: 300, best: 'e4d5' }
+    return drillFixture('repeat01', 'e4 d5 a3 a6 b3 b6 c3 c6 d3 h6 h3 g6 g3 f6 Nd2', 'white', evals)
+  }
+
+  it('keeps only the first of several drills in a row with the same answer', () => {
+    const fixture = neverTakes()
+    const white = fixture.mistakes.filter((mistake) => mistake.color === 'w')
+    expect(white.map((mistake) => [mistake.ply, mistake.severity, mistake.bestMove])).toEqual(
+      [2, 4, 6, 8, 10, 12].map((ply) => [ply, 'blunder', 'e4d5']),
+    )
+    // Ply 10 is 8 plies after the first drill and is left out, ply 12 is 10 after it.
+    expect(plies(findBetterMoveDrills(fixture.game, fixture.mistakes))).toEqual([2, 12])
+  })
+
+  it('keeps a drill with another answer, and counts the distance from the drill that was kept', () => {
+    const other = withMistake(neverTakes(), 6, { bestMove: 'g1f3' })
+    expect(plies(findBetterMoveDrills(other.game, other.mistakes))).toEqual([2, 6, 12])
+    // Without the first mistake the second one is the drill, and ply 12 is within 8 plies of it.
+    const fixture = neverTakes()
+    const later = fixture.mistakes.filter((mistake) => mistake.ply !== 2)
+    expect(plies(findBetterMoveDrills(fixture.game, later))).toEqual([4])
+    // A mistake that gives no drill of its own (here an unlabelled mistake) hides nothing.
+    const quiet = withMistake(neverTakes(), 2, { severity: 'mistake', labels: [] })
+    expect(plies(findBetterMoveDrills(quiet.game, quiet.mistakes))).toEqual([4])
+  })
+})
+
+describe('safeOrBlunderDrills, moves that are not offered as safe', () => {
+  const safe = (fixture: DrillFixture, options = {}) =>
+    safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9, ...options })
+      .filter((drill) => !drill.isBlunder)
+      .map((drill) => drill.candidateSan)
+
+  it('leaves out a move when one of the next two moves of the user is a mistake or a blunder', () => {
+    // White: 2. exd5 is followed by the mistake 4. Bc4, and 10. g4 by the blunder 11. Bf4.
+    expect(safe(scandinavian())).toEqual(['h3'])
+    expect(safe(scandinavian(), { calmMovesAfter: 1 })).toEqual(['exd5', 'h3'])
+    expect(safe(scandinavian(), { calmMovesAfter: 0 })).toEqual(['exd5', 'h3', 'g4'])
+    // An inaccuracy does not count as trouble.
+    expect(safe(withMistake(scandinavian(), 6, { severity: 'inaccuracy' }))).toEqual(['exd5', 'h3'])
+    // Black: 8... Nxe4 is two moves before the blunder 10... Bf5, and 7... g5 three.
+    expect(safe(scotch())).toEqual(['exd4', 'h6', 'g5'])
+    expect(safe(scotch(), { calmMovesAfter: 1 })).toEqual(['exd4', 'h6', 'g5', 'Nxe4'])
+    expect(safe(scotch(), { calmMovesAfter: 0 })).toEqual(['exd4', 'h6', 'g5', 'Nxe4', 'd5'])
+    expect(safe(scotch(), { calmMovesAfter: Number.NaN })).toEqual(['exd4', 'h6', 'g5', 'Nxe4', 'd5'])
+  })
+
+  it('leaves out a move played while in check', () => {
+    // 4. Be2 answers a check on a square the queen attacks. 6. Bh6 hangs the bishop.
+    const fixture = drillFixture('check001', 'e4 d5 exd5 Qxd5 Nc3 Qe5+ Be2 Bg4 d4 Qe6 Bh6 Nxh6 Nf3', 'white', {
+      10: { cp: 30, best: 'g1f3' },
+      11: { cp: -350, best: 'g8h6' },
+      12: { cp: -350 },
+      13: { cp: -350 },
+    })
+    expect(fixture.mistakes.map((m) => [m.ply, m.san, m.severity, m.labels.join(',')])).toEqual([
+      [10, 'Bh6', 'blunder', 'hung-piece'],
+    ])
+    const offered = safe(fixture, { calmMovesAfter: 0 })
+    expect(offered).toContain('exd5')
+    expect(offered).not.toContain('Be2')
+  })
+})
+
 describe('safeOrBlunderDrills', () => {
   it('builds the blunder with its refutation and one safe move to match', () => {
     const { game, analysis, mistakes } = scandinavian()
@@ -341,20 +484,20 @@ describe('safeOrBlunderDrills', () => {
         refutationUci: 'c7f4',
       },
     ]
-    expect(safeOrBlunderDrills(game, analysis, mistakes)).toEqual(expected)
+    expect(safeDrills(game, analysis, mistakes)).toEqual(expected)
   })
 
   it('finds the refutation of a hung piece without the engine', () => {
     const base = scotch()
     const stripped = withEval(base, 20, undefined)
-    const [safe, blunder] = safeOrBlunderDrills(stripped.game, stripped.analysis, stripped.mistakes)
+    const [safe, blunder] = safeDrills(stripped.game, stripped.analysis, stripped.mistakes)
     expect(blunder).toMatchObject({ ply: 19, orientation: 'black', candidateSan: 'Bf5', refutationUci: 'd4f5' })
     expect(safe).toMatchObject({ ply: 15, orientation: 'black', candidateSan: 'Nxe4', isBlunder: false })
   })
 
   it('finds a mate in one without the engine', () => {
     const base = withEval(scholars(), 6, undefined)
-    expect(safeOrBlunderDrills(base.game, base.analysis, base.mistakes)).toEqual([
+    expect(safeDrills(base.game, base.analysis, base.mistakes)).toEqual([
       {
         kind: 'safe-or-blunder',
         id: 'safe-or-blunder:scholar1:5',
@@ -373,7 +516,7 @@ describe('safeOrBlunderDrills', () => {
 
   it("uses the engine's reply when the mate takes longer", () => {
     const { game, analysis, mistakes } = legals()
-    const drills = safeOrBlunderDrills(game, analysis, mistakes)
+    const drills = safeDrills(game, analysis, mistakes)
     expect(drills).toHaveLength(1)
     expect(drills[0]).toMatchObject({ ply: 9, candidateSan: 'Bxd1', isBlunder: true, refutationUci: 'c4f7' })
   })
@@ -382,10 +525,10 @@ describe('safeOrBlunderDrills', () => {
     const base = legals()
     for (const best of [undefined, 'c4c5', 'e8e7']) {
       const { game, analysis, mistakes } = withEval(base, 10, best)
-      expect(safeOrBlunderDrills(game, analysis, mistakes), String(best)).toEqual([])
+      expect(safeDrills(game, analysis, mistakes), String(best)).toEqual([])
     }
-    expect(safeOrBlunderDrills(base.game, undefined, base.mistakes)).toEqual([])
-    expect(safeOrBlunderDrills(base.game, { ...base.analysis, gameId: 'other' }, base.mistakes)).toEqual([])
+    expect(safeDrills(base.game, undefined, base.mistakes)).toEqual([])
+    expect(safeDrills(base.game, { ...base.analysis, gameId: 'other' }, base.mistakes)).toEqual([])
   })
 
   it('needs a mistake or blunder labelled hung-piece or allowed-mate', () => {
@@ -397,16 +540,16 @@ describe('safeOrBlunderDrills', () => {
     ]
     for (const change of changes) {
       const { game, analysis, mistakes } = withMistake(base, 20, change)
-      expect(safeOrBlunderDrills(game, analysis, mistakes)).toEqual([])
+      expect(safeDrills(game, analysis, mistakes)).toEqual([])
     }
     const asMistake = withMistake(base, 20, { severity: 'mistake' })
-    expect(plies(safeOrBlunderDrills(asMistake.game, asMistake.analysis, asMistake.mistakes))).toEqual([2, 20])
+    expect(plies(safeDrills(asMistake.game, asMistake.analysis, asMistake.mistakes))).toEqual([2, 20])
   })
 
   it('ranks safe moves: captures onto attacked squares, then quiet moves onto them, bigger pieces first', () => {
     const black = scotch()
     const pick = (fixture: DrillFixture, safePerBlunder: number) =>
-      safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder })
+      safeDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder })
         .filter((drill) => !drill.isBlunder)
         .map((drill) => drill.candidateSan)
     expect(pick(black, 1)).toEqual(['Nxe4'])
@@ -423,7 +566,7 @@ describe('safeOrBlunderDrills', () => {
     for (const fixture of [scandinavian(), scotch()]) {
       const side = fixture.game.userColor === 'white' ? 0 : 1
       const flagged = new Set(fixture.mistakes.map((mistake) => mistake.ply))
-      const safe = safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9 }).filter(
+      const safe = safeDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9 }).filter(
         (drill) => !drill.isBlunder,
       )
       expect(safe.length).toBeGreaterThan(1)
@@ -450,7 +593,7 @@ describe('safeOrBlunderDrills', () => {
       severity: 'inaccuracy',
       labels: [],
     }
-    const drills = safeOrBlunderDrills(base.game, base.analysis, [inaccuracy, blunder])
+    const drills = safeDrills(base.game, base.analysis, [inaccuracy, blunder])
     expect(drills.map((drill) => drill.candidateSan)).toEqual(['exd4', 'Bf5'])
   })
 
@@ -458,7 +601,7 @@ describe('safeOrBlunderDrills', () => {
     const base = scotch()
     const pick = (evalAfter: object, safeMaxLoss?: number) => {
       const evals = base.analysis.evals.map((evaluation, at) => (at === 16 ? evalAfter : evaluation))
-      return safeOrBlunderDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss })
+      return safeDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss })
         .filter((drill) => !drill.isBlunder)
         .map((drill) => drill.candidateSan)
     }
@@ -475,7 +618,7 @@ describe('safeOrBlunderDrills', () => {
   it('does not offer a move as safe when the opponent already had a forced mate', () => {
     const base = scotch()
     const evals = base.analysis.evals.map((evaluation, at) => (at === 15 ? { mate: 4 } : at === 16 ? { mate: 3 } : evaluation))
-    const drills = safeOrBlunderDrills(base.game, { ...base.analysis, evals }, base.mistakes)
+    const drills = safeDrills(base.game, { ...base.analysis, evals }, base.mistakes)
     expect(drills.map((drill) => drill.candidateSan)).toEqual(['exd4', 'Bf5'])
   })
 
@@ -486,7 +629,7 @@ describe('safeOrBlunderDrills', () => {
     const mistakes = base.mistakes
       .filter((mistake) => mistake.ply === 24)
       .map((mistake): LabelledMistake => ({ ...mistake, labels: ['hung-piece'] }))
-    const drills = safeOrBlunderDrills(base.game, { ...base.analysis, evals }, mistakes, { safePerBlunder: 9 })
+    const drills = safeDrills(base.game, { ...base.analysis, evals }, mistakes, { safePerBlunder: 9 })
     expect(drills.map((drill) => [drill.candidateSan, drill.isBlunder, drill.refutationUci])).toEqual([
       ['exd5', false, undefined],
       ['h3', false, undefined],
@@ -510,7 +653,7 @@ describe('safeOrBlunderDrills', () => {
       allowedMate: false,
       labels: ['hung-piece'],
     }
-    const drills = safeOrBlunderDrills(base.game, base.analysis, [flagged], { safePerBlunder: 9 })
+    const drills = safeDrills(base.game, base.analysis, [flagged], { safePerBlunder: 9 })
     for (const drill of drills) expect(validateDrill(drill)).toBeNull()
     expect(drills.map((drill) => [drill.ply, drill.candidateSan, drill.isBlunder])).toEqual([
       [3, 'exd4', false],
@@ -527,7 +670,7 @@ describe('safeOrBlunderDrills', () => {
     // The same for Black: 7... Nf4 leaves the bishop on g4 to hxg4.
     const blackMoves = 'e4 e5 Qh5 Nf6 a3 Nxh5 Ba6 Nxa6 d3 d5 Nf3 Bg4 h3 Nf4 hxg4 Qh4 Rxh4 Nc5'
     const safeSans = (fixture: DrillFixture) =>
-      safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9 })
+      safeDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9 })
         .filter((drill) => !drill.isBlunder)
         .map((drill) => drill.candidateSan)
 
@@ -538,7 +681,7 @@ describe('safeOrBlunderDrills', () => {
         ...range(13, 14, 950),
         ...range(15, 17, 50),
       })
-      const drills = safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes)
+      const drills = safeDrills(fixture.game, fixture.analysis, fixture.mistakes)
       expect(drills.some((drill) => drill.isBlunder)).toBe(true)
       expect(safeSans(fixture)).not.toContain('Nf5')
       expect(safeSans(fixture)).toEqual(['Nxh4', 'Nxa3', 'd4'])
@@ -551,7 +694,7 @@ describe('safeOrBlunderDrills', () => {
         ...range(14, 15, -950),
         ...range(16, 18, -50),
       })
-      const drills = safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes)
+      const drills = safeDrills(fixture.game, fixture.analysis, fixture.mistakes)
       expect(drills.some((drill) => drill.isBlunder)).toBe(true)
       expect(safeSans(fixture)).not.toContain('Nf4')
       expect(safeSans(fixture)).toEqual(['Nxh5', 'Nxa6', 'd5'])
@@ -575,7 +718,7 @@ describe('safeOrBlunderDrills', () => {
       const evals = base.analysis.evals.map((evaluation, at) =>
         at === 15 ? { cp: before } : at === 16 ? { cp: after } : evaluation,
       )
-      return safeOrBlunderDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss: 1 })
+      return safeDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss: 1 })
         .filter((drill) => !drill.isBlunder)
         .map((drill) => drill.candidateSan)
     }
@@ -598,7 +741,7 @@ describe('safeOrBlunderDrills', () => {
     const loss = winChance({ cp: 20 }, 'b', 'b') - winChance({ cp: 60 }, 'b', 'w')
     expect(loss).toBeGreaterThan(0.02)
     const pick = (safeMaxLoss: number) =>
-      safeOrBlunderDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss })
+      safeDrills(base.game, { ...base.analysis, evals }, base.mistakes, { safeMaxLoss })
         .filter((drill) => !drill.isBlunder)
         .map((drill) => drill.candidateSan)
     expect(pick(loss)).toEqual(['Nxe4'])
@@ -608,7 +751,7 @@ describe('safeOrBlunderDrills', () => {
   it('reads safePerBlunder as a whole number that is not negative', () => {
     const { game, analysis, mistakes } = scotch()
     const count = (safePerBlunder: number) =>
-      safeOrBlunderDrills(game, analysis, mistakes, { safePerBlunder }).filter((drill) => !drill.isBlunder).length
+      safeDrills(game, analysis, mistakes, { safePerBlunder }).filter((drill) => !drill.isBlunder).length
     expect(count(2.9)).toBe(2)
     expect(count(0.9)).toBe(0)
     expect(count(-3)).toBe(0)
@@ -621,19 +764,26 @@ describe('safeOrBlunderDrills', () => {
   it('offers no safe moves without a complete analysis, and still builds the blunder', () => {
     const { game, analysis, mistakes } = scotch()
     const short = { ...analysis, evals: analysis.evals.slice(0, -1) }
-    expect(plies(safeOrBlunderDrills(game, short, mistakes))).toEqual([19])
-    expect(plies(safeOrBlunderDrills(game, undefined, mistakes))).toEqual([19])
+    expect(plies(safeDrills(game, short, mistakes))).toEqual([19])
+    expect(plies(safeDrills(game, undefined, mistakes))).toEqual([19])
   })
 
   it("builds nothing from the opponent's mistakes or without a user colour", () => {
     const { analysis, mistakes } = scotch()
-    expect(safeOrBlunderDrills(scotch('white').game, analysis, mistakes)).toEqual([])
-    expect(safeOrBlunderDrills(scotch('unknown').game, analysis, mistakes)).toEqual([])
+    expect(safeDrills(scotch('white').game, analysis, mistakes)).toEqual([])
+    expect(safeDrills(scotch('unknown').game, analysis, mistakes)).toEqual([])
   })
 })
 
 describe('buildDrills', () => {
-  const fixtures = () => [scandinavian(), scandinavian('black'), scotch(), scholars(), legals()]
+  const fixtures = () => [
+    scandinavian(),
+    // The one Black mistake of this game has no label, which alone gives no drill.
+    withMistake(scandinavian('black'), 5, { labels: ['missed-capture'] }),
+    scotch(),
+    scholars(),
+    legals(),
+  ]
 
   it('builds all three kinds with ids made of kind, game and ply', () => {
     const drills = all(scandinavian())
@@ -641,7 +791,7 @@ describe('buildDrills', () => {
       'find-better-move:scandi01:20',
       'find-better-move:scandi01:24',
       'spot-threat:scandi01:24',
-      'safe-or-blunder:scandi01:2',
+      'safe-or-blunder:scandi01:14',
       'safe-or-blunder:scandi01:20',
     ])
     expect(all(scholars()).map((drill) => drill.id)).toEqual([

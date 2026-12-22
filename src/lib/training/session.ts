@@ -14,6 +14,9 @@ export const SESSION_SIZE = 10
 /** The most never practised drills in one session. */
 export const SESSION_NEW_LIMIT = 5
 
+/** The most drills from one game in one session. */
+export const SESSION_GAME_LIMIT = 2
+
 /** A drill with the game it came from. */
 export interface LoadedDrill {
   drill: Drill
@@ -33,6 +36,8 @@ export interface PlanOptions {
   size?: number
   /** The most never practised drills. Default `SESSION_NEW_LIMIT`. */
   newLimit?: number
+  /** The most drills from one game. Default `SESSION_GAME_LIMIT`. */
+  gameLimit?: number
 }
 
 /**
@@ -45,7 +50,9 @@ export interface PlanOptions {
  * - a card whose drill `load` cannot find;
  * - a card on the same game and ply as a card already in the session. The
  *   three kinds of drill can share a position, and the answer to one gives
- *   the others away. The first stays, the rest wait for a later session.
+ *   the others away. The first stays, the rest wait for a later session;
+ * - a card of a game that already has `gameLimit` (2) drills in the session.
+ *   Drills of one game often turn on the same idea.
  *
  * Places freed this way are filled from the remaining due cards by the same
  * rule, until the session is full or no due card is left.
@@ -58,7 +65,8 @@ export async function planSession(
   load: DrillLoader,
   options: PlanOptions = {},
 ): Promise<SessionItem[]> {
-  const { size = SESSION_SIZE, newLimit = SESSION_NEW_LIMIT } = options
+  const { size = SESSION_SIZE, newLimit = SESSION_NEW_LIMIT, gameLimit = SESSION_GAME_LIMIT } = options
+  const perGame = new Map<string, number>()
   const session: SessionItem[] = []
   const positions = new Set<string>()
   let remaining = [...due]
@@ -69,9 +77,12 @@ export async function planSession(
     for (const card of picked) {
       const position = `${card.gameId}:${card.ply}`
       if (positions.has(position)) continue
+      const fromGame = perGame.get(card.gameId) ?? 0
+      if (fromGame >= gameLimit) continue
       const loaded = await load(card)
       if (!loaded) continue
       positions.add(position)
+      perGame.set(card.gameId, fromGame + 1)
       session.push({ card, ...loaded })
       if (isNew(card)) newCards++
     }

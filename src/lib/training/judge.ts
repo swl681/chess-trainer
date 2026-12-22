@@ -6,7 +6,7 @@ import { Chess, type Move } from 'chess.js'
 import { DEFAULT_THRESHOLDS } from '../analysis/findMistakes'
 import type { Engine, PositionEval } from '../analysis/types'
 import { forcedMateFor, winChance } from '../analysis/winChance'
-import { engineMove, legalMove } from './drills'
+import { SHORT_MATE_MOVES, engineMove, legalMove } from './drills'
 import type { DrillResult, FindBetterMoveDrill, SafeOrBlunderDrill, SpotThreatDrill, Uci } from './types'
 
 /** Default search depth for judging a move that is not the stored best move. */
@@ -65,8 +65,10 @@ async function evaluateAfter(move: Move, engine: Engine, depth: number, signal?:
  * 6. With an engine, the position after the attempt and the position after
  *    the best move are searched to `depth` (10), the attempt first. The
  *    attempt is wrong when it gives the opponent a forced mate and the best
- *    move does not, and when the best move keeps a forced mate for the user
- *    and the attempt does not. Otherwise the attempt is correct when the
+ *    move does not. It is also wrong when the best move keeps a short forced
+ *    mate for the user (at most `SHORT_MATE_MOVES`, 2, moves counted from the
+ *    drill's position) and the attempt keeps no forced mate at all. Next to
+ *    a longer mate any move is judged by the winning chance. Otherwise the attempt is correct when the
  *    user's winning chance after it is less than `margin` (0.05) below the
  *    winning chance after the best move.
  *    Evaluations are from White's point of view and are turned into the
@@ -116,7 +118,11 @@ export async function judgeFindBetterMove(
   if (mateAfterAttempt === opponent && mateAfterBest !== opponent) {
     return wrong(`That allows mate. The best move was ${bestSan}.`)
   }
-  if (mateAfterBest === user && mateAfterAttempt !== user) {
+  // After the best move the user needs one move fewer than before it. Only a
+  // short mate has to be found: next to a long one, another winning move is
+  // judged by the winning chance below like any other move.
+  const shortMate = Math.abs(afterBest.mate ?? Infinity) <= SHORT_MATE_MOVES - 1
+  if (mateAfterBest === user && mateAfterAttempt !== user && shortMate) {
     return wrong(`That lets the mate slip. The best move was ${bestSan}.`)
   }
   const loss = winChance(afterBest, user, opponent) - winChance(afterAttempt, user, opponent)

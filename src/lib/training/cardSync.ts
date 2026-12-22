@@ -14,7 +14,7 @@ import type { ReviewCard } from './types'
  * Version of the rules by which drills are built. Raise it when
  * `buildDrills` changes what it builds, and every game is gone through again.
  */
-export const SYNC_VERSION = '1'
+export const SYNC_VERSION = '2'
 
 /**
  * The setting that records which games were gone through, as JSON:

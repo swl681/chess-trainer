@@ -10,6 +10,7 @@
  * so is any drill that `validateDrill` rejects.
  */
 import { Chess, type Move, type PieceSymbol, type Square } from 'chess.js'
+import { DEFAULT_THRESHOLDS } from '../analysis/findMistakes'
 import type { GameAnalysis, PositionEval } from '../analysis/types'
 import { forcedMateFor, winChance } from '../analysis/winChance'
 import { MIN_MATERIAL } from '../classify'
@@ -45,6 +46,12 @@ export interface SafeOrBlunderOptions {
    * and a value that is not a finite number counts as the default.
    */
   safePerBlunder?: number
+  /**
+   * How many of the user's next moves must be free of mistakes and blunders
+   * for a move to be offered as safe. Default `CALM_MOVES_AFTER` (2).
+   * Rounded down. A negative number, or one that is not finite, counts as 0.
+   */
+  calmMovesAfter?: number
 }
 
 /** Default for `SafeOrBlunderOptions.safeMaxLoss`. */
@@ -58,6 +65,28 @@ export const LOPSIDED_CP = 600
 
 /** The largest centipawn drop a safe move may have in a lopsided position. */
 export const SAFE_MAX_CP_DROP = 100
+
+/**
+ * A forced mate in at most this many moves of the mating side counts as
+ * short: one a player is expected to find, and worth a drill even in a won
+ * position.
+ */
+export const SHORT_MATE_MOVES = 2
+
+/**
+ * A later mistake with the same best move as a drill of the same game at most
+ * this many plies earlier gives no drill of its own.
+ */
+export const SAME_ANSWER_PLIES = 8
+
+/**
+ * A move is not offered as a safe move when one of the user's next this many
+ * moves is a mistake or a blunder: the position was about to get difficult.
+ */
+export const CALM_MOVES_AFTER = 2
+
+/** The user's winning chance from which a position counts as clearly won. */
+export const CLEARLY_WINNING = DEFAULT_THRESHOLDS.clearlyWinning
 
 const UCI_PATTERN = /^[a-h][1-8][a-h][1-8][qrbn]?$/
 
@@ -159,14 +188,44 @@ function valid<T extends Drill>(drills: T[]): T[] {
   return drills.filter((drill) => validateDrill(drill) === null)
 }
 
+/**
+ * Whether the evaluation is a forced mate for `side` in at most
+ * `SHORT_MATE_MOVES` moves. A position that is already checkmate is not one.
+ */
+function shortMateFor(evaluation: PositionEval, side: Side): boolean {
+  const mate = evaluation.mate
+  if (mate === undefined || mate === 0) return false
+  return (side === 'w' ? mate > 0 : mate < 0) && Math.abs(mate) <= SHORT_MATE_MOVES
+}
+
+/** See `findBetterMoveDrills` for the rule. */
+function worthFinding(mistake: DrillMistake, side: Side): boolean {
+  if (mistake.severity === 'mistake') {
+    // An unlabelled mistake is mostly a matter of taste between quiet moves.
+    if (mistake.labels.length === 0) return false
+  } else if (mistake.severity !== 'blunder') {
+    return false
+  }
+  // Still clearly winning after the move played: only a short mate is worth finding.
+  const stillWinning = winChance(mistake.evalAfter, side, other(side)) >= CLEARLY_WINNING
+  return !stillWinning || shortMateFor(mistake.evalBefore, side)
+}
+
 function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[]): FindBetterMoveDrill[] {
   const drills: FindBetterMoveDrill[] = []
   for (const mistake of userMistakes(context, mistakes)) {
-    if (mistake.severity !== 'mistake' && mistake.severity !== 'blunder') continue
+    if (!worthFinding(mistake, context.side)) continue
     const before = load(mistake.fenBefore)
     const best = before && engineMove(before, mistake.bestMove)
     if (!best || uciOf(best) === mistake.uci) continue
-    drills.push({
+    const bestUci = uciOf(best)
+    // The same answer a few moves after an earlier drill of this game: the
+    // user kept missing one and the same move, and one drill covers it.
+    const repeated = drills.some(
+      (earlier) => earlier.bestUci === bestUci && mistake.ply - earlier.ply <= SAME_ANSWER_PLIES,
+    )
+    if (repeated) continue
+    const drill: FindBetterMoveDrill = {
       kind: 'find-better-move',
       id: drillId('find-better-move', context.gameId, mistake.ply),
       gameId: context.gameId,
@@ -176,10 +235,11 @@ function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[])
       fen: mistake.fenBefore,
       playedUci: mistake.uci,
       playedSan: mistake.san,
-      bestUci: uciOf(best),
-    })
+      bestUci,
+    }
+    if (validateDrill(drill) === null) drills.push(drill)
   }
-  return valid(drills)
+  return drills
 }
 
 function byGainThenUci(a: { uci: Uci; gain: number }, b: { uci: Uci; gain: number }): number {
@@ -300,7 +360,9 @@ function safeCandidates(
   context: GameContext,
   analysis: GameAnalysis,
   flaggedPlies: ReadonlySet<number>,
+  badPlies: ReadonlySet<number>,
   maxLoss: number,
+  calmMoves: number,
 ): SafeCandidate[] {
   const { moves, side } = context
   if (analysis.evals.length !== moves.length + 1) return []
@@ -317,7 +379,14 @@ function safeCandidates(
     if (loss > maxLoss) continue
     if (cpDrop(evalBefore, evalAfter, side) > SAFE_MAX_CP_DROP) continue
 
+    // Trouble on one of the user's next moves: the position was not a calm one.
+    let troubleAhead = false
+    for (let step = 1; step <= calmMoves; step++) troubleAhead ||= badPlies.has(move.ply + 2 * step)
+    if (troubleAhead) continue
+
     const before = new Chess(move.fenBefore)
+    // In check, or with one legal move, there was nothing to decide.
+    if (before.inCheck() || before.moves().length === 1) continue
     const made = legalMove(before, move.uci)
     if (!made) continue
     if (seeMove(before, made) < 0) continue
@@ -370,7 +439,20 @@ function safeOrBlunder(
   if (usable && wanted > 0) {
     // Any flagged move is left out, whoever made it and whatever its severity.
     const flaggedPlies = new Set(mistakes.map((mistake) => mistake.ply))
-    const candidates = safeCandidates(context, usable, flaggedPlies, options.safeMaxLoss ?? SAFE_MAX_LOSS)
+    const badPlies = new Set(
+      userMistakes(context, mistakes)
+        .filter((mistake) => mistake.severity !== 'inaccuracy')
+        .map((mistake) => mistake.ply),
+    )
+    const calm = options.calmMovesAfter ?? CALM_MOVES_AFTER
+    const candidates = safeCandidates(
+      context,
+      usable,
+      flaggedPlies,
+      badPlies,
+      options.safeMaxLoss ?? SAFE_MAX_LOSS,
+      Number.isFinite(calm) ? Math.max(0, Math.floor(calm)) : 0,
+    )
     for (const { move } of candidates) {
       if (safe.length === wanted) break
       const drill: SafeOrBlunderDrill = {
@@ -390,11 +472,22 @@ function safeOrBlunder(
 }
 
 /**
- * "Find the better move" drills: one for each of the user's mistakes of
- * severity `mistake` or `blunder` whose `bestMove` is legal in the position
- * before the mistake and differs from the move played. Inaccuracies give no
- * drill. A best move that an engine wrote as "king takes rook" castling is
- * stored as the normal king move.
+ * "Find the better move" drills, from the user's mistakes whose `bestMove` is
+ * legal in the position before the mistake and differs from the move played.
+ * A best move that an engine wrote as "king takes rook" castling is stored
+ * as the normal king move. A mistake gives a drill when all of these hold:
+ *
+ * - It is a `blunder`, or a `mistake` with at least one label. An unlabelled
+ *   mistake is mostly a choice between quiet moves, and an inaccuracy never
+ *   gives a drill.
+ * - The user was not still clearly winning after the move played (a winning
+ *   chance of `CLEARLY_WINNING`, 0.75, or more), unless the evaluation before
+ *   the move was a forced mate for the user in at most `SHORT_MATE_MOVES` (2)
+ *   moves. A missed mate in one or two is worth finding in any position, a
+ *   slower win in a won position is not.
+ * - No earlier drill of this game, at most `SAME_ANSWER_PLIES` (8) plies
+ *   before it, has the same best move. When one move was missed several
+ *   times in a row, only the first time is a drill.
  *
  * Returns the drills in ply order. Returns none when `game.userColor` is
  * unknown or the moves cannot be replayed.
@@ -459,7 +552,11 @@ export function spotThreatDrills(game: StoredGame, mistakes: readonly DrillMista
  *   moved to. It does not matter whether the piece was already hanging
  *   before the move: ignoring a threat is not safe either;
  * - it looks like it needs checking: it is a capture, or the piece lands on
- *   a square that an opponent piece attacks.
+ *   a square that an opponent piece attacks;
+ * - there was something to decide: the user was not in check and had more
+ *   than one legal move;
+ * - the position stayed calm: neither of the user's next `calmMovesAfter`
+ *   (2) moves is flagged as a mistake or a blunder.
  * The qualifying moves are ranked: captures onto an attacked square first,
  * then quiet moves onto an attacked square, then other captures; within a
  * group the more valuable moved piece first, then the earlier move. The top

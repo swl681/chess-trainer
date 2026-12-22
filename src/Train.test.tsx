@@ -279,7 +279,7 @@ it('asks the engine about another move, with one engine for the session', async 
   expect(await card('find-better-move:scandi01:20')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
 
   fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-  expect(await screen.findByText('Drill 2 of 5')).toBeInTheDocument()
+  expect(await screen.findByText('Drill 2 of 4')).toBeInTheDocument()
   expect(screen.getByRole('heading', { name: 'You played Bf5 here. Find a better move.' })).toHaveFocus()
   play('a6')
   expect(await screen.findByText('Not quite. The best move was Nxg3.')).toBeInTheDocument()
@@ -355,22 +355,22 @@ it('shows the threat after a wrong answer in a spot the threat drill', async () 
 })
 
 it('asks whether a safe move is safe', async () => {
-  await seed([scandinavian()], ['safe-or-blunder:scandi01:2'])
+  await seed([scandinavian()], ['safe-or-blunder:scandi01:14'])
   await startSession()
 
-  expect(screen.getByRole('heading', { name: 'You are about to play exd5. Is it safe?' })).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'You are about to play h3. Is it safe?' })).toBeInTheDocument()
   expect(screen.getByText(HABIT)).toBeInTheDocument()
   // The board only shows the move. There is nothing to play.
   expect(screen.queryByLabelText('Your move')).not.toBeInTheDocument()
   expect(screen.getByText(/the move you are about to play/, { selector: '.board-hidden p' })).toBeInTheDocument()
-  const answers = within(screen.getByRole('group', { name: 'Is exd5 safe?' }))
+  const answers = within(screen.getByRole('group', { name: 'Is h3 safe?' }))
 
   fireEvent.click(answers.getByRole('button', { name: 'Safe' }))
 
-  expect(await within((await train()).getByRole('status')).findByText('Correct. exd5 was safe.')).toBeInTheDocument()
+  expect(await within((await train()).getByRole('status')).findByText('Correct. h3 was safe.')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus()
   expect(screen.queryByRole('button', { name: 'Blunder' })).not.toBeInTheDocument()
-  expect(await card('safe-or-blunder:scandi01:2')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
+  expect(await card('safe-or-blunder:scandi01:14')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
 })
 
 it('shows the refutation when a blunder was called safe', async () => {
@@ -404,31 +404,26 @@ it('goes through a session and sums it up', async () => {
   await seed([scandinavian()])
   await startSession()
 
-  // Five new cards on three positions: one drill for each position.
-  expect(screen.getByText('Drill 1 of 3')).toBeInTheDocument()
+  // Five new cards of one game: a session takes two drills of a game.
+  expect(screen.getByText('Drill 1 of 2')).toBeInTheDocument()
   expect(screen.getByRole('heading', { name: 'You played Bf4 here. Find a better move.' })).toBeInTheDocument()
   play('O-O-O')
   fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
 
-  expect(await screen.findByText('Drill 2 of 3')).toBeInTheDocument()
+  expect(await screen.findByText('Drill 2 of 2')).toBeInTheDocument()
   expect(screen.getByRole('heading', { name: 'Your opponent is to move. What are they threatening?' })).toHaveFocus()
   play('h6')
   fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
 
-  expect(await screen.findByText('Drill 3 of 3')).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Blunder' }))
-  expect(await screen.findByText('Not quite. exd5 was safe.')).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-
   expect(await screen.findByRole('heading', { name: 'Session finished', level: 2 })).toHaveFocus()
-  expect((await train()).getByText('1 of 3 drills right')).toBeInTheDocument()
+  expect((await train()).getByText('1 of 2 drills right')).toBeInTheDocument()
   const missed = within((await train()).getByRole('list', { name: 'Missed drills by kind' })).getAllByRole('listitem')
-  expect(missed.map((item) => item.textContent)).toEqual(['1 spot the threat', '1 safe or blunder'])
-  expect((await train()).getByText('2 drills come back in 10 minutes.')).toBeInTheDocument()
+  expect(missed.map((item) => item.textContent)).toEqual(['1 spot the threat'])
+  expect((await train()).getByText('1 drill comes back in 10 minutes.')).toBeInTheDocument()
   const counts = within(await (await train()).findByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
-  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '2 new', '3 still being learned', '0 well known'])
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '3 new', '2 still being learned', '0 well known'])
 
-  // The two drills that shared a position with an earlier one are next.
+  // The drills that had to wait are next.
   fireEvent.click((await train()).getByRole('button', { name: 'Start another session' }))
   expect(await screen.findByText('Drill 1 of 2')).toBeInTheDocument()
   expect(screen.getByRole('heading', { name: 'You played a3 here. Find a better move.' })).toBeInTheDocument()
