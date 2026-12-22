@@ -168,8 +168,11 @@ Done:
   (`src/lib/training/cardSync.ts`). A drill without a card gets a new card, a
   card without a drill is deleted, and no other card is touched. This runs in
   the background when Train opens, when an analysis run ends and when old
-  mistakes got new labels. Games that were gone through are remembered, so a
-  repeat only reads each game's analysis time.
+  mistakes got new labels, but not while a drill session is on the screen.
+  Games that were gone through are remembered with their flagged moves and
+  their cards, so a repeat reads only the keys of the stored records. A game
+  whose drills cannot be built is counted and left alone, and a run that
+  fails is reported on the Train screen with a button to try again.
 - A session has up to 10 drills, at most 5 of them new, picked from all due
   cards: overdue cards first, then new ones with the three kinds taking turns.
   Two drills on the same move of the same game never share a session, and a
@@ -198,7 +201,12 @@ Done:
   punishes it.
 - Only the first answer to a drill counts. The card is saved as soon as that
   answer is judged, so closing the page in the middle of a session loses
-  nothing.
+  nothing. A new drill takes no answer for the first 400 ms, and the answer
+  buttons and Next have places of their own in one row, so a double tap on
+  Next does not answer the next drill.
+- A session stays open while the user looks at the Games screen. An engine
+  that fails on a move is replaced for the next move, and a drill whose move
+  cannot be checked can be skipped without a change to its card.
 - The Train screen says how many drills are due, new, still being learned and
   well known, and says what to do when there is nothing to train. After a
   session it shows how many were right, which kinds were missed and how many
@@ -206,8 +214,14 @@ Done:
 
 Known limits:
 
-- Leaving the Train screen ends the session. The drills that were not
-  answered stay due.
+- A reload ends the session. The drills that were not answered stay due.
+- Building the drills of one game takes about 14 ms on average and up to
+  about 50 ms on a desktop computer (18 real games, measured in Node), and a
+  phone is several times slower. The page gets a turn between two games, not
+  within one.
+- A game that is analysed again is only gone through again when other moves
+  are flagged or its cards changed, not when the same moves got other
+  evaluations.
 - A game uploaded as PGN without a matching username has no known side and
   gives no drills. Uploading the file again does not change the stored game.
   Importing the same game by Lichess username does.

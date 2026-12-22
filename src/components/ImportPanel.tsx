@@ -123,7 +123,7 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
 
   return (
     <section className="panel" aria-labelledby="import-heading">
-      <h2 id="import-heading">Import games</h2>
+      <h2 id="import-heading" tabIndex={-1}>Import games</h2>
 
       <form onSubmit={submit} className="import-form">
         <label>

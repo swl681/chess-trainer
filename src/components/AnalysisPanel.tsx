@@ -61,10 +61,12 @@ interface Props {
   onChange: () => void
   /** Called when a run has ended, however it ended. */
   onDone?: () => void
+  /** Called with how far a run is each time a game is finished, and with null when the run ends. */
+  onRunning?: (progress: { done: number; total: number } | null) => void
 }
 
 /** Runs the analysis of the stored games and shows how far it is. */
-export function AnalysisPanel({ store, total, analysed, failed, createEngine, classify, onChange, onDone }: Props) {
+export function AnalysisPanel({ store, total, analysed, failed, createEngine, classify, onChange, onDone, onRunning }: Props) {
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
@@ -79,6 +81,7 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
     let refreshed = Date.now()
     let done = 0
     setStatus({ kind: 'running', progress: null })
+    onRunning?.({ done: 0, total: 0 })
     try {
       const result = await runAnalysisQueue({
         store,
@@ -87,6 +90,7 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
         signal: controller.signal,
         onProgress: (progress) => {
           setStatus({ kind: 'running', progress })
+          if (progress.done !== done || done === 0) onRunning?.({ done: progress.done, total: progress.total })
           if (progress.done > done && Date.now() - refreshed >= REFRESH_MS) {
             refreshed = Date.now()
             onChange()
@@ -100,6 +104,7 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
     } finally {
       abort.current = null
       onChange()
+      onRunning?.(null)
       onDone?.()
     }
   }

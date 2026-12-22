@@ -305,15 +305,27 @@ button.small {
   color: var(--error);
 }
 
-.drill-after {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 1rem;
-  margin-top: 0.5rem;
+/* One row of three places below the board. Answer buttons use the first
+   two and Next the third, and the row keeps its height when it is empty,
+   so nothing below it moves when Next appears. */
+.drill-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  margin-bottom: 0.5rem;
 }
 
-.drill-after a {
+.drill-actions button {
+  padding: 0 0.25rem;
+}
+
+.drill-actions .drill-next {
+  grid-column: 3;
+}
+
+.drill-link {
+  margin: 0.5rem 0 0;
   font-size: 0.9rem;
 }
 

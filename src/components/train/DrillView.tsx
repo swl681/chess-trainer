@@ -24,22 +24,50 @@ interface Props {
   total: number
   /** Gives the engine used to judge moves. Called only when a move needs it. */
   getEngine: () => Promise<Engine>
+  /** Called when the engine failed on a move, so that the next move gets a new one. */
+  onEngineFailed: () => void
+  /**
+   * How long the drill ignores answers after it appears, in milliseconds. A
+   * second tap meant for the Next button of the drill before must not count
+   * as an answer to this one. Default `ANSWER_GUARD_MS`.
+   */
+  guardMs?: number
   /** Called once, with the first answer, which is the one that counts. */
   onAnswer: (correct: boolean) => void
+  /** Goes on to the next drill, also when this one was skipped without an answer. */
   onNext: () => void
   onEnd: () => void
 }
 
+/** How long a new drill ignores answers, in milliseconds. */
+export const ANSWER_GUARD_MS = 400
+
 interface KindProps<T> {
   drill: T
   getEngine: () => Promise<Engine>
+  onEngineFailed: () => void
+  /** False for a moment after the drill appeared: an answer given then is dropped. */
+  accepts: () => boolean
   /** Reports the first answer. Later calls are ignored by the parent. */
   onAnswer: (correct: boolean) => void
-  /** What follows the feedback: the link to the game and the Next button. */
-  after: ReactNode
+  /** The Next button, once there is an answer. It sits in the last place of the row of actions. */
+  next: ReactNode
+  /** The link to the game, once there is an answer. */
+  link: ReactNode
+  /** Goes on without an answer. */
+  onSkip: () => void
 }
 
-function FindBetterMove({ drill, getEngine, onAnswer, after }: KindProps<FindBetterMoveDrill>) {
+function FindBetterMove({
+  drill,
+  getEngine,
+  onEngineFailed,
+  accepts,
+  onAnswer,
+  next,
+  link,
+  onSkip,
+}: KindProps<FindBetterMoveDrill>) {
   const [judging, setJudging] = useState(false)
   const [answered, setAnswered] = useState(false)
   const [last, setLast] = useState<{ result: DrillResult; uci: Uci } | null>(null)
@@ -59,6 +87,11 @@ function FindBetterMove({ drill, getEngine, onAnswer, after }: KindProps<FindBet
   }
 
   async function attempt(uci: Uci) {
+    if (!accepts()) {
+      // The move is taken back as if it was never made.
+      setResetKey((key) => key + 1)
+      return
+    }
     setJudging(true)
     setUnchecked(false)
     try {
@@ -70,7 +103,9 @@ function FindBetterMove({ drill, getEngine, onAnswer, after }: KindProps<FindBet
       if (!result.correct) setResetKey((key) => key + 1)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return
-      // Without the engine the move can be neither accepted nor refused.
+      // Without the engine the move can be neither accepted nor refused. The
+      // engine may be broken for good, so the next move starts a new one.
+      onEngineFailed()
       setUnchecked(true)
       setResetKey((key) => key + 1)
     } finally {
@@ -98,6 +133,14 @@ function FindBetterMove({ drill, getEngine, onAnswer, after }: KindProps<FindBet
         label="Chess board, you are to move"
       />
       <div className="drill-side">
+        <div className="drill-actions">
+          {next}
+          {unchecked && !next && (
+            <button type="button" className="secondary drill-next" onClick={onSkip}>
+              Skip this one
+            </button>
+          )}
+        </div>
         <div role="status" aria-live="polite" className="drill-feedback">
           {judging && <p>Checking your move...</p>}
           {!judging && last && <p className={last.result.correct ? 'verdict-right' : 'verdict-wrong'}>{last.result.message}</p>}
@@ -107,24 +150,26 @@ function FindBetterMove({ drill, getEngine, onAnswer, after }: KindProps<FindBet
         </div>
         {unchecked && (
           <p role="alert" className="error">
-            The chess engine could not check that move, so it does not count. Try the move again or try another one.
+            The chess engine could not check that move, so it does not count. Try the move again, try another one, or
+            skip this drill.
           </p>
         )}
-        {answered && after}
+        {answered && link}
       </div>
     </div>
   )
 }
 
-function SpotThreat({ drill, onAnswer, after }: KindProps<SpotThreatDrill>) {
+function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThreatDrill>) {
   const [answer, setAnswer] = useState<{ result: DrillResult; uci: Uci } | null>(null)
   const [resetKey, setResetKey] = useState(0)
 
   function attempt(uci: Uci) {
-    const result = judgeSpotThreat(drill, uci)
-    setAnswer({ result, uci })
     // The move is taken back: it was never played, it is only the threat.
     setResetKey((key) => key + 1)
+    if (!accepts()) return
+    const result = judgeSpotThreat(drill, uci)
+    setAnswer({ result, uci })
     onAnswer(result.correct)
   }
 
@@ -146,6 +191,7 @@ function SpotThreat({ drill, onAnswer, after }: KindProps<SpotThreatDrill>) {
         label="Chess board, your opponent is to move"
       />
       <div className="drill-side">
+        <div className="drill-actions">{next}</div>
         <div role="status" aria-live="polite" className="drill-feedback">
           {answer && (
             <>
@@ -156,17 +202,18 @@ function SpotThreat({ drill, onAnswer, after }: KindProps<SpotThreatDrill>) {
             </>
           )}
         </div>
-        {answer && after}
+        {answer && link}
       </div>
     </div>
   )
 }
 
-function SafeOrBlunder({ drill, onAnswer, after }: KindProps<SafeOrBlunderDrill>) {
+function SafeOrBlunder({ drill, accepts, onAnswer, next, link }: KindProps<SafeOrBlunderDrill>) {
   const [result, setResult] = useState<DrillResult | null>(null)
   const played = useMemo(() => legalMove(new Chess(drill.fen), drill.candidateUci), [drill])
 
   function answer(choice: 'safe' | 'blunder') {
+    if (!accepts()) return
     const judged = judgeSafeOrBlunder(drill, choice)
     setResult(judged)
     onAnswer(judged.correct)
@@ -194,16 +241,21 @@ function SafeOrBlunder({ drill, onAnswer, after }: KindProps<SafeOrBlunderDrill>
         />
       )}
       <div className="drill-side">
-        {!result && (
-          <div className="actions" role="group" aria-label={`Is ${drill.candidateSan} safe?`}>
-            <button type="button" onClick={() => answer('safe')}>
-              Safe
-            </button>
-            <button type="button" onClick={() => answer('blunder')}>
-              Blunder
-            </button>
-          </div>
-        )}
+        {/* The answers take the first two places of the row and Next the
+            third, so a second tap on Next never lands on an answer. */}
+        <div className="drill-actions" role="group" aria-label={`Is ${drill.candidateSan} safe?`}>
+          {!result && (
+            <>
+              <button type="button" onClick={() => answer('safe')}>
+                Safe
+              </button>
+              <button type="button" onClick={() => answer('blunder')}>
+                Blunder
+              </button>
+            </>
+          )}
+          {next}
+        </div>
         <div role="status" aria-live="polite" className="drill-feedback">
           {result && <p className={result.correct ? 'verdict-right' : 'verdict-wrong'}>{result.message}</p>}
           {refuted && (
@@ -212,7 +264,7 @@ function SafeOrBlunder({ drill, onAnswer, after }: KindProps<SafeOrBlunderDrill>
             </p>
           )}
         </div>
-        {result && after}
+        {result && link}
       </div>
     </div>
   )
@@ -229,19 +281,35 @@ function promptOf(item: SessionItem): string {
 const THREAT_INSTRUCTION = "Play your opponent's move on the board."
 
 /** One drill of a session: the prompt, the board, the answer and what follows it. */
-export function DrillView({ item, number, total, getEngine, onAnswer, onNext, onEnd }: Props) {
+export function DrillView({
+  item,
+  number,
+  total,
+  getEngine,
+  onEngineFailed,
+  guardMs = ANSWER_GUARD_MS,
+  onAnswer,
+  onNext,
+  onEnd,
+}: Props) {
   const { drill, game } = item
   const heading = useRef<HTMLHeadingElement>(null)
-  const next = useRef<HTMLButtonElement>(null)
+  const nextButton = useRef<HTMLButtonElement>(null)
   const [answered, setAnswered] = useState(false)
 
   // A new drill starts at its prompt, for the keyboard and for screen readers.
+  const [shownAt] = useState(() => Date.now())
   useEffect(() => {
     heading.current?.focus({ preventScroll: true })
   }, [])
+  const accepts = () => Date.now() - shownAt >= guardMs
   // After the answer Enter goes on to the next drill.
   useEffect(() => {
-    if (answered) next.current?.focus()
+    if (!answered) return
+    nextButton.current?.focus()
+    // The message sits below the button. On a small screen it is brought into view with it.
+    const side = nextButton.current?.closest('.drill-side')
+    if (side && typeof side.scrollIntoView === 'function') side.scrollIntoView({ block: 'nearest' })
   }, [answered])
 
   function answer(correct: boolean) {
@@ -250,20 +318,21 @@ export function DrillView({ item, number, total, getEngine, onAnswer, onNext, on
     onAnswer(correct)
   }
 
-  const after = (
-    <div className="drill-after">
-      <button type="button" ref={next} onClick={onNext}>
-        Next
-      </button>
-      {game.source === 'lichess' && (
+  const next = answered ? (
+    <button type="button" className="drill-next" ref={nextButton} onClick={onNext}>
+      Next
+    </button>
+  ) : null
+  const link =
+    game.source === 'lichess' ? (
+      <p className="drill-link">
         <a href={`https://lichess.org/${game.id}#${drill.ply}`} target="_blank" rel="noopener">
           Open game on Lichess
         </a>
-      )}
-    </div>
-  )
+      </p>
+    ) : null
 
-  const kindProps = { getEngine, onAnswer: answer, after }
+  const kindProps = { getEngine, onEngineFailed, accepts, onAnswer: answer, next, link, onSkip: onNext }
   return (
     <div className="drill">
       <div className="drill-top">

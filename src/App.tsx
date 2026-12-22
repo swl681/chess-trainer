@@ -66,9 +66,11 @@ interface Props {
   createEngine?: () => Promise<Engine>
   /** Labels each flagged move. The app's own classifier by default. */
   classify?: Classifier
+  /** How long a new drill ignores answers, in milliseconds. Default 400. Tests set 0. */
+  answerGuardMs?: number
 }
 
-function App({ createEngine = startStockfish, classify = classifyMistake }: Props) {
+function App({ createEngine = startStockfish, classify = classifyMistake, answerGuardMs }: Props) {
   const [store, setStore] = useState<GameStore | null>(null)
   const [storeError, setStoreError] = useState(false)
   const [blocked, setBlocked] = useState(false)
@@ -86,15 +88,39 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
   const { games, total } = stored
   const [username, setUsername] = useState('')
   const [view, setView] = useState<View>(() => viewFromHash(window.location.hash))
-  const [sync, setSync] = useState<SyncState>({ running: false, result: null, version: 0 })
+  const [sync, setSync] = useState<SyncState>({ running: false, result: null, version: 0, failed: false })
+  /** How far a running analysis is, for the Train screen. Null when none runs. */
+  const [analysing, setAnalysing] = useState<{ done: number; total: number } | null>(null)
+  const reportAnalysing = useCallback((progress: { done: number; total: number } | null) => {
+    setAnalysing((old) => {
+      const same = old && progress ? old.done === progress.done && old.total === progress.total : old === progress
+      return same ? old : progress
+    })
+  }, [])
+  /** Whether a drill session is open on the Train screen. */
+  const [inSession, setInSession] = useState(false)
+  // While the user is at a drill, nothing else should keep the page busy.
+  const syncPaused = inSession && view === 'train'
+
+  // After a switch of views the focus goes to the heading of the new one.
+  const moveFocus = useRef(false)
+  useEffect(() => {
+    if (!moveFocus.current) return
+    moveFocus.current = false
+    document.getElementById(view === 'train' ? 'train-heading' : 'import-heading')?.focus()
+  }, [view])
 
   // The view is kept in the address, so a reload or the back button finds it again.
   useEffect(() => {
-    const onHashChange = () => setView(viewFromHash(window.location.hash))
+    const onHashChange = () => {
+      moveFocus.current = true
+      setView(viewFromHash(window.location.hash))
+    }
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
   const showView = useCallback((next: View) => {
+    moveFocus.current = true
     setView(next)
     if (viewFromHash(window.location.hash) !== next) window.location.hash = next
   }, [])
@@ -155,24 +181,39 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
   // into one that follows it (see `syncCards`).
   const syncStop = useRef<AbortController | null>(null)
   const syncsRunning = useRef(0)
+  /** A sync was asked for, or cut short, while it was paused. */
+  const syncWaiting = useRef(false)
+  const paused = useRef(syncPaused)
   const syncNow = useCallback(() => {
     if (!store) return
+    if (paused.current) {
+      syncWaiting.current = true
+      return
+    }
     const controller = syncStop.current ?? new AbortController()
     syncStop.current = controller
     syncsRunning.current++
-    const finished = (result: SyncState['result']) => {
-      syncsRunning.current--
-      if (controller.signal.aborted) return
-      setSync((state) => ({
-        running: syncsRunning.current > 0,
-        result: result?.completed ? result : state.result,
-        version: state.version + 1,
-      }))
-    }
     const onStart = () => {
       if (!controller.signal.aborted) setSync((state) => ({ ...state, running: true }))
     }
-    syncCards(store, { signal: controller.signal, onStart }).then(finished, () => finished(null))
+    const finished = (result: SyncState['result'], failed: boolean) => {
+      syncsRunning.current--
+      const running = syncsRunning.current > 0
+      if (controller.signal.aborted) {
+        setSync((state) => ({ ...state, running }))
+        return
+      }
+      setSync((state) => ({
+        running,
+        result: result?.completed ? result : state.result,
+        version: state.version + 1,
+        failed,
+      }))
+    }
+    syncCards(store, { signal: controller.signal, onStart }).then(
+      (result) => finished(result, false),
+      () => finished(null, true),
+    )
   }, [store])
   useEffect(
     () => () => {
@@ -181,6 +222,19 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
     },
     [store],
   )
+  // A session stops a sync that is under way. It goes on when the session
+  // ends or the user leaves the Train screen.
+  useEffect(() => {
+    paused.current = syncPaused
+    if (syncPaused) {
+      if (syncsRunning.current > 0) syncWaiting.current = true
+      syncStop.current?.abort()
+      syncStop.current = null
+    } else if (syncWaiting.current) {
+      syncWaiting.current = false
+      syncNow()
+    }
+  }, [syncPaused, syncNow])
   useEffect(() => {
     if (view === 'train') syncNow()
   }, [view, syncNow])
@@ -254,17 +308,26 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
           This app is open in another tab that uses an older version. Close the other tabs of this app to continue.
         </p>
       )}
-      {store && view === 'train' && (
-        <TrainView
-          store={store}
-          createEngine={createEngine}
-          total={total}
-          analysed={stored.analysed}
-          sync={sync}
-          onShowGames={() => showView('games')}
-        />
+      {/* Both screens stay in place and one is hidden: the analysis keeps
+          running while training, and a session is still there after a look
+          at the games. */}
+      {store && (
+        <div hidden={view !== 'train'}>
+          <TrainView
+            store={store}
+            active={view === 'train'}
+            createEngine={createEngine}
+            total={total}
+            analysed={stored.analysed}
+            analysing={analysing}
+            sync={sync}
+            answerGuardMs={answerGuardMs}
+            onRetrySync={syncNow}
+            onSessionChange={setInSession}
+            onShowGames={() => showView('games')}
+          />
+        </div>
       )}
-      {/* Hidden, not removed, while training: the analysis keeps running. */}
       {store && (
         <div hidden={view !== 'games'}>
           <p className="intro">Import your games, find your mistakes, and train on them.</p>
@@ -284,6 +347,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
             classify={classify}
             onChange={refresh}
             onDone={syncNow}
+            onRunning={reportAnalysing}
           />
           <MistakeList
             mistakes={stored.mistakes}

@@ -25,17 +25,29 @@ export interface SyncState {
   result: SyncResult | null
   /** Counts up whenever the cards may have changed. */
   version: number
+  /** True when the last run ended with an error. */
+  failed: boolean
 }
 
 interface Props {
   store: GameStore
+  /** False while another screen is shown and this one is only kept in place. */
+  active: boolean
   /** Starts the engine that judges moves. Called only when a move needs it. */
   createEngine: () => Promise<Engine>
   /** All stored games. */
   total: number
   /** Stored games that have an analysis. */
   analysed: number
+  /** How far a running analysis is, or null when none runs. */
+  analysing: { done: number; total: number } | null
   sync: SyncState
+  /** How long a new drill ignores answers, in milliseconds. */
+  answerGuardMs?: number
+  /** Called when the user asks for the card sync to be tried again. */
+  onRetrySync: () => void
+  /** Called when a drill session starts and when it ends. */
+  onSessionChange: (open: boolean) => void
   /** Called when the user asks for the Games screen. */
   onShowGames: () => void
 }
@@ -70,7 +82,19 @@ function count(n: number, one: string, many: string): string {
 }
 
 /** The training screen: what is waiting, one session of drills, and how it went. */
-export function TrainView({ store, createEngine, total, analysed, sync, onShowGames }: Props) {
+export function TrainView({
+  store,
+  active,
+  createEngine,
+  total,
+  analysed,
+  analysing,
+  sync,
+  answerGuardMs,
+  onRetrySync,
+  onSessionChange,
+  onShowGames,
+}: Props) {
   const [phase, setPhase] = useState<Phase>({ kind: 'overview' })
   const [overview, setOverview] = useState<Overview | null>(null)
   const [reload, setReload] = useState(0)
@@ -101,9 +125,15 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
   }, [])
   useEffect(() => disposeEngine, [disposeEngine])
 
+  // The app holds back other work while a session is open.
+  const sessionOpen = phase.kind === 'session'
+  useEffect(() => {
+    onSessionChange(sessionOpen)
+  }, [sessionOpen, onSessionChange])
+
   const inSession = phase.kind === 'session' || phase.kind === 'loading'
   useEffect(() => {
-    if (inSession) return
+    if (inSession || !active) return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     store
@@ -127,7 +157,7 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
       cancelled = true
       clearTimeout(timer)
     }
-  }, [store, sync.version, reload, inSession])
+  }, [store, sync.version, reload, inSession, active])
 
   async function start() {
     setFailure(null)
@@ -165,9 +195,13 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
   /** Saves the card at once, so that closing the page loses nothing. */
   function answered(item: SessionItem, correct: boolean) {
     answers.current.push({ kind: item.drill.kind, correct })
-    store.putCards([review(item.card, correct, Date.now())]).catch(() => {
-      setFailure('That answer could not be saved, so this drill will come back as if it was not answered.')
-    })
+    store
+      .getCard(item.card.id)
+      // A card that was deleted meanwhile, because its drill no longer exists, stays deleted.
+      .then((stored) => (stored ? store.putCards([review(item.card, correct, Date.now())]) : undefined))
+      .catch(() => {
+        setFailure('That answer could not be saved, so this drill will come back as if it was not answered.')
+      })
   }
 
   if (phase.kind === 'session') {
@@ -175,7 +209,7 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
     const last = phase.index === phase.items.length - 1
     return (
       <section className="panel train" aria-labelledby="train-heading">
-        <h2 id="train-heading" className="train-session-heading">
+        <h2 id="train-heading" className="train-session-heading" tabIndex={-1}>
           Train
         </h2>
         <DrillView
@@ -184,8 +218,15 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
           number={phase.index + 1}
           total={phase.items.length}
           getEngine={getEngine}
+          onEngineFailed={disposeEngine}
+          guardMs={answerGuardMs}
           onAnswer={(correct) => answered(item, correct)}
-          onNext={() => (last ? finish() : setPhase({ ...phase, index: phase.index + 1 }))}
+          onNext={() => {
+            // A message about the drill that is left does not follow to the next one.
+            setFailure(null)
+            if (last) finish()
+            else setPhase({ ...phase, index: phase.index + 1 })
+          }}
           onEnd={finish}
         />
         {failure && (
@@ -270,7 +311,28 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
       )}
 
       {summary && summary.total === 0 && phase.kind !== 'summary' && (
-        <NothingToTrain total={total} analysed={analysed} sync={sync} onShowGames={onShowGames} />
+        <NothingToTrain
+          total={total}
+          analysed={analysed}
+          analysing={analysing}
+          sync={sync}
+          onShowGames={onShowGames}
+        />
+      )}
+      {sync.failed && !sync.running && (
+        <div role="alert" className="error">
+          <p>Your drills could not be brought up to date with your games.</p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={onRetrySync}>
+              Try again
+            </button>
+          </div>
+        </div>
+      )}
+      {sync.result !== null && sync.result.failed > 0 && (
+        <p className="hint">
+          {count(sync.result.failed, 'game', 'games')} could not be turned into drills because of an error in the app.
+        </p>
       )}
 
       <div role="status" aria-live="polite">
@@ -291,18 +353,30 @@ export function TrainView({ store, createEngine, total, analysed, sync, onShowGa
 interface NothingProps {
   total: number
   analysed: number
+  analysing: { done: number; total: number } | null
   sync: SyncState
   onShowGames: () => void
 }
 
 /** Says why there is nothing to train and what to do about it. */
-function NothingToTrain({ total, analysed, sync, onShowGames }: NothingProps) {
+function NothingToTrain({ total, analysed, analysing, sync, onShowGames }: NothingProps) {
   let message: string
   if (total === 0) {
     message = 'There is nothing to train yet. Import your games on the Games screen first, then analyse them.'
+  } else if (analysing) {
+    return (
+      <p role="status">
+        Your games are being analysed...
+        {analysing.total > 0 && ` ${analysing.done.toLocaleString()} of ${count(analysing.total, 'game', 'games')} done.`}{' '}
+        Drills appear here when the analysis has finished.
+      </p>
+    )
   } else if (analysed === 0) {
     message =
       'Your games are not analysed yet. Start the analysis on the Games screen. Drills are made from the mistakes it finds.'
+  } else if (sync.failed && !sync.running) {
+    // The alert below says what happened and offers to try again.
+    return null
   } else if (sync.running || !sync.result) {
     return <p role="status">Preparing your drills...</p>
   } else if (sync.result.trainable === 0 && sync.result.unknownSide > 0) {
