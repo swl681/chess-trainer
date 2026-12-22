@@ -26,3 +26,11 @@ npm run build
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Third-party software
+
+The app ships the [Stockfish](https://stockfishchess.org/) chess engine,
+compiled to WebAssembly by the [stockfish.js](https://github.com/nmrugg/stockfish.js)
+project (the single-threaded "lite" build). Stockfish and stockfish.js are
+licensed under GPL-3.0. Their source code is available from the linked
+projects.
