@@ -1,0 +1,333 @@
+// @vitest-environment node
+import 'fake-indexeddb/auto'
+import { IDBFactory } from 'fake-indexeddb'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  fakeEngine,
+  scholarsMateEvals,
+  scholarsMateScript,
+  storedGame,
+  type FakeEngine,
+} from '../__fixtures__/engine'
+import { GameStore } from '../store'
+import { EngineFailedError, runAnalysisQueue, type QueueProgress } from './analysisQueue'
+import type { FlaggedMove, MistakeLabel, PositionEval } from './types'
+
+/** Three Scholar's Mates, 7 engine searches each, newest last. */
+const GAMES = [
+  storedGame({ id: 'old', playedAt: 100 }),
+  storedGame({ id: 'mid', playedAt: 200 }),
+  storedGame({ id: 'new', playedAt: 300 }),
+]
+
+let store: GameStore
+
+beforeEach(async () => {
+  globalThis.indexedDB = new IDBFactory()
+  store = await GameStore.open()
+})
+
+/** An engine factory that records the engines it made. */
+function factory(script?: (fen: string, call: number, engineNumber: number) => PositionEval) {
+  const engines: FakeEngine[] = []
+  const createEngine = vi.fn(async () => {
+    const number = engines.length + 1
+    const engine = fakeEngine((fen, call) => (script ? script(fen, call, number) : scholarsMateScript(fen)))
+    engines.push(engine)
+    return engine
+  })
+  return { engines, createEngine }
+}
+
+async function analysedIds(): Promise<string[]> {
+  const left = new Set((await store.listUnanalysedGames()).map((game) => game.id))
+  return (await store.listGames()).map((game) => game.id).filter((id) => !left.has(id))
+}
+
+describe('runAnalysisQueue', () => {
+  it('analyses every game, newest first, with one engine', async () => {
+    await store.addGames(GAMES)
+    const { engines, createEngine } = factory()
+    const order: string[] = []
+    const progress: QueueProgress[] = []
+
+    const result = await runAnalysisQueue({
+      store,
+      createEngine,
+      onProgress: (update) => {
+        progress.push(update)
+        if (update.current && !order.includes(update.current.gameId)) order.push(update.current.gameId)
+      },
+    })
+
+    expect(result).toEqual({ done: 3, skipped: 0, stopped: false })
+    expect(order).toEqual(['new', 'mid', 'old'])
+    expect(createEngine).toHaveBeenCalledTimes(1)
+    expect(engines[0].calls).toHaveLength(21)
+    expect(engines[0].disposed).toBe(true)
+
+    expect(await store.countAnalysedGames()).toBe(3)
+    expect(await store.getAnalysis('mid')).toMatchObject({ source: 'engine', depth: 10 })
+    expect((await store.listMistakes()).map((mistake) => [mistake.id, mistake.san, mistake.severity, mistake.labels])).toEqual([
+      ['new:5', 'Nf6', 'blunder', []],
+      ['mid:5', 'Nf6', 'blunder', []],
+      ['old:5', 'Nf6', 'blunder', []],
+    ])
+
+    expect(progress[0]).toEqual({ done: 0, total: 3, skipped: 0, current: { gameId: 'new', position: 0, positions: 0 } })
+    expect(progress).toContainEqual({ done: 1, total: 3, skipped: 0, current: { gameId: 'mid', position: 4, positions: 8 } })
+    expect(progress.at(-1)).toEqual({ done: 3, total: 3, skipped: 0 })
+  })
+
+  it('searches at the depth asked for', async () => {
+    await store.addGames([GAMES[0]])
+    const { engines, createEngine } = factory()
+    await runAnalysisQueue({ store, createEngine, depth: 6 })
+
+    expect(new Set(engines[0].calls.map((call) => call.depth))).toEqual(new Set([6]))
+    expect((await store.getAnalysis('old'))?.depth).toBe(6)
+  })
+
+  it('starts no engine when Lichess analysed every game', async () => {
+    await store.addGames(GAMES.map((game) => ({ ...game, evals: scholarsMateEvals() })))
+    const { createEngine } = factory()
+
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 3, skipped: 0, stopped: false })
+    expect(createEngine).not.toHaveBeenCalled()
+    expect((await store.getAnalysis('new'))?.source).toBe('lichess')
+    expect(await store.listMistakes()).toHaveLength(3)
+  })
+
+  it('starts the engine only when a game needs it', async () => {
+    await store.addGames([{ ...GAMES[2], evals: scholarsMateEvals() }, GAMES[1]])
+    const { engines, createEngine } = factory()
+    const startedAt: number[] = []
+    createEngine.mockImplementationOnce(async () => {
+      startedAt.push(await store.countAnalysedGames())
+      const engine = fakeEngine(scholarsMateScript)
+      engines.push(engine)
+      return engine
+    })
+
+    await runAnalysisQueue({ store, createEngine })
+    // The newest game was already saved, from Lichess data, when the engine started.
+    expect(startedAt).toEqual([1])
+    expect(engines[0].calls).toHaveLength(7)
+  })
+
+  it('does nothing when no games are waiting', async () => {
+    const { createEngine } = factory()
+    const onProgress = vi.fn()
+
+    expect(await runAnalysisQueue({ store, createEngine, onProgress })).toEqual({ done: 0, skipped: 0, stopped: false })
+    expect(createEngine).not.toHaveBeenCalled()
+    expect(onProgress).toHaveBeenLastCalledWith({ done: 0, total: 0, skipped: 0 })
+  })
+
+  it('works through more games than one batch holds', async () => {
+    const many = Array.from({ length: 45 }, (_, index) =>
+      storedGame({ id: `g${index}`, playedAt: index + 1, evals: scholarsMateEvals() }),
+    )
+    await store.addGames(many)
+    const totals = new Set<number>()
+
+    const result = await runAnalysisQueue({
+      store,
+      createEngine: factory().createEngine,
+      onProgress: (update) => totals.add(update.total),
+    })
+    expect(result).toEqual({ done: 45, skipped: 0, stopped: false })
+    expect(await store.listUnanalysedGames()).toEqual([])
+    expect(totals).toEqual(new Set([45]))
+  })
+
+  it('keeps finished games when stopped and continues with the rest next time', async () => {
+    await store.addGames(GAMES)
+    const controller = new AbortController()
+    // Stop in the middle of the second game.
+    const first = factory((fen, call) => {
+      if (call === 10) controller.abort()
+      return scholarsMateScript(fen)
+    })
+
+    const stopped = await runAnalysisQueue({ store, createEngine: first.createEngine, signal: controller.signal })
+    expect(stopped).toEqual({ done: 1, skipped: 0, stopped: true })
+    expect(first.engines[0].disposed).toBe(true)
+    expect(await analysedIds()).toEqual(['new'])
+    // Nothing of the game in progress was saved.
+    expect(await store.listGameMistakes('mid')).toEqual([])
+    const savedAt = (await store.getAnalysis('new'))?.analysedAt
+
+    const second = factory()
+    const progress: QueueProgress[] = []
+    const resumed = await runAnalysisQueue({
+      store,
+      createEngine: second.createEngine,
+      onProgress: (update) => progress.push(update),
+    })
+    expect(resumed).toEqual({ done: 2, skipped: 0, stopped: false })
+    expect(progress[0]).toEqual({ done: 0, total: 2, skipped: 0, current: { gameId: 'mid', position: 0, positions: 0 } })
+    // Only the two games that were left were searched, each from its start.
+    expect(second.engines[0].calls).toHaveLength(14)
+    expect((await store.getAnalysis('new'))?.analysedAt).toBe(savedAt)
+    expect(await store.countAnalysedGames()).toBe(3)
+    expect(await store.listMistakes()).toHaveLength(3)
+  })
+
+  it('does nothing when the signal is already aborted', async () => {
+    await store.addGames(GAMES)
+    const { createEngine } = factory()
+
+    const result = await runAnalysisQueue({ store, createEngine, signal: AbortSignal.abort() })
+    expect(result.done).toBe(0)
+    expect(createEngine).not.toHaveBeenCalled()
+    expect(await store.countAnalysedGames()).toBe(0)
+  })
+
+  it('reports a stop while the engine is starting', async () => {
+    await store.addGames(GAMES)
+    const controller = new AbortController()
+    const createEngine = vi.fn(async () => {
+      controller.abort()
+      return fakeEngine()
+    })
+
+    expect(await runAnalysisQueue({ store, createEngine, signal: controller.signal })).toEqual({
+      done: 0,
+      skipped: 0,
+      stopped: true,
+    })
+  })
+
+  it('starts a new engine once when the engine fails, and analyses that game again', async () => {
+    await store.addGames(GAMES)
+    // The first engine dies in the middle of the second game.
+    const { engines, createEngine } = factory((fen, call, engineNumber) => {
+      if (engineNumber === 1 && call === 10) throw new Error('Engine worker failed: out of memory')
+      return scholarsMateScript(fen)
+    })
+
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 3, skipped: 0, stopped: false })
+    expect(createEngine).toHaveBeenCalledTimes(2)
+    expect(engines[0].disposed).toBe(true)
+    expect(engines[0].calls).toHaveLength(10)
+    // The second engine redid the failed game from its start and did the last one.
+    expect(engines[1].calls).toHaveLength(14)
+    expect(engines[1].disposed).toBe(true)
+    expect(await store.countAnalysedGames()).toBe(3)
+    expect(await store.listMistakes()).toHaveLength(3)
+  })
+
+  it('allows one new engine per game, not one per run', async () => {
+    await store.addGames(GAMES)
+    // The first two engines each die on their tenth search, in different games.
+    const { createEngine } = factory((fen, call, engineNumber) => {
+      if (engineNumber <= 2 && call === 10) throw new Error('Engine worker failed')
+      return scholarsMateScript(fen)
+    })
+
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 3, skipped: 0, stopped: false })
+    expect(createEngine).toHaveBeenCalledTimes(3)
+  })
+
+  it('stops with a clear error when the engine fails twice on the same game', async () => {
+    await store.addGames(GAMES)
+    const { engines, createEngine } = factory((fen, call, engineNumber) => {
+      if (engineNumber === 1 && call === 10) throw new Error('Engine worker failed: out of memory')
+      if (engineNumber === 2 && call === 2) throw new Error('Engine worker failed: still out of memory')
+      return scholarsMateScript(fen)
+    })
+
+    const run = runAnalysisQueue({ store, createEngine })
+    await expect(run).rejects.toBeInstanceOf(EngineFailedError)
+    await expect(run).rejects.toThrow('The chess engine failed twice in a row: Engine worker failed: still out of memory')
+    expect(createEngine).toHaveBeenCalledTimes(2)
+    expect(engines.every((engine) => engine.disposed)).toBe(true)
+    // The game finished before the failure is kept, and the rest can be retried.
+    expect(await analysedIds()).toEqual(['new'])
+  })
+
+  it('stops with a clear error when the engine cannot be started', async () => {
+    await store.addGames(GAMES)
+    const createEngine = vi.fn(async (): Promise<FakeEngine> => {
+      throw new Error('Engine did not start in time')
+    })
+
+    await expect(runAnalysisQueue({ store, createEngine })).rejects.toThrow(
+      'The chess engine failed twice in a row: Engine did not start in time',
+    )
+    expect(createEngine).toHaveBeenCalledTimes(2)
+    expect(await store.countAnalysedGames()).toBe(0)
+  })
+
+  it('skips a game whose moves cannot be replayed and does not try it again', async () => {
+    await store.addGames([GAMES[0], storedGame({ id: 'broken', playedAt: 250, moves: 'e4 e5 Qh7' }), GAMES[2]])
+    const first = factory()
+
+    expect(await runAnalysisQueue({ store, createEngine: first.createEngine })).toEqual({
+      done: 3,
+      skipped: 1,
+      stopped: false,
+    })
+    // The broken game cost no engine restart and did not stop the game after it.
+    expect(first.createEngine).toHaveBeenCalledTimes(1)
+    expect(first.engines[0].calls).toHaveLength(14)
+    expect(await store.getAnalysis('broken')).toMatchObject({
+      gameId: 'broken',
+      evals: [],
+      error: 'Game broken cannot be replayed: Illegal move "Qh7" at ply 2',
+    })
+    expect(await store.countAnalysedGames()).toBe(3)
+    expect(await store.countFailedAnalyses()).toBe(1)
+    expect(await store.listGameMistakes('broken')).toEqual([])
+
+    const second = factory()
+    const onProgress = vi.fn()
+    expect(await runAnalysisQueue({ store, createEngine: second.createEngine, onProgress })).toEqual({
+      done: 0,
+      skipped: 0,
+      stopped: false,
+    })
+    expect(second.createEngine).not.toHaveBeenCalled()
+    expect(onProgress.mock.calls.some(([update]) => update.current !== undefined)).toBe(false)
+  })
+
+  it('stores the labels the classifier gives each mistake', async () => {
+    await store.addGames([GAMES[0], GAMES[1]])
+    const seen: FlaggedMove[] = []
+    const classify = (flagged: FlaggedMove): MistakeLabel[] => {
+      seen.push(flagged)
+      if (seen.length === 1) throw new Error('classifier bug')
+      return ['allowed-mate', 'missed-threat']
+    }
+
+    await runAnalysisQueue({ store, createEngine: factory().createEngine, classify })
+
+    expect(seen).toHaveLength(2)
+    expect(seen[1]).toMatchObject({ ply: 5, san: 'Nf6', severity: 'blunder' })
+    // A move the classifier fails on is stored without labels.
+    expect((await store.listGameMistakes('mid'))[0].labels).toEqual([])
+    expect((await store.listGameMistakes('old'))[0].labels).toEqual(['allowed-mate', 'missed-threat'])
+  })
+
+  it('flags only the user moves when the user colour is known', async () => {
+    await store.addGames([
+      storedGame({ id: 'white', playedAt: 100, userColor: 'white' }),
+      storedGame({ id: 'black', playedAt: 200, userColor: 'black' }),
+    ])
+    await runAnalysisQueue({ store, createEngine: factory().createEngine })
+
+    expect(await store.listGameMistakes('white')).toEqual([])
+    expect((await store.listGameMistakes('black')).map((mistake) => mistake.san)).toEqual(['Nf6'])
+  })
+
+  it('passes on a storage error and leaves the game for the next run', async () => {
+    await store.addGames(GAMES)
+    const { engines, createEngine } = factory()
+    vi.spyOn(store, 'saveAnalysis').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
+
+    await expect(runAnalysisQueue({ store, createEngine })).rejects.toMatchObject({ name: 'QuotaExceededError' })
+    expect(engines[0].disposed).toBe(true)
+    expect(await store.countAnalysedGames()).toBe(0)
+  })
+})
