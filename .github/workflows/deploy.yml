@@ -1,7 +1,7 @@
 name: Deploy
 
-# Publishes the app to GitHub Pages. The jobs are skipped until Pages is
-# enabled for the repository (Settings, Pages, Source: GitHub Actions).
+# Publishes the app to GitHub Pages. Pages must be enabled for the repository
+# (Settings, Pages, Source: GitHub Actions).
 on:
   push:
     branches: [main]
@@ -19,7 +19,6 @@ concurrency:
 
 jobs:
   build:
-    if: github.event.repository.has_pages
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
