@@ -48,6 +48,15 @@ export interface StoredKeys {
   cards: string[]
 }
 
+/** See `GameStore.readStatsRecords`. */
+export interface StatsRecords {
+  games: StoredGame[]
+  /** One entry per stored analysis: the game it belongs to and whether it failed. */
+  analyses: { gameId: string; failed: boolean }[]
+  mistakes: StoredMistake[]
+  cards: ReviewCard[]
+}
+
 /** How often each kind of mistake and each game phase occurs in the stored mistakes. */
 export interface MistakePatterns {
   /** Mistakes per label. A mistake with several labels counts under each. */
@@ -560,6 +569,31 @@ export class GameStore {
     ])
     await tx.done
     return { games, analysed, failed, mistakes, cards }
+  }
+
+  /**
+   * Everything the statistics are worked out from, all from one moment in
+   * time. The analyses are read as keys only (which games have one, and
+   * which of those failed), because a stored analysis holds every
+   * evaluation of its game and the statistics need none of them.
+   */
+  async readStatsRecords(): Promise<StatsRecords> {
+    const tx = this.db.transaction(['games', 'analyses', 'mistakes', 'cards'])
+    const [games, analysed, failed, mistakes, cards] = await Promise.all([
+      tx.objectStore('games').getAll(),
+      tx.objectStore('analyses').getAllKeys(),
+      tx.objectStore('analyses').index('error').getAllKeys(),
+      tx.objectStore('mistakes').getAll(),
+      tx.objectStore('cards').getAll(),
+    ])
+    await tx.done
+    const failedIds = new Set(failed)
+    return {
+      games,
+      analyses: analysed.map((gameId) => ({ gameId, failed: failedIds.has(gameId) })),
+      mistakes,
+      cards,
+    }
   }
 
   /**
