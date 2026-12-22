@@ -59,10 +59,12 @@ interface Props {
   classify?: Classifier
   /** Called when stored analyses may have changed. */
   onChange: () => void
+  /** Called when a run has ended, however it ended. */
+  onDone?: () => void
 }
 
 /** Runs the analysis of the stored games and shows how far it is. */
-export function AnalysisPanel({ store, total, analysed, failed, createEngine, classify, onChange }: Props) {
+export function AnalysisPanel({ store, total, analysed, failed, createEngine, classify, onChange, onDone }: Props) {
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
@@ -98,6 +100,7 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
     } finally {
       abort.current = null
       onChange()
+      onDone?.()
     }
   }
 

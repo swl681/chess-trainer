@@ -1,0 +1,286 @@
+import { Chess } from 'chess.js'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { Engine } from '../../lib/analysis/types'
+import { legalMove } from '../../lib/training/drills'
+import { judgeFindBetterMove, judgeSafeOrBlunder, judgeSpotThreat } from '../../lib/training/judge'
+import type { SessionItem } from '../../lib/training/session'
+import type {
+  DrillResult,
+  FindBetterMoveDrill,
+  SafeOrBlunderDrill,
+  SpotThreatDrill,
+  Uci,
+} from '../../lib/training/types'
+import { Board, type BoardArrow } from '../board/Board'
+
+/** The one line shown above the board where the user is about to choose a move. */
+export const HABIT_PROMPT = 'Before you move: checks, captures, threats. Yours, then theirs.'
+
+interface Props {
+  item: SessionItem
+  /** The place of this drill in the session, starting at 1. */
+  number: number
+  /** How many drills the session has. */
+  total: number
+  /** Gives the engine used to judge moves. Called only when a move needs it. */
+  getEngine: () => Promise<Engine>
+  /** Called once, with the first answer, which is the one that counts. */
+  onAnswer: (correct: boolean) => void
+  onNext: () => void
+  onEnd: () => void
+}
+
+interface KindProps<T> {
+  drill: T
+  getEngine: () => Promise<Engine>
+  /** Reports the first answer. Later calls are ignored by the parent. */
+  onAnswer: (correct: boolean) => void
+  /** What follows the feedback: the link to the game and the Next button. */
+  after: ReactNode
+}
+
+function FindBetterMove({ drill, getEngine, onAnswer, after }: KindProps<FindBetterMoveDrill>) {
+  const [judging, setJudging] = useState(false)
+  const [answered, setAnswered] = useState(false)
+  const [last, setLast] = useState<{ result: DrillResult; uci: Uci } | null>(null)
+  const [unchecked, setUnchecked] = useState(false)
+  const [resetKey, setResetKey] = useState(0)
+  const abort = useRef<AbortController | null>(null)
+  useEffect(() => () => abort.current?.abort(), [])
+  const solved = last?.result.correct === true
+
+  async function judge(uci: Uci): Promise<DrillResult> {
+    // The stored best move, a mate and the move played need no engine.
+    const quick = await judgeFindBetterMove(drill, uci)
+    if (quick.correct || uci === drill.playedUci) return quick
+    const controller = new AbortController()
+    abort.current = controller
+    return judgeFindBetterMove(drill, uci, await getEngine(), { signal: controller.signal })
+  }
+
+  async function attempt(uci: Uci) {
+    setJudging(true)
+    setUnchecked(false)
+    try {
+      const result = await judge(uci)
+      setLast({ result, uci })
+      setAnswered(true)
+      onAnswer(result.correct)
+      // A wrong move is taken back, so the arrows show on the position itself.
+      if (!result.correct) setResetKey((key) => key + 1)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      // Without the engine the move can be neither accepted nor refused.
+      setUnchecked(true)
+      setResetKey((key) => key + 1)
+    } finally {
+      setJudging(false)
+    }
+  }
+
+  const arrows: BoardArrow[] =
+    last && !last.result.correct
+      ? [
+          { uci: last.result.showUci ?? drill.bestUci, tone: 'good', label: 'the best move' },
+          { uci: last.uci, tone: 'bad', label: 'your move' },
+        ]
+      : []
+
+  return (
+    <div className="drill-body">
+      <Board
+        fen={drill.fen}
+        orientation={drill.orientation}
+        interactive={!solved}
+        onMove={(uci) => void attempt(uci)}
+        resetKey={resetKey}
+        arrows={arrows}
+        label="Chess board, you are to move"
+      />
+      <div className="drill-side">
+        <div role="status" aria-live="polite" className="drill-feedback">
+          {judging && <p>Checking your move...</p>}
+          {!judging && last && <p className={last.result.correct ? 'verdict-right' : 'verdict-wrong'}>{last.result.message}</p>}
+          {!judging && last && !last.result.correct && (
+            <p className="hint">Green arrow: the best move. Red arrow: yours. You can still play it on the board.</p>
+          )}
+        </div>
+        {unchecked && (
+          <p role="alert" className="error">
+            The chess engine could not check that move, so it does not count. Try the move again or try another one.
+          </p>
+        )}
+        {answered && after}
+      </div>
+    </div>
+  )
+}
+
+function SpotThreat({ drill, onAnswer, after }: KindProps<SpotThreatDrill>) {
+  const [answer, setAnswer] = useState<{ result: DrillResult; uci: Uci } | null>(null)
+  const [resetKey, setResetKey] = useState(0)
+
+  function attempt(uci: Uci) {
+    const result = judgeSpotThreat(drill, uci)
+    setAnswer({ result, uci })
+    // The move is taken back: it was never played, it is only the threat.
+    setResetKey((key) => key + 1)
+    onAnswer(result.correct)
+  }
+
+  const arrows: BoardArrow[] = []
+  if (answer) {
+    arrows.push({ uci: answer.result.showUci ?? answer.uci, tone: 'bad', label: 'the threat' })
+    if (!answer.result.correct) arrows.push({ uci: answer.uci, tone: 'neutral', label: 'your answer' })
+  }
+
+  return (
+    <div className="drill-body">
+      <Board
+        fen={drill.threatFen}
+        orientation={drill.orientation}
+        interactive={!answer}
+        onMove={attempt}
+        resetKey={resetKey}
+        arrows={arrows}
+        label="Chess board, your opponent is to move"
+      />
+      <div className="drill-side">
+        <div role="status" aria-live="polite" className="drill-feedback">
+          {answer && (
+            <>
+              <p className={answer.result.correct ? 'verdict-right' : 'verdict-wrong'}>{answer.result.message}</p>
+              <p className="hint">
+                Red arrow: the threat. In the game it was your move here, so you had one move to deal with it.
+              </p>
+            </>
+          )}
+        </div>
+        {answer && after}
+      </div>
+    </div>
+  )
+}
+
+function SafeOrBlunder({ drill, onAnswer, after }: KindProps<SafeOrBlunderDrill>) {
+  const [result, setResult] = useState<DrillResult | null>(null)
+  const played = useMemo(() => legalMove(new Chess(drill.fen), drill.candidateUci), [drill])
+
+  function answer(choice: 'safe' | 'blunder') {
+    const judged = judgeSafeOrBlunder(drill, choice)
+    setResult(judged)
+    onAnswer(judged.correct)
+  }
+
+  // After the answer a blunder is shown as played, with the reply that punishes it.
+  const refuted = result !== null && drill.isBlunder && played !== undefined && result.showUci !== undefined
+  return (
+    <div className="drill-body">
+      {refuted ? (
+        <Board
+          fen={played.after}
+          orientation={drill.orientation}
+          lastMove={drill.candidateUci}
+          lastMoveSan={drill.candidateSan}
+          arrows={[{ uci: result.showUci as Uci, tone: 'bad', label: 'the reply that punishes it' }]}
+          label={`Chess board after ${drill.candidateSan}`}
+        />
+      ) : (
+        <Board
+          fen={drill.fen}
+          orientation={drill.orientation}
+          arrows={[{ uci: drill.candidateUci, tone: 'neutral', label: 'the move you are about to play' }]}
+          label="Chess board, you are to move"
+        />
+      )}
+      <div className="drill-side">
+        {!result && (
+          <div className="actions" role="group" aria-label={`Is ${drill.candidateSan} safe?`}>
+            <button type="button" onClick={() => answer('safe')}>
+              Safe
+            </button>
+            <button type="button" onClick={() => answer('blunder')}>
+              Blunder
+            </button>
+          </div>
+        )}
+        <div role="status" aria-live="polite" className="drill-feedback">
+          {result && <p className={result.correct ? 'verdict-right' : 'verdict-wrong'}>{result.message}</p>}
+          {refuted && (
+            <p className="hint">
+              The board shows the position after {drill.candidateSan}. Red arrow: the reply.
+            </p>
+          )}
+        </div>
+        {result && after}
+      </div>
+    </div>
+  )
+}
+
+function promptOf(item: SessionItem): string {
+  const { drill } = item
+  if (drill.kind === 'find-better-move') return `You played ${drill.playedSan} here. Find a better move.`
+  if (drill.kind === 'spot-threat') return 'Your opponent is to move. What are they threatening?'
+  return `You are about to play ${drill.candidateSan}. Is it safe?`
+}
+
+/** Shown in place of the habit prompt in the drill where the user moves for the opponent. */
+const THREAT_INSTRUCTION = "Play your opponent's move on the board."
+
+/** One drill of a session: the prompt, the board, the answer and what follows it. */
+export function DrillView({ item, number, total, getEngine, onAnswer, onNext, onEnd }: Props) {
+  const { drill, game } = item
+  const heading = useRef<HTMLHeadingElement>(null)
+  const next = useRef<HTMLButtonElement>(null)
+  const [answered, setAnswered] = useState(false)
+
+  // A new drill starts at its prompt, for the keyboard and for screen readers.
+  useEffect(() => {
+    heading.current?.focus({ preventScroll: true })
+  }, [])
+  // After the answer Enter goes on to the next drill.
+  useEffect(() => {
+    if (answered) next.current?.focus()
+  }, [answered])
+
+  function answer(correct: boolean) {
+    if (answered) return
+    setAnswered(true)
+    onAnswer(correct)
+  }
+
+  const after = (
+    <div className="drill-after">
+      <button type="button" ref={next} onClick={onNext}>
+        Next
+      </button>
+      {game.source === 'lichess' && (
+        <a href={`https://lichess.org/${game.id}#${drill.ply}`} target="_blank" rel="noopener">
+          Open game on Lichess
+        </a>
+      )}
+    </div>
+  )
+
+  const kindProps = { getEngine, onAnswer: answer, after }
+  return (
+    <div className="drill">
+      <div className="drill-top">
+        <p className="drill-progress">
+          Drill {number} of {total}
+        </p>
+        <button type="button" className="secondary small" onClick={onEnd}>
+          End session
+        </button>
+      </div>
+      <h3 className="drill-prompt" tabIndex={-1} ref={heading}>
+        {promptOf(item)}
+      </h3>
+      <p className="habit">{drill.kind === 'spot-threat' ? THREAT_INSTRUCTION : HABIT_PROMPT}</p>
+      {drill.kind === 'find-better-move' && <FindBetterMove drill={drill} {...kindProps} />}
+      {drill.kind === 'spot-threat' && <SpotThreat drill={drill} {...kindProps} />}
+      {drill.kind === 'safe-or-blunder' && <SafeOrBlunder drill={drill} {...kindProps} />}
+    </div>
+  )
+}

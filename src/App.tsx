@@ -3,6 +3,8 @@ import { AnalysisPanel } from './components/AnalysisPanel'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
 import { MISTAKES_SHOWN, MistakeList } from './components/MistakeList'
+import { TrainView, type SyncState } from './components/train/TrainView'
+import { ViewTabs } from './components/ViewTabs'
 import { backfillMistakeDetails, mistakeDetailsPending } from './lib/analysis/backfill'
 import type { Classifier } from './lib/analysis/mistakeDetails'
 import type { Engine } from './lib/analysis/types'
@@ -17,6 +19,8 @@ import {
   type SeverityCounts,
   type StoredMistake,
 } from './lib/store'
+import { syncCards } from './lib/training/cardSync'
+import { viewFromHash, type View } from './lib/view'
 
 /** Everything the screen shows that comes from storage. */
 interface Stored {
@@ -81,6 +85,19 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
   const [stored, setStored] = useState<Stored>(NOTHING_STORED)
   const { games, total } = stored
   const [username, setUsername] = useState('')
+  const [view, setView] = useState<View>(() => viewFromHash(window.location.hash))
+  const [sync, setSync] = useState<SyncState>({ running: false, result: null, version: 0 })
+
+  // The view is kept in the address, so a reload or the back button finds it again.
+  useEffect(() => {
+    const onHashChange = () => setView(viewFromHash(window.location.hash))
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
+  const showView = useCallback((next: View) => {
+    setView(next)
+    if (viewFromHash(window.location.hash) !== next) window.location.hash = next
+  }, [])
   const [range, setRange] = useState<ImportedRange | null>(null)
 
   useEffect(() => {
@@ -132,6 +149,42 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
       setStoreError(true)
     }
   }, [store])
+
+  // Review cards follow the drills that the stored games give. The work runs
+  // in the background, and runs asked for while one is under way are joined
+  // into one that follows it (see `syncCards`).
+  const syncStop = useRef<AbortController | null>(null)
+  const syncsRunning = useRef(0)
+  const syncNow = useCallback(() => {
+    if (!store) return
+    const controller = syncStop.current ?? new AbortController()
+    syncStop.current = controller
+    syncsRunning.current++
+    const finished = (result: SyncState['result']) => {
+      syncsRunning.current--
+      if (controller.signal.aborted) return
+      setSync((state) => ({
+        running: syncsRunning.current > 0,
+        result: result?.completed ? result : state.result,
+        version: state.version + 1,
+      }))
+    }
+    const onStart = () => {
+      if (!controller.signal.aborted) setSync((state) => ({ ...state, running: true }))
+    }
+    syncCards(store, { signal: controller.signal, onStart }).then(finished, () => finished(null))
+  }, [store])
+  useEffect(
+    () => () => {
+      syncStop.current?.abort()
+      syncStop.current = null
+    },
+    [store],
+  )
+  useEffect(() => {
+    if (view === 'train') syncNow()
+  }, [view, syncNow])
+
   // Mistakes stored by an earlier version of the app have no labels and no
   // game phase. They are worked out once, here, without the engine. Leaving
   // the screen stops the work, and the next visit continues it.
@@ -154,13 +207,16 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
         // Another tab may have done the work, so this one read old data.
         if (result.rewritten > 0 || wasPending.current) await refresh()
         wasPending.current = false
-        if (!controller.signal.aborted) setTypesPending(false)
+        if (controller.signal.aborted) return
+        setTypesPending(false)
+        // New labels can change which drills a game gives.
+        if (result.rewritten > 0) syncNow()
       })
       .catch(() => {
         // Nothing is lost: the next visit continues.
       })
     return () => controller.abort()
-  }, [store, refresh])
+  }, [store, refresh, syncNow])
 
   // The span of games already imported for the typed username decides whether
   // the import fetches only new games.
@@ -183,8 +239,10 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
 
   return (
     <main>
-      <h1>Chess Trainer</h1>
-      <p>Import your games, find your mistakes, and train on them.</p>
+      <header className="top">
+        <h1>Chess Trainer</h1>
+        <ViewTabs view={view} onChange={showView} />
+      </header>
       {storeError && (
         <p role="alert" className="error">
           This browser's local storage is not working, so games cannot be saved or shown. Private browsing mode can
@@ -196,8 +254,20 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
           This app is open in another tab that uses an older version. Close the other tabs of this app to continue.
         </p>
       )}
+      {store && view === 'train' && (
+        <TrainView
+          store={store}
+          createEngine={createEngine}
+          total={total}
+          analysed={stored.analysed}
+          sync={sync}
+          onShowGames={() => showView('games')}
+        />
+      )}
+      {/* Hidden, not removed, while training: the analysis keeps running. */}
       {store && (
-        <>
+        <div hidden={view !== 'games'}>
+          <p className="intro">Import your games, find your mistakes, and train on them.</p>
           <ImportPanel
             store={store}
             username={username}
@@ -213,6 +283,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
             createEngine={createEngine}
             classify={classify}
             onChange={refresh}
+            onDone={syncNow}
           />
           <MistakeList
             mistakes={stored.mistakes}
@@ -222,7 +293,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
             typesPending={typesPending}
           />
           <GameList games={games} total={total} />
-        </>
+        </div>
       )}
     </main>
   )

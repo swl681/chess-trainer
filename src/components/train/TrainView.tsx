@@ -1,0 +1,329 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Engine } from '../../lib/analysis/types'
+import type { GameStore } from '../../lib/store'
+import type { SyncResult } from '../../lib/training/cardSync'
+import { RETRY_MINUTES, isDue, review, summarise, type CardSummary } from '../../lib/training/scheduler'
+import {
+  SESSION_NEW_LIMIT,
+  SESSION_SIZE,
+  createDrillLoader,
+  planSession,
+  tallySession,
+  untilText,
+  type SessionAnswer,
+  type SessionItem,
+  type SessionTally,
+} from '../../lib/training/session'
+import type { DrillKind } from '../../lib/training/types'
+import { DrillView } from './DrillView'
+
+/** Where the card sync of the app stands, as far as this screen needs to know. */
+export interface SyncState {
+  /** True while cards are being brought in step with the games. */
+  running: boolean
+  /** The outcome of the last finished run, when there was one. */
+  result: SyncResult | null
+  /** Counts up whenever the cards may have changed. */
+  version: number
+}
+
+interface Props {
+  store: GameStore
+  /** Starts the engine that judges moves. Called only when a move needs it. */
+  createEngine: () => Promise<Engine>
+  /** All stored games. */
+  total: number
+  /** Stored games that have an analysis. */
+  analysed: number
+  sync: SyncState
+  /** Called when the user asks for the Games screen. */
+  onShowGames: () => void
+}
+
+/** What the stored cards say right now. */
+interface Overview {
+  summary: CardSummary
+  /** Cards that could be practised now: due ones and new ones. */
+  ready: number
+  /** When the next card that is not due yet becomes due. */
+  nextDue?: number
+  at: number
+}
+
+type Phase =
+  | { kind: 'overview' }
+  | { kind: 'loading' }
+  | { kind: 'session'; items: SessionItem[]; index: number }
+  | { kind: 'summary'; tally: SessionTally }
+
+const KIND_NAMES: Record<DrillKind, string> = {
+  'find-better-move': 'find a better move',
+  'spot-threat': 'spot the threat',
+  'safe-or-blunder': 'safe or blunder',
+}
+
+/** The longest delay a browser timer takes. */
+const MAX_TIMER_MS = 2_000_000_000
+
+function count(n: number, one: string, many: string): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`
+}
+
+/** The training screen: what is waiting, one session of drills, and how it went. */
+export function TrainView({ store, createEngine, total, analysed, sync, onShowGames }: Props) {
+  const [phase, setPhase] = useState<Phase>({ kind: 'overview' })
+  const [overview, setOverview] = useState<Overview | null>(null)
+  const [reload, setReload] = useState(0)
+  const [failure, setFailure] = useState<string | null>(null)
+  const answers = useRef<SessionAnswer[]>([])
+  const heading = useRef<HTMLHeadingElement>(null)
+
+  // One engine for the session, started by the first move that needs it.
+  const engine = useRef<Promise<Engine> | null>(null)
+  const getEngine = useCallback(() => {
+    if (!engine.current) {
+      const starting = createEngine()
+      engine.current = starting
+      // A failed start is forgotten, so the next move tries again.
+      starting.catch(() => {
+        if (engine.current === starting) engine.current = null
+      })
+    }
+    return engine.current
+  }, [createEngine])
+  const disposeEngine = useCallback(() => {
+    const started = engine.current
+    engine.current = null
+    started?.then(
+      (instance) => instance.dispose(),
+      () => {},
+    )
+  }, [])
+  useEffect(() => disposeEngine, [disposeEngine])
+
+  const inSession = phase.kind === 'session' || phase.kind === 'loading'
+  useEffect(() => {
+    if (inSession) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    store
+      .listCards()
+      .then((cards) => {
+        if (cancelled) return
+        const at = Date.now()
+        const summary = summarise(cards, at)
+        const later = cards.filter((card) => !isDue(card, at)).map((card) => card.dueAt)
+        const nextDue = later.length > 0 ? Math.min(...later) : undefined
+        setOverview({ summary, ready: cards.length - later.length, nextDue, at })
+        // The screen brings itself up to date when the next card falls due.
+        if (nextDue !== undefined) {
+          timer = setTimeout(() => setReload((n) => n + 1), Math.min(nextDue - at + 1000, MAX_TIMER_MS))
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFailure("Your drills could not be read from this browser's storage.")
+      })
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [store, sync.version, reload, inSession])
+
+  async function start() {
+    setFailure(null)
+    setPhase({ kind: 'loading' })
+    try {
+      const now = Date.now()
+      const items = await planSession(await store.listDueCards(now), now, createDrillLoader(store))
+      answers.current = []
+      if (items.length > 0) {
+        setPhase({ kind: 'session', items, index: 0 })
+      } else {
+        // The cards that were due have no drill any more, or were answered in another tab.
+        setFailure('No drill is ready right now.')
+        setReload((n) => n + 1)
+        setPhase({ kind: 'overview' })
+      }
+    } catch {
+      setFailure('The session could not be prepared.')
+      setPhase({ kind: 'overview' })
+    }
+  }
+
+  function finish() {
+    disposeEngine()
+    setPhase(answers.current.length > 0 ? { kind: 'summary', tally: tallySession(answers.current) } : { kind: 'overview' })
+  }
+
+  // Leaving a session puts the focus on the heading of what is shown next.
+  const wasInSession = useRef(false)
+  useEffect(() => {
+    if (wasInSession.current && phase.kind !== 'session') heading.current?.focus()
+    wasInSession.current = phase.kind === 'session'
+  }, [phase.kind])
+
+  /** Saves the card at once, so that closing the page loses nothing. */
+  function answered(item: SessionItem, correct: boolean) {
+    answers.current.push({ kind: item.drill.kind, correct })
+    store.putCards([review(item.card, correct, Date.now())]).catch(() => {
+      setFailure('That answer could not be saved, so this drill will come back as if it was not answered.')
+    })
+  }
+
+  if (phase.kind === 'session') {
+    const item = phase.items[phase.index]
+    const last = phase.index === phase.items.length - 1
+    return (
+      <section className="panel train" aria-labelledby="train-heading">
+        <h2 id="train-heading" className="train-session-heading">
+          Train
+        </h2>
+        <DrillView
+          key={item.drill.id}
+          item={item}
+          number={phase.index + 1}
+          total={phase.items.length}
+          getEngine={getEngine}
+          onAnswer={(correct) => answered(item, correct)}
+          onNext={() => (last ? finish() : setPhase({ ...phase, index: phase.index + 1 }))}
+          onEnd={finish}
+        />
+        {failure && (
+          <p role="alert" className="error">
+            {failure}
+          </p>
+        )}
+      </section>
+    )
+  }
+
+  const summary = overview?.summary
+  const ready = overview?.ready ?? 0
+  const nextDue = overview?.nextDue
+  return (
+    <section className="panel train" aria-labelledby="train-heading">
+      <h2 id="train-heading" tabIndex={-1} ref={heading}>
+        {phase.kind === 'summary' ? 'Session finished' : 'Train'}
+      </h2>
+
+      {phase.kind === 'summary' && (
+        <div className="session-summary">
+          <p>
+            <strong>
+              {phase.tally.correct} of {count(phase.tally.total, 'drill', 'drills')} right
+            </strong>{' '}
+            at the first try.
+          </p>
+          {phase.tally.missed.length > 0 && (
+            <>
+              <p>Missed:</p>
+              <ul aria-label="Missed drills by kind">
+                {phase.tally.missed.map((entry) => (
+                  <li key={entry.kind}>
+                    {entry.count} {KIND_NAMES[entry.kind]}
+                  </li>
+                ))}
+              </ul>
+              <p>
+                {count(phase.tally.again, 'drill comes', 'drills come')} back in {RETRY_MINUTES} minutes.
+              </p>
+            </>
+          )}
+        </div>
+      )}
+
+      {summary && summary.total > 0 && (
+        <>
+          <ul className="counts" aria-label="Your drills">
+            <li>
+              <strong>{summary.due.toLocaleString()}</strong> to review now
+            </li>
+            <li>
+              <strong>{summary.new.toLocaleString()}</strong> new
+            </li>
+            <li>
+              <strong>{summary.learning.toLocaleString()}</strong> still being learned
+            </li>
+            <li>
+              <strong>{summary.mature.toLocaleString()}</strong> well known
+            </li>
+          </ul>
+          {ready > 0 ? (
+            <>
+              <div className="actions">
+                <button type="button" disabled={phase.kind === 'loading'} onClick={() => void start()}>
+                  {phase.kind === 'summary' ? 'Start another session' : 'Start training'}
+                </button>
+              </div>
+              <p className="hint">
+                A session has up to {SESSION_SIZE} drills from your own games, at most {SESSION_NEW_LIMIT} of them new.
+              </p>
+            </>
+          ) : (
+            <p>
+              Nothing is due right now.
+              {nextDue !== undefined && ` The next drill is due ${untilText(nextDue - (overview?.at ?? 0))}.`} Analyse
+              more games to get new drills.
+            </p>
+          )}
+        </>
+      )}
+
+      {summary && summary.total === 0 && phase.kind !== 'summary' && (
+        <NothingToTrain total={total} analysed={analysed} sync={sync} onShowGames={onShowGames} />
+      )}
+
+      <div role="status" aria-live="polite">
+        {phase.kind === 'loading' && <p>Preparing your session...</p>}
+        {phase.kind !== 'loading' && sync.running && summary && summary.total > 0 && (
+          <p className="hint">Looking for new drills in your games...</p>
+        )}
+      </div>
+      {failure && (
+        <p role="alert" className="error">
+          {failure}
+        </p>
+      )}
+    </section>
+  )
+}
+
+interface NothingProps {
+  total: number
+  analysed: number
+  sync: SyncState
+  onShowGames: () => void
+}
+
+/** Says why there is nothing to train and what to do about it. */
+function NothingToTrain({ total, analysed, sync, onShowGames }: NothingProps) {
+  let message: string
+  if (total === 0) {
+    message = 'There is nothing to train yet. Import your games on the Games screen first, then analyse them.'
+  } else if (analysed === 0) {
+    message =
+      'Your games are not analysed yet. Start the analysis on the Games screen. Drills are made from the mistakes it finds.'
+  } else if (sync.running || !sync.result) {
+    return <p role="status">Preparing your drills...</p>
+  } else if (sync.result.trainable === 0 && sync.result.unknownSide > 0) {
+    message =
+      'The app does not know which side you played in your analysed games, so it cannot make drills from them. ' +
+      'This happens with uploaded PGN files when no username was typed in, or when it matches neither player. ' +
+      'Import the games with your Lichess username on the Games screen to fix it. Uploading the same files again does not change them.'
+  } else {
+    message =
+      analysed < total
+        ? 'The games analysed so far gave no drills. Analyse the rest of your games on the Games screen.'
+        : 'Your analysed games gave no drills. Import more games on the Games screen and analyse them.'
+  }
+  return (
+    <>
+      <p>{message}</p>
+      <div className="actions">
+        <button type="button" onClick={onShowGames}>
+          Go to Games
+        </button>
+      </div>
+    </>
+  )
+}

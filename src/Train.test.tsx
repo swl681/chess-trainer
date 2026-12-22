@@ -1,0 +1,524 @@
+import 'fake-indexeddb/auto'
+import { IDBFactory } from 'fake-indexeddb'
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { StrictMode } from 'react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import App from './App'
+import { fakeEngine, scholarsMateScript } from './lib/__fixtures__/engine'
+import { GameStore } from './lib/store'
+import { syncCards } from './lib/training/cardSync'
+import { type DrillFixture, scandinavian, scotch } from './lib/training/drillFixtures'
+import type { ReviewCard } from './lib/training/types'
+
+const HABIT = 'Before you move: checks, captures, threats. Yours, then theirs.'
+const DAY = 86_400_000
+
+beforeEach(() => {
+  globalThis.indexedDB = new IDBFactory()
+  window.location.hash = ''
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+/** Runs `action` on the database the app uses. */
+async function withStore<T>(action: (store: GameStore) => Promise<T>): Promise<T> {
+  const store = await GameStore.open()
+  try {
+    return await action(store)
+  } finally {
+    store.close()
+  }
+}
+
+/**
+ * Stores analysed games with their cards. The cards named in `first` were
+ * answered before and are overdue, so they open the session in that order.
+ */
+async function seed(fixtures: DrillFixture[], first: string[] = []) {
+  await withStore(async (store) => {
+    await store.addGames(fixtures.map((fixture) => fixture.game))
+    for (const { game, analysis, mistakes } of fixtures) await store.saveAnalysis(analysis, game.playedAt, mistakes)
+    await syncCards(store)
+    const cards = await Promise.all(first.map((id) => store.getCard(id)))
+    await store.putCards(
+      cards.map((card, index) => ({
+        ...(card as ReviewCard),
+        reviews: 1,
+        streak: 1,
+        intervalDays: 1,
+        lastReviewedAt: Date.now() - 2 * DAY,
+        dueAt: Date.now() - DAY + index,
+      })),
+    )
+  })
+}
+
+const card = (id: string) => withStore((store) => store.getCard(id)) as Promise<ReviewCard>
+
+/** Opens the app on the Train screen and starts a session. */
+async function startSession(app = <App createEngine={vi.fn()} />) {
+  window.location.hash = '#train'
+  const view = render(app)
+  fireEvent.click(await screen.findByRole('button', { name: 'Start training' }))
+  await screen.findByText(/^Drill 1 of \d+$/)
+  return view
+}
+
+/** Plays a move through the board's text input, as jsdom has no layout for the squares. */
+function play(move: string) {
+  fireEvent.change(screen.getByLabelText('Your move'), { target: { value: move } })
+  fireEvent.click(screen.getByRole('button', { name: 'Play move' }))
+}
+
+/** The Train screen, once storage has opened. */
+const train = async () => within(await screen.findByRole('region', { name: /^(Train|Session finished)$/ }))
+
+it('switches between Games and Train and keeps the view in the address', async () => {
+  render(<App createEngine={vi.fn()} />)
+  const nav = within(screen.getByRole('navigation', { name: 'Views' }))
+  expect(await screen.findByRole('region', { name: 'Import games' })).toBeInTheDocument()
+  expect(nav.getByRole('link', { name: 'Games' })).toHaveAttribute('aria-current', 'page')
+  expect(nav.getByRole('link', { name: 'Train' })).not.toHaveAttribute('aria-current')
+
+  fireEvent.click(nav.getByRole('link', { name: 'Train' }))
+  expect(window.location.hash).toBe('#train')
+  expect(await screen.findByRole('heading', { name: 'Train', level: 2 })).toBeInTheDocument()
+  expect(nav.getByRole('link', { name: 'Train' })).toHaveAttribute('aria-current', 'page')
+  expect(screen.queryByRole('region', { name: 'Import games' })).not.toBeInTheDocument()
+
+  fireEvent.click(nav.getByRole('link', { name: 'Games' }))
+  expect(window.location.hash).toBe('#games')
+  expect(screen.getByRole('region', { name: 'Import games' })).toBeInTheDocument()
+  expect(screen.queryByRole('heading', { name: 'Train' })).not.toBeInTheDocument()
+})
+
+it('opens on Train after a reload and follows the back button', async () => {
+  window.location.hash = '#train'
+  render(<App createEngine={vi.fn()} />)
+  expect(await screen.findByRole('heading', { name: 'Train', level: 2 })).toBeInTheDocument()
+
+  // What the browser does on Back: the hash changes and the page is told.
+  window.location.hash = '#games'
+  fireEvent(window, new HashChangeEvent('hashchange'))
+  expect(await screen.findByRole('region', { name: 'Import games' })).toBeInTheDocument()
+  expect(screen.queryByRole('heading', { name: 'Train' })).not.toBeInTheDocument()
+})
+
+it('says what to do when no games are imported', async () => {
+  window.location.hash = '#train'
+  render(<App createEngine={vi.fn()} />)
+
+  expect(
+    await (await train()).findByText('There is nothing to train yet. Import your games on the Games screen first, then analyse them.'),
+  ).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /^Start/ })).not.toBeInTheDocument()
+  fireEvent.click((await train()).getByRole('button', { name: 'Go to Games' }))
+  expect(window.location.hash).toBe('#games')
+  expect(screen.getByRole('region', { name: 'Import games' })).toBeInTheDocument()
+})
+
+it('says so when the games are not analysed yet', async () => {
+  await withStore((store) => store.addGames([scandinavian().game]))
+  window.location.hash = '#train'
+  render(<App createEngine={vi.fn()} />)
+
+  expect(await (await train()).findByText(/^Your games are not analysed yet\. Start the analysis on the Games screen\./)).toBeInTheDocument()
+  expect((await train()).getByRole('button', { name: 'Go to Games' })).toBeInTheDocument()
+})
+
+it('explains that it does not know the side of the user in uploaded games', async () => {
+  const { game, analysis, mistakes } = scandinavian('unknown')
+  await withStore(async (store) => {
+    await store.addGames([{ ...game, source: 'pgn' }])
+    await store.saveAnalysis(analysis, game.playedAt, mistakes)
+  })
+  window.location.hash = '#train'
+  render(<App createEngine={vi.fn()} />)
+
+  expect(
+    await (await train()).findByText(/^The app does not know which side you played in your analysed games, so it cannot make drills/),
+  ).toHaveTextContent('Import the games with your Lichess username on the Games screen to fix it.')
+  expect(await withStore((store) => store.countCards())).toBe(0)
+})
+
+it('says so when the analysed games give no drills', async () => {
+  // A game without mistakes, and a second one that waits for its analysis.
+  const { game, analysis } = scandinavian()
+  await withStore(async (store) => {
+    await store.addGames([game, scotch().game])
+    await store.saveAnalysis({ ...analysis, evals: analysis.evals.map(() => ({ cp: 20 })) }, game.playedAt, [])
+  })
+  window.location.hash = '#train'
+  render(<App createEngine={vi.fn()} />)
+
+  expect(
+    await (await train()).findByText('The games analysed so far gave no drills. Analyse the rest of your games on the Games screen.'),
+  ).toBeInTheDocument()
+})
+
+it('says when the next drill is due when nothing is due now', async () => {
+  await seed([scandinavian()])
+  await withStore(async (store) => {
+    const cards = await store.listCards()
+    await store.putCards(
+      cards.map((each, index) => ({ ...each, reviews: 1, streak: 1, intervalDays: 1, dueAt: Date.now() + (index + 2) * 3_600_000 })),
+    )
+  })
+  window.location.hash = '#train'
+  render(<App createEngine={vi.fn()} />)
+
+  expect(await (await train()).findByText(/^Nothing is due right now\. The next drill is due in 2 hours\./)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /^Start/ })).not.toBeInTheDocument()
+  const counts = within((await train()).getByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '0 new', '5 still being learned', '0 well known'])
+})
+
+it('makes the cards when Train opens and counts them in plain words', async () => {
+  const { game, analysis, mistakes } = scandinavian()
+  await withStore(async (store) => {
+    await store.addGames([game])
+    await store.saveAnalysis(analysis, game.playedAt, mistakes)
+  })
+  window.location.hash = '#train'
+  // StrictMode mounts everything twice. The cards must still be made once.
+  render(
+    <StrictMode>
+      <App createEngine={vi.fn()} />
+    </StrictMode>,
+  )
+
+  expect(await (await train()).findByRole('button', { name: 'Start training' })).toBeInTheDocument()
+  const counts = within((await train()).getByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '5 new', '0 still being learned', '0 well known'])
+  expect((await train()).getByText('A session has up to 10 drills from your own games, at most 5 of them new.')).toBeInTheDocument()
+  expect(await withStore((store) => store.countCards())).toBe(5)
+})
+
+it('accepts the best move in a find the better move drill and saves the card', async () => {
+  await seed([scandinavian()], ['find-better-move:scandi01:20'])
+  const createEngine = vi.fn()
+  await startSession(<App createEngine={createEngine} />)
+
+  // A new drill starts at its prompt.
+  await vi.waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'You played Bf4 here. Find a better move.', level: 3 })).toHaveFocus(),
+  )
+  expect(screen.getByText(HABIT)).toBeInTheDocument()
+  expect(screen.getByRole('img', { name: 'Chess board, you are to move' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Next' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: 'Open game on Lichess' })).not.toBeInTheDocument()
+
+  play('O-O-O')
+
+  expect(await within((await train()).getByRole('status')).findByText('Correct.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus()
+  const link = screen.getByRole('link', { name: 'Open game on Lichess' })
+  expect(link).toHaveAttribute('href', 'https://lichess.org/scandi01#20')
+  expect(link).toHaveAttribute('target', '_blank')
+  expect(link).toHaveAttribute('rel', 'noopener')
+  // The board takes no further move once the drill is solved.
+  expect(screen.queryByLabelText('Your move')).not.toBeInTheDocument()
+  // The best move needs no engine.
+  expect(createEngine).not.toHaveBeenCalled()
+
+  const saved = await card('find-better-move:scandi01:20')
+  expect(saved).toMatchObject({ reviews: 2, streak: 2, lapses: 0, intervalDays: 3 })
+  expect(saved.dueAt).toBeGreaterThan(Date.now() + 2 * DAY)
+})
+
+it('counts only the first answer of a find the better move drill', async () => {
+  await seed([scandinavian()], ['find-better-move:scandi01:20'])
+  await startSession()
+
+  play('Bf4')
+  const status = within((await train()).getByRole('status'))
+  expect(await status.findByText('That is the move you played in the game. The best move was O-O-O.')).toBeInTheDocument()
+  expect(status.getByText(/^Green arrow: the best move\. Red arrow: yours\./)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus()
+  // The arrows are also described in words for a screen reader.
+  expect(screen.getByText(/the best move/, { selector: '.board-hidden p' })).toHaveTextContent(/your move/)
+  const lapsed = await card('find-better-move:scandi01:20')
+  expect(lapsed).toMatchObject({ reviews: 2, streak: 0, lapses: 1, intervalDays: 0 })
+  expect(lapsed.dueAt).toBeLessThan(Date.now() + 11 * 60_000)
+
+  // The board went back to the position, and the user may try again.
+  const put = vi.spyOn(GameStore.prototype, 'putCards')
+  play('O-O-O')
+  expect(await status.findByText('Correct.')).toBeInTheDocument()
+  expect(status.queryByText(/Green arrow/)).not.toBeInTheDocument()
+  expect(put).not.toHaveBeenCalled()
+  expect(await card('find-better-move:scandi01:20')).toEqual(lapsed)
+})
+
+it('asks the engine about another move, with one engine for the session', async () => {
+  await seed([scandinavian(), scotch()], ['find-better-move:scandi01:20', 'find-better-move:scotch01:19'])
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  // Evaluations are from White's side. In the first game, where the user is
+  // White, both ways of castling are fine and nothing else is. In the second,
+  // where the user is Black, only the knight taking on g3 is.
+  const engine = fakeEngine(async (fen, call) => {
+    if (call === 1) await gate
+    if (fen.includes(' b ')) return fen.includes('R4RK1') || fen.includes('2KR3R') ? { cp: 20 } : { cp: -400 }
+    return fen.includes('2NQ2n1') ? { cp: -80 } : { cp: 400 }
+  })
+  const createEngine = vi.fn(async () => engine)
+  const view = await startSession(<App createEngine={createEngine} />)
+  expect(createEngine).not.toHaveBeenCalled()
+
+  play('O-O')
+  const status = within((await train()).getByRole('status'))
+  expect(await status.findByText('Checking your move...')).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Next' })).not.toBeInTheDocument()
+  release()
+  expect(await status.findByText("Good, that also works. The engine's choice was O-O-O.")).toBeInTheDocument()
+  expect(status.queryByText('Checking your move...')).not.toBeInTheDocument()
+  expect(await card('find-better-move:scandi01:20')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
+
+  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+  expect(await screen.findByText('Drill 2 of 5')).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'You played Bf5 here. Find a better move.' })).toHaveFocus()
+  play('a6')
+  expect(await screen.findByText('Not quite. The best move was Nxg3.')).toBeInTheDocument()
+  expect(await card('find-better-move:scotch01:19')).toMatchObject({ reviews: 2, lapses: 1 })
+
+  expect(createEngine).toHaveBeenCalledTimes(1)
+  expect(engine.disposed).toBe(false)
+  view.unmount()
+  await vi.waitFor(() => expect(engine.disposed).toBe(true))
+})
+
+it('does not count a move the engine could not check', async () => {
+  await seed([scandinavian()], ['find-better-move:scandi01:20'])
+  const before = await card('find-better-move:scandi01:20')
+  const engine = fakeEngine(scholarsMateScript)
+  const createEngine = vi.fn(async () => engine).mockRejectedValueOnce(new Error('Engine did not start in time'))
+  await startSession(<App createEngine={createEngine} />)
+
+  play('O-O')
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'The chess engine could not check that move, so it does not count. Try the move again or try another one.',
+  )
+  expect(screen.queryByRole('button', { name: 'Next' })).not.toBeInTheDocument()
+  expect(await card('find-better-move:scandi01:20')).toEqual(before)
+
+  // The next move starts the engine again.
+  play('O-O')
+  expect(await screen.findByRole('button', { name: 'Next' })).toHaveFocus()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(createEngine).toHaveBeenCalledTimes(2)
+  expect((await card('find-better-move:scandi01:20')).reviews).toBe(2)
+
+  // Ending the session lets the engine go.
+  fireEvent.click(screen.getByRole('button', { name: 'End session' }))
+  expect(await screen.findByRole('heading', { name: 'Session finished' })).toHaveFocus()
+  await vi.waitFor(() => expect(engine.disposed).toBe(true))
+})
+
+it('takes the threat of the opponent in a spot the threat drill', async () => {
+  await seed([scandinavian()], ['spot-threat:scandi01:24'])
+  await startSession()
+
+  expect(screen.getByRole('heading', { name: 'Your opponent is to move. What are they threatening?' })).toBeInTheDocument()
+  expect(screen.getByText("Play your opponent's move on the board.")).toBeInTheDocument()
+  expect(screen.queryByText(HABIT)).not.toBeInTheDocument()
+  // The user sits on their own side and moves the pieces of the opponent.
+  expect(screen.getByRole('img', { name: 'Chess board, your opponent is to move' })).toBeInTheDocument()
+  expect(screen.getByText(/^Black to move\./, { selector: '.board-hidden p' })).toBeInTheDocument()
+
+  play('bxc4')
+
+  const status = within((await train()).getByRole('status'))
+  expect(await status.findByText('Correct. bxc4 was the threat.')).toBeInTheDocument()
+  expect(status.getByText(/In the game it was your move here/)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus()
+  // One answer only: the board is back at the position and takes no move.
+  expect(screen.queryByLabelText('Your move')).not.toBeInTheDocument()
+  expect(screen.getByText(/the threat/, { selector: '.board-hidden p' })).toBeInTheDocument()
+  expect(await card('spot-threat:scandi01:24')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
+})
+
+it('shows the threat after a wrong answer in a spot the threat drill', async () => {
+  await seed([scandinavian()], ['spot-threat:scandi01:24'])
+  await startSession()
+
+  play('h6')
+
+  const status = within((await train()).getByRole('status'))
+  expect(await status.findByText('Not quite. The threat was bxc4.')).toBeInTheDocument()
+  expect(screen.getByText(/the threat/, { selector: '.board-hidden p' })).toHaveTextContent(/your answer/)
+  expect(screen.queryByLabelText('Your move')).not.toBeInTheDocument()
+  expect(await card('spot-threat:scandi01:24')).toMatchObject({ reviews: 2, streak: 0, lapses: 1 })
+})
+
+it('asks whether a safe move is safe', async () => {
+  await seed([scandinavian()], ['safe-or-blunder:scandi01:2'])
+  await startSession()
+
+  expect(screen.getByRole('heading', { name: 'You are about to play exd5. Is it safe?' })).toBeInTheDocument()
+  expect(screen.getByText(HABIT)).toBeInTheDocument()
+  // The board only shows the move. There is nothing to play.
+  expect(screen.queryByLabelText('Your move')).not.toBeInTheDocument()
+  expect(screen.getByText(/the move you are about to play/, { selector: '.board-hidden p' })).toBeInTheDocument()
+  const answers = within(screen.getByRole('group', { name: 'Is exd5 safe?' }))
+
+  fireEvent.click(answers.getByRole('button', { name: 'Safe' }))
+
+  expect(await within((await train()).getByRole('status')).findByText('Correct. exd5 was safe.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus()
+  expect(screen.queryByRole('button', { name: 'Blunder' })).not.toBeInTheDocument()
+  expect(await card('safe-or-blunder:scandi01:2')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
+})
+
+it('shows the refutation when a blunder was called safe', async () => {
+  await seed([scandinavian()], ['safe-or-blunder:scandi01:20'])
+  await startSession()
+  expect(screen.getByRole('heading', { name: 'You are about to play Bf4. Is it safe?' })).toBeInTheDocument()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Safe' }))
+
+  const status = within((await train()).getByRole('status'))
+  expect(await status.findByText('Not safe. It loses to Qxf4.')).toBeInTheDocument()
+  expect(status.getByText('The board shows the position after Bf4. Red arrow: the reply.')).toBeInTheDocument()
+  // The position after the move, with the opponent to play the refutation.
+  expect(screen.getByRole('img', { name: 'Chess board after Bf4' })).toBeInTheDocument()
+  expect(screen.getByText(/Bf4\. Black to move\./, { selector: '.board-hidden p' })).toBeInTheDocument()
+  expect(screen.getByText(/the reply that punishes it/, { selector: '.board-hidden p' })).toBeInTheDocument()
+  expect(await card('safe-or-blunder:scandi01:20')).toMatchObject({ reviews: 2, streak: 0, lapses: 1 })
+})
+
+it('accepts a blunder that was called a blunder', async () => {
+  await seed([scandinavian()], ['safe-or-blunder:scandi01:20'])
+  await startSession()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Blunder' }))
+
+  expect(await within((await train()).getByRole('status')).findByText('Correct. It loses to Qxf4.')).toBeInTheDocument()
+  expect(await card('safe-or-blunder:scandi01:20')).toMatchObject({ reviews: 2, streak: 2, lapses: 0 })
+})
+
+it('goes through a session and sums it up', async () => {
+  await seed([scandinavian()])
+  await startSession()
+
+  // Five new cards on three positions: one drill for each position.
+  expect(screen.getByText('Drill 1 of 3')).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'You played Bf4 here. Find a better move.' })).toBeInTheDocument()
+  play('O-O-O')
+  fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
+
+  expect(await screen.findByText('Drill 2 of 3')).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'Your opponent is to move. What are they threatening?' })).toHaveFocus()
+  play('h6')
+  fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
+
+  expect(await screen.findByText('Drill 3 of 3')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Blunder' }))
+  expect(await screen.findByText('Not quite. exd5 was safe.')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+
+  expect(await screen.findByRole('heading', { name: 'Session finished', level: 2 })).toHaveFocus()
+  expect((await train()).getByText('1 of 3 drills right')).toBeInTheDocument()
+  const missed = within((await train()).getByRole('list', { name: 'Missed drills by kind' })).getAllByRole('listitem')
+  expect(missed.map((item) => item.textContent)).toEqual(['1 spot the threat', '1 safe or blunder'])
+  expect((await train()).getByText('2 drills come back in 10 minutes.')).toBeInTheDocument()
+  const counts = within(await (await train()).findByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '2 new', '3 still being learned', '0 well known'])
+
+  // The two drills that shared a position with an earlier one are next.
+  fireEvent.click((await train()).getByRole('button', { name: 'Start another session' }))
+  expect(await screen.findByText('Drill 1 of 2')).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'You played a3 here. Find a better move.' })).toBeInTheDocument()
+})
+
+it('ends a session early and keeps what was answered', async () => {
+  await seed([scandinavian()])
+  await startSession()
+  play('O-O-O')
+  await screen.findByRole('button', { name: 'Next' })
+
+  fireEvent.click(screen.getByRole('button', { name: 'End session' }))
+
+  expect(await screen.findByRole('heading', { name: 'Session finished' })).toBeInTheDocument()
+  expect((await train()).getByText('1 of 1 drill right')).toBeInTheDocument()
+  expect((await train()).queryByRole('list', { name: 'Missed drills by kind' })).not.toBeInTheDocument()
+  expect((await card('find-better-move:scandi01:20')).reviews).toBe(1)
+})
+
+it('goes back to the overview when a session is ended before any answer', async () => {
+  await seed([scandinavian()])
+  await startSession()
+
+  fireEvent.click(screen.getByRole('button', { name: 'End session' }))
+
+  expect(await screen.findByRole('heading', { name: 'Train', level: 2 })).toHaveFocus()
+  expect((await train()).getByRole('button', { name: 'Start training' })).toBeInTheDocument()
+  expect(await withStore(async (store) => (await store.listCards()).every((each) => each.reviews === 0))).toBe(true)
+})
+
+it('has no link to Lichess for an uploaded game', async () => {
+  const fixture = scandinavian()
+  await seed([{ ...fixture, game: { ...fixture.game, source: 'pgn' } }])
+  await startSession()
+
+  play('O-O-O')
+
+  expect(await screen.findByRole('button', { name: 'Next' })).toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: 'Open game on Lichess' })).not.toBeInTheDocument()
+})
+
+it('says so when an answer could not be saved', async () => {
+  await seed([scandinavian()])
+  await startSession()
+  vi.spyOn(GameStore.prototype, 'putCards').mockRejectedValueOnce(new DOMException('The disk is full', 'QuotaExceededError'))
+
+  play('O-O-O')
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'That answer could not be saved, so this drill will come back as if it was not answered.',
+  )
+})
+
+const SCHOLARS_MATE_PGN = `[White "Opponent"]
+[Black "TestUser"]
+[UTCDate "2024.03.05"]
+[Result "1-0"]
+
+1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0`
+
+it('keeps the analysis running while Train is shown, and makes the cards when it ends', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const engine = fakeEngine(async (fen, call) => {
+    if (call === 4) await gate
+    return scholarsMateScript(fen)
+  })
+  render(<App createEngine={async () => engine} />)
+  fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })
+  const file = new File([SCHOLARS_MATE_PGN], 'games.pgn', { type: 'application/x-chess-pgn' })
+  fireEvent.change(screen.getByLabelText('Or upload PGN files'), { target: { files: [file] } })
+  await screen.findByText('0 of 1 game analysed.')
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  expect(await screen.findByText('Game 1 of 1, position 3 of 8.')).toBeInTheDocument()
+
+  // Over to Train while the engine is still busy with the game.
+  fireEvent.click(screen.getByRole('link', { name: 'Train' }))
+  expect(await (await train()).findByText(/^Your games are not analysed yet\./)).toBeInTheDocument()
+  expect(screen.queryByRole('region', { name: 'Analyse games' })).not.toBeInTheDocument()
+  expect(engine.disposed).toBe(false)
+
+  // The analysis ends while Train is shown, and the drills appear there.
+  release()
+  expect(await (await train()).findByRole('button', { name: 'Start training' })).toBeInTheDocument()
+  const counts = within((await train()).getByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
+  expect(counts[1]).toHaveTextContent('3 new')
+
+  fireEvent.click(screen.getByRole('link', { name: 'Games' }))
+  const analysis = within(screen.getByRole('region', { name: 'Analyse games' }))
+  expect(analysis.getByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
+  expect(analysis.getByText('1 of 1 game analysed. Nothing left to do.')).toBeInTheDocument()
+  expect(engine.disposed).toBe(true)
+})

@@ -158,6 +158,60 @@ Known limits:
 - Done when: scheduling logic is unit tested and each drill works by touch and
   by mouse.
 
+Done:
+
+- The app has two screens, "Games" and "Train", switched by links at the top.
+  The screen is kept in the address (`#train`), so a reload stays on it. The
+  Games screen is only hidden while Train is shown, so a running analysis
+  goes on.
+- Review cards follow the drills that the analysed games give
+  (`src/lib/training/cardSync.ts`). A drill without a card gets a new card, a
+  card without a drill is deleted, and no other card is touched. This runs in
+  the background when Train opens, when an analysis run ends and when old
+  mistakes got new labels. Games that were gone through are remembered, so a
+  repeat only reads each game's analysis time.
+- A session has up to 10 drills, at most 5 of them new, picked from all due
+  cards: overdue cards first, then new ones with the three kinds taking turns.
+  Two drills on the same move of the same game never share a session.
+- Find the better move: the user plays a move on the board. The best move, a
+  mate and the move from the game are judged at once, any other move by the
+  engine (depth 10), which is started the first time it is needed and kept
+  for the session. A wrong move is taken back and shown as a red arrow next
+  to the best move in green, and the user may still play on.
+- Spot the threat: the board shows the position with the opponent to move,
+  seen from the user's side, and the user plays the opponent's move.
+- Safe or blunder: the move is drawn as an arrow and the user answers with
+  one of two buttons. A blunder is then shown as played, with the reply that
+  punishes it.
+- Only the first answer to a drill counts. The card is saved as soon as that
+  answer is judged, so closing the page in the middle of a session loses
+  nothing.
+- The Train screen says how many drills are due, new, still being learned and
+  well known, and says what to do when there is nothing to train. After a
+  session it shows how many were right, which kinds were missed and how many
+  come back in 10 minutes.
+
+Known limits:
+
+- Leaving the Train screen ends the session. The drills that were not
+  answered stay due.
+- A game uploaded as PGN without a matching username has no known side and
+  gives no drills. Uploading the file again does not change the stored game.
+  Importing the same game by Lichess username does.
+- Several mistakes in a row in one game can give drills with the same answer,
+  for example a capture that stayed possible for four moves. Only drills on
+  the same move are kept apart, so such drills can follow each other.
+- In a position that is won anyway, a move that keeps the win but loses the
+  forced mate is judged wrong.
+- The message after a wrong move names the best move, so "try again" is
+  practice at playing it, not a second guess.
+- Judging a move starts a second engine when an analysis is running at the
+  same time. If the engine cannot be started the move is not counted.
+- Two tabs can both make the cards for the same new drills. Nothing is lost
+  unless such a card is answered in the moment between the two writes.
+- The counts on the Train screen are brought up to date when the next card
+  falls due, not every minute.
+
 ### 6. Dashboard
 
 - Mistakes by label, by game phase and by time control.
