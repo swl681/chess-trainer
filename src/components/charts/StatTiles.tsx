@@ -1,6 +1,6 @@
-import { useId } from 'react'
-import './charts.css'
-import { formatNumber } from './scale'
+import { ChartFrame } from './frame'
+import type { ChartFrameProps } from './frame'
+import { formatFigure } from './scale'
 
 /** Which way a number moved, and whether that is good. */
 export interface StatDirection {
@@ -18,7 +18,11 @@ export interface StatTile {
   key: string
   /** What the number counts, in sentence case. */
   label: string
-  /** The number. A number is formatted with at most two decimal places; a text is shown as it is. */
+  /**
+   * The number. A number is written with at most two decimal places, with a
+   * minus sign when it is below zero, and as "n/a" when it is not a finite
+   * number. A text is shown as it is.
+   */
   value: number | string
   /** A small line of context below the number. */
   caption?: string
@@ -27,9 +31,7 @@ export interface StatTile {
 }
 
 /** The props of `StatTiles`. */
-export interface StatTilesProps {
-  /** The accessible name of the group, and its heading when `showTitle` is set. */
-  title: string
+export interface StatTilesProps extends Omit<ChartFrameProps, 'hideTitle'> {
   /** The tiles, in order. */
   tiles: readonly StatTile[]
   /** Shows the title as a visible heading. Without it the heading is for screen readers only. */
@@ -50,13 +52,9 @@ const TREND_PATH = {
  * A group of headline numbers, two to a row on a phone and more where there is
  * room. A change is given as an icon shape and as words, never by colour alone.
  */
-export function StatTiles({ title, tiles, showTitle = false, emptyText = 'Nothing to show yet' }: StatTilesProps) {
-  const headingId = useId()
+export function StatTiles({ tiles, showTitle = false, emptyText = 'Nothing to show yet', ...frame }: StatTilesProps) {
   return (
-    <section className="chart" aria-labelledby={headingId}>
-      <h3 id={headingId} className={showTitle ? 'chart-title' : 'chart-title chart-sr-only'}>
-        {title}
-      </h3>
+    <ChartFrame {...frame} hideTitle={!showTitle}>
       {tiles.length === 0 ? (
         <p className="chart-empty">{emptyText}</p>
       ) : (
@@ -67,7 +65,7 @@ export function StatTiles({ title, tiles, showTitle = false, emptyText = 'Nothin
               <div key={tile.key} className="chart-tile">
                 <dt>{tile.label}</dt>
                 <dd className="chart-tile-value">
-                  {typeof tile.value === 'number' ? formatNumber(tile.value) : tile.value}
+                  {typeof tile.value === 'number' ? formatFigure(tile.value) : tile.value}
                 </dd>
                 {tile.caption && <dd className="chart-tile-caption">{tile.caption}</dd>}
                 {tile.direction && (
@@ -84,6 +82,6 @@ export function StatTiles({ title, tiles, showTitle = false, emptyText = 'Nothin
           })}
         </dl>
       )}
-    </section>
+    </ChartFrame>
   )
 }

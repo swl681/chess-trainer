@@ -3,6 +3,11 @@ import { describe, expect, it } from 'vitest'
 import {
   clampCentre,
   cleanValue,
+  decimalsForStep,
+  exactShares,
+  formatDecimals,
+  formatFigure,
+  truncateText,
   estimateTextWidth,
   formatNumber,
   fraction,
@@ -89,6 +94,17 @@ describe('shareText', () => {
     expect(shareText(1, 1000)).toBe('<1%')
   })
 
+  it('does not call a part everything', () => {
+    expect(shareText(199, 200)).toBe('>99%')
+    expect(shareText(999, 1000)).toBe('>99%')
+    expect(shareText(99, 100)).toBe('99%')
+    expect(shareText(200, 200)).toBe('100%')
+  })
+
+  it('takes a value above the total to be all of it', () => {
+    expect(shareText(250, 200)).toBe('100%')
+  })
+
   it('is empty without a total above zero', () => {
     expect(shareText(3, 0)).toBe('')
     expect(shareText(3, NaN)).toBe('')
@@ -110,7 +126,94 @@ describe('wholeShares', () => {
 
   it('stays finite for huge values', () => {
     const shares = wholeShares([Number.MAX_VALUE, Number.MAX_VALUE, 1])
-    expect(shares).toEqual([50, 50, 0])
+    expect(shares).toEqual([49, 50, 1])
+  })
+
+  it('gives every part above zero at least 1, taken from the largest', () => {
+    expect(wholeShares([1, 999])).toEqual([1, 99])
+    expect(wholeShares([1, 1, 100000])).toEqual([1, 1, 98])
+    expect(wholeShares([0, 1, 999])).toEqual([0, 1, 99])
+  })
+
+  it('works for values below 1', () => {
+    expect(wholeShares([0.1, 0.2])).toEqual([33, 67])
+    expect(wholeShares([0.5])).toEqual([100])
+  })
+})
+
+describe('exactShares', () => {
+  it('adds up to 1 whatever the size of the values', () => {
+    for (const values of [[0.1, 0.2], [0.5], [1, 1, 35], [Number.MAX_VALUE, Number.MAX_VALUE]]) {
+      expect(exactShares(values).reduce((a, b) => a + b, 0)).toBeCloseTo(1, 10)
+    }
+    expect(exactShares([0.5])).toEqual([1])
+    expect(exactShares([0, NaN, -1])).toEqual([0, 0, 0])
+  })
+})
+
+describe('decimalsForStep', () => {
+  it('is the number of places it takes to write the step', () => {
+    expect(decimalsForStep(5)).toBe(0)
+    expect(decimalsForStep(1)).toBe(0)
+    expect(decimalsForStep(0.5)).toBe(1)
+    expect(decimalsForStep(2.5)).toBe(1)
+    expect(decimalsForStep(0.25)).toBe(2)
+    expect(decimalsForStep(0.005)).toBe(3)
+    expect(decimalsForStep(0.00025)).toBe(5)
+    expect(decimalsForStep(25000)).toBe(0)
+  })
+
+  it('is zero for a step that is not a positive number', () => {
+    for (const step of [0, -1, NaN, Infinity]) expect(decimalsForStep(step)).toBe(0)
+  })
+
+  it('makes every tick of a scale read differently', () => {
+    for (const max of [0.02, 0.003, 0.9, 2, 2.4, 7, 49, 0.00012, 1e-9]) {
+      const { ticks } = niceScale(max)
+      const decimals = decimalsForStep(ticks[1] - ticks[0])
+      const texts = ticks.map((tick) => formatDecimals(tick, decimals))
+      expect(new Set(texts).size).toBe(texts.length)
+    }
+  })
+})
+
+describe('formatDecimals', () => {
+  it('writes at most the given number of places', () => {
+    expect(formatDecimals(0.015, 3)).toBe('0.015')
+    expect(formatDecimals(0.01, 3)).toBe('0.01')
+    expect(formatDecimals(2.94, 1)).toBe('2.9')
+    expect(formatDecimals(2, NaN)).toBe('2')
+  })
+})
+
+describe('formatFigure', () => {
+  it('keeps a negative number, with a real minus sign', () => {
+    expect(formatFigure(-3.5)).toBe('\u22123.5')
+    expect(formatFigure(-0.001)).toBe('0')
+    expect(formatFigure(18)).toBe('18')
+    expect(formatFigure(2.125)).toMatch(/^2\.1[23]$/)
+  })
+
+  it('is n/a for a value that is not a finite number', () => {
+    for (const value of [NaN, Infinity, -Infinity]) expect(formatFigure(value)).toBe('n/a')
+  })
+})
+
+describe('truncateText', () => {
+  it('leaves a text that fits alone', () => {
+    expect(truncateText('Games 1 to 10', 80, 100)).toBe('Games 1 to 10')
+  })
+
+  it('cuts a text that does not fit and ends it with an ellipsis', () => {
+    const cut = truncateText('A very long name for a group of games', 370, 100)
+    expect(cut.endsWith('\u2026')).toBe(true)
+    expect(cut.length).toBeLessThanOrEqual(10)
+    expect('A very long name for a group of games'.startsWith(cut.slice(0, -1))).toBe(true)
+  })
+
+  it('is only an ellipsis when there is no room', () => {
+    expect(truncateText('Games', 50, 0)).toBe('\u2026')
+    expect(truncateText('Games', 50, NaN)).toBe('\u2026')
   })
 })
 
@@ -170,6 +273,13 @@ describe('layoutXLabels', () => {
       expect(x - widths[index] / 2).toBeGreaterThanOrEqual(0)
       expect(x + widths[index] / 2).toBeLessThanOrEqual(320)
     }
+  })
+
+  it('shows only the last label when even two do not fit', () => {
+    const placed = layoutXLabels([40, 300], [200, 200], 0, 320)
+    expect(placed.map((label) => label.index)).toEqual([1])
+    const many = layoutXLabels(pointXs(5, 40, 300), [200, 200, 200, 200, 200], 0, 320)
+    expect(many.map((label) => label.index)).toEqual([4])
   })
 
   it('handles none, one and two points', () => {

@@ -1,13 +1,16 @@
 import { useId, useLayoutEffect, useState } from 'react'
-import './charts.css'
+import { ChartFrame } from './frame'
+import type { ChartFrameProps } from './frame'
 import {
   cleanValue,
   clampCentre,
+  decimalsForStep,
   estimateTextWidth,
-  formatNumber,
+  formatDecimals,
   layoutXLabels,
   niceScale,
   pointXs,
+  truncateText,
   valueLabelBaseline,
 } from './scale'
 
@@ -35,9 +38,7 @@ export interface TrendComparison {
 }
 
 /** The props of `TrendChart`. */
-export interface TrendChartProps {
-  /** The heading of the chart, and its accessible name. */
-  title: string
+export interface TrendChartProps extends ChartFrameProps {
   /** The points in order, oldest first. Meant for 2 to about 30. */
   points: readonly TrendPoint[]
   /** What the y axis measures, for example "Blunders per game". */
@@ -46,14 +47,16 @@ export interface TrendChartProps {
   xLabel?: string
   /** The name of the main series, when there is a comparison. `yLabel` by default. */
   seriesLabel?: string
-  /** Turns a value into text. */
+  /**
+   * Turns a value into text. By default the ticks get as many decimal places
+   * as their step needs, so no two ticks read the same, and the values of the
+   * points get one place more than that, and two at least.
+   */
   valueLabel?: (value: number) => string
   /** At most one more series, drawn dashed with square markers. */
   comparison?: TrendComparison
   /** Replaces the sentence that explains the ring of an incomplete group. */
   partialNote?: string
-  /** Keeps the heading for screen readers only. */
-  hideTitle?: boolean
   /** Shown instead of a chart when there are fewer than two points. */
   emptyText?: string
 }
@@ -64,23 +67,70 @@ const BOTTOM = 26
 const FALLBACK_WIDTH = 320
 /** Up to this many points each get their value written above them. */
 const LABEL_ALL = 6
+const SVG = 'http://www.w3.org/2000/svg'
 
-/** A ref to put on an element, and its width in pixels, kept up to date. A fallback where it cannot be measured. */
-function useWidth(): [(element: HTMLDivElement | null) => void, number] {
+interface Series {
+  key: string
+  label: string
+  value: number
+  partial?: boolean
+}
+
+/**
+ * A ref to put on the element around the svg, the width of that element in
+ * pixels, and a function that gives the width of a text as the svg draws it.
+ * Widths are measured in the browser after the first paint is laid out; until
+ * then, and where measuring is not possible, they are estimated.
+ *
+ * @param plain the texts drawn in the normal weight
+ * @param strong the texts drawn as values of points
+ */
+function usePlotMeasures(plain: readonly string[], strong: readonly string[]) {
   const [element, setElement] = useState<HTMLDivElement | null>(null)
   const [width, setWidth] = useState(FALLBACK_WIDTH)
+  const [measured, setMeasured] = useState<ReadonlyMap<string, number>>(new Map())
+
   useLayoutEffect(() => {
     if (!element || typeof ResizeObserver === 'undefined') return
     const measure = () => {
-      const measured = element.getBoundingClientRect().width
-      if (Number.isFinite(measured) && measured > 0) setWidth(Math.round(measured))
+      const now = element.getBoundingClientRect().width
+      if (Number.isFinite(now) && now > 0) setWidth(Math.round(now))
     }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(element)
     return () => observer.disconnect()
   }, [element])
-  return [setElement, width]
+
+  const wanted = JSON.stringify([plain, strong])
+  useLayoutEffect(() => {
+    const svg = element?.querySelector('svg')
+    if (!svg) return
+    const probe = document.createElementNS(SVG, 'text')
+    if (typeof probe.getComputedTextLength !== 'function') return
+    const [plainTexts, strongTexts] = JSON.parse(wanted) as [string[], string[]]
+    probe.setAttribute('visibility', 'hidden')
+    svg.appendChild(probe)
+    const widths = new Map<string, number>()
+    const read = (texts: string[], className: string, prefix: string) => {
+      probe.setAttribute('class', className)
+      for (const text of texts) {
+        probe.textContent = text
+        const length = probe.getComputedTextLength()
+        if (Number.isFinite(length) && length > 0) widths.set(prefix + text, Math.ceil(length) + 1)
+      }
+    }
+    read(plainTexts, '', 'plain:')
+    read(strongTexts, 'chart-point-value', 'strong:')
+    svg.removeChild(probe)
+    // The widths exist only once the text is in the page, so they can not be worked out while rendering.
+    // oxlint-disable-next-line react/set-state-in-effect
+    setMeasured(widths)
+  }, [element, wanted])
+
+  const textWidth = (text: string, kind: 'plain' | 'strong' = 'plain') =>
+    measured.get(`${kind}:${text}`) ?? estimateTextWidth(text)
+  return { setElement, width, textWidth }
 }
 
 /**
@@ -89,79 +139,126 @@ function useWidth(): [(element: HTMLDivElement | null) => void, number] {
  * and shown on the screen with the button below the chart.
  */
 export function TrendChart({
-  title,
   points,
   yLabel,
   xLabel = 'Group',
   seriesLabel,
-  valueLabel = formatNumber,
+  valueLabel,
   comparison,
   partialNote,
-  hideTitle = false,
   emptyText = 'Not enough data yet',
+  ...frame
 }: TrendChartProps) {
-  const headingId = useId()
-  const [plotRef, measured] = useWidth()
-  const [tableShown, setTableShown] = useState(false)
-
-  const series = points
+  const series: Series[] = points
     .filter((point) => Number.isFinite(point.value))
     .map((point) => ({ ...point, value: cleanValue(point.value) }))
+  // Only the points of the comparison that belong to a point of the main series count.
+  const keys = new Set(series.map((point) => point.key))
   const compared = new Map<string, number>()
   for (const point of comparison?.points ?? []) {
-    if (Number.isFinite(point.value)) compared.set(point.key, cleanValue(point.value))
+    if (keys.has(point.key) && Number.isFinite(point.value)) compared.set(point.key, cleanValue(point.value))
   }
-  const hasComparison = comparison !== undefined && series.some((point) => compared.has(point.key))
-  const mainName = seriesLabel ?? yLabel
-  const heading = (
-    <h3 id={headingId} className={hideTitle ? 'chart-title chart-sr-only' : 'chart-title'}>
-      {title}
-    </h3>
-  )
 
   if (series.length < 2) {
+    const pointText = valueLabel ?? ((value: number) => formatDecimals(value, 2))
     return (
-      <section className="chart" aria-labelledby={headingId}>
-        {heading}
+      <ChartFrame {...frame}>
         <p className="chart-empty">{emptyText}</p>
         {series.length === 1 && (
           <p className="chart-note">
-            One point so far. {series[0].label}: {valueLabel(series[0].value)}
+            One point so far. {series[0].label}: {pointText(series[0].value)}
             {series[0].partial ? ' (incomplete)' : ''}
           </p>
         )}
-      </section>
+      </ChartFrame>
     )
   }
 
-  const width = Math.max(200, measured)
+  return (
+    <ChartFrame {...frame}>
+      <TrendPlot
+        title={frame.title}
+        series={series}
+        compared={compared}
+        comparisonLabel={compared.size > 0 ? comparison?.label : undefined}
+        yLabel={yLabel}
+        xLabel={xLabel}
+        mainName={seriesLabel ?? yLabel}
+        valueLabel={valueLabel}
+        partialNote={partialNote}
+      />
+    </ChartFrame>
+  )
+}
+
+interface TrendPlotProps {
+  title: string
+  series: Series[]
+  compared: ReadonlyMap<string, number>
+  /** Set when there is a comparison series to draw. */
+  comparisonLabel?: string
+  yLabel: string
+  xLabel: string
+  mainName: string
+  valueLabel?: (value: number) => string
+  partialNote?: string
+}
+
+/** The drawing, the note and the table of a `TrendChart` with two points or more. */
+function TrendPlot({
+  title,
+  series,
+  compared,
+  comparisonLabel,
+  yLabel,
+  xLabel,
+  mainName,
+  valueLabel,
+  partialNote,
+}: TrendPlotProps) {
+  const tableId = useId()
+  const [tableShown, setTableShown] = useState(false)
+  const hasComparison = comparisonLabel !== undefined
+
   const scale = niceScale(Math.max(...series.map((point) => point.value), ...compared.values()))
-  const tickTexts = scale.ticks.map(valueLabel)
-  const left = Math.min(width / 3, Math.max(...tickTexts.map((text) => estimateTextWidth(text))) + 8)
-  const plotLeft = left + 12
-  const plotRight = width - 14
-  const xs = pointXs(series.length, plotLeft, plotRight)
+  const tickDecimals = decimalsForStep(scale.ticks[1] - scale.ticks[0])
+  const tickText = valueLabel ?? ((value: number) => formatDecimals(value, tickDecimals))
+  const pointText = valueLabel ?? ((value: number) => formatDecimals(value, Math.max(2, tickDecimals + 1)))
+  const tickTexts = scale.ticks.map(tickText)
+  const texts = series.map((point) => pointText(point.value))
+
+  const { setElement, width: measuredWidth, textWidth } = usePlotMeasures(
+    [...tickTexts, ...series.map((point) => point.label)],
+    texts,
+  )
+  const width = Math.max(200, measuredWidth)
+  const left = Math.min(width / 2, Math.max(...tickTexts.map((text) => textWidth(text))) + 8)
+  const xs = pointXs(series.length, left + 12, width - 14)
   const y = (value: number) => HEIGHT - BOTTOM - (cleanValue(value) / scale.max) * (HEIGHT - TOP - BOTTOM)
   const last = series.length - 1
 
-  const xLabels = layoutXLabels(
-    xs,
-    series.map((point) => estimateTextWidth(point.label)),
-    0,
-    width,
-  )
+  // The first label starts at its left edge and the last one ends at its right
+  // edge, so a width that was measured a little short never pushes them out.
+  const labelWidths = series.map((point) => textWidth(point.label))
+  const xLabels = layoutXLabels(xs, labelWidths, 0, width).map(({ index, x }) => {
+    const half = Math.min(labelWidths[index], width) / 2
+    if (index === last) {
+      // Alone and still too wide: cut short. The table has the whole label.
+      return { index, x: x + half, anchor: 'end' as const, text: truncateText(series[index].label, labelWidths[index], width) }
+    }
+    if (index === 0) return { index, x: x - half, anchor: 'start' as const, text: series[index].label }
+    return { index, x, anchor: 'middle' as const, text: series[index].label }
+  })
 
   // Which points get their value written above them: all of a few, otherwise
   // the last and the highest, so the numbers never crowd the line.
-  const texts = series.map((point) => valueLabel(point.value))
-  const widest = Math.max(...texts.map((text) => estimateTextWidth(text)))
-  const step = xs[1] - xs[0]
+  const widest = Math.max(...texts.map((text) => textWidth(text, 'strong')))
   let labelled: number[]
-  if (!hasComparison && series.length <= LABEL_ALL && step >= widest + 6) {
+  if (!hasComparison && series.length <= LABEL_ALL && xs[1] - xs[0] >= widest + 6) {
     labelled = series.map((_, index) => index)
   } else {
     const top = series.reduce((best, point, index) => (point.value > series[best].value ? index : best), 0)
-    const apart = xs[last] - xs[top] >= (estimateTextWidth(texts[last]) + estimateTextWidth(texts[top])) / 2 + 6
+    const apart = xs[last] - xs[top] >= (textWidth(texts[last], 'strong') + textWidth(texts[top], 'strong')) / 2 + 6
     labelled = top !== last && apart ? [top, last] : [last]
   }
 
@@ -177,16 +274,16 @@ export function TrendChart({
     ...comparedIndexes.map((index) => ({ index, main: false, x: xs[index], y: y(compared.get(series[index].key) ?? 0) })),
   ]
   const valueLabels = labelled.flatMap((index) => {
-    const textWidth = estimateTextWidth(texts[index])
-    const x = clampCentre(xs[index], textWidth, 0, width)
+    const textSize = textWidth(texts[index], 'strong')
+    // Kept to the right of the tick labels and inside the drawing.
+    const x = clampCentre(xs[index], textSize, left, width)
     const others = dots.filter((dot) => !(dot.main && dot.index === index))
-    const baseline = valueLabelBaseline(x, y(series[index].value), textWidth, others, 0, HEIGHT - BOTTOM)
+    const baseline = valueLabelBaseline(x, y(series[index].value), textSize, others, 0, HEIGHT - BOTTOM)
     return baseline === null ? [] : [{ index, x, baseline }]
   })
 
   return (
-    <section className="chart" aria-labelledby={headingId}>
-      {heading}
+    <>
       {hasComparison ? (
         <ul role="list" className="chart-legend" aria-hidden="true">
           <li>
@@ -201,7 +298,7 @@ export function TrendChart({
               <path className="chart-line compare" d="M0 5H28" />
               <rect className="chart-dot compare" x="10.5" y="1.5" width="7" height="7" />
             </svg>
-            {comparison.label}
+            {comparisonLabel}
           </li>
         </ul>
       ) : (
@@ -209,7 +306,7 @@ export function TrendChart({
           {yLabel}
         </p>
       )}
-      <div className="chart-trend-plot" ref={plotRef} aria-hidden="true">
+      <div className="chart-trend-plot" ref={setElement} aria-hidden="true">
         <svg width={width} height={HEIGHT} viewBox={`0 0 ${width} ${HEIGHT}`} focusable="false">
           {scale.ticks.map((tick, index) => (
             <g key={tick}>
@@ -219,14 +316,17 @@ export function TrendChart({
               </text>
             </g>
           ))}
-          {xLabels.map(({ index, x }) => (
-            <text key={series[index].key} className="chart-x-label" x={x} y={HEIGHT - 6} textAnchor="middle">
-              {series[index].label}
+          {xLabels.map(({ index, x, anchor, text }) => (
+            <text key={series[index].key} className="chart-x-label" x={x} y={HEIGHT - 6} textAnchor={anchor}>
+              {text}
             </text>
           ))}
           {hasComparison && (
             <>
-              <path className="chart-line compare" d={path(comparedIndexes, (index) => compared.get(series[index].key) ?? 0)} />
+              <path
+                className="chart-line compare"
+                d={path(comparedIndexes, (index) => compared.get(series[index].key) ?? 0)}
+              />
               {comparedIndexes.map((index) => (
                 <rect
                   key={series[index].key}
@@ -280,18 +380,25 @@ export function TrendChart({
             `The ring (${partials.map((point) => point.label).join(', ')}) is a group that is not complete yet.`}
         </p>
       )}
-      <button type="button" className="secondary small chart-numbers-toggle" onClick={() => setTableShown(!tableShown)}>
+      {/* The table is always there for a screen reader. The button shows it on the screen as well. */}
+      <button
+        type="button"
+        className="secondary small chart-numbers-toggle"
+        aria-expanded={tableShown}
+        aria-controls={tableId}
+        onClick={() => setTableShown(!tableShown)}
+      >
         {tableShown ? 'Hide the numbers' : 'Show the numbers'}
       </button>
       {/* A table takes the room of its cells whatever its height is set to, so a wrapper hides it. */}
-      <div className={tableShown ? 'chart-numbers' : 'chart-numbers chart-sr-only'}>
+      <div id={tableId} className={tableShown ? 'chart-numbers' : 'chart-numbers chart-sr-only'}>
         <table>
           <caption className="chart-sr-only">{title}</caption>
           <thead>
             <tr>
               <th scope="col">{xLabel}</th>
               <th scope="col">{mainName}</th>
-              {hasComparison && <th scope="col">{comparison.label}</th>}
+              {hasComparison && <th scope="col">{comparisonLabel}</th>}
             </tr>
           </thead>
           <tbody>
@@ -302,12 +409,12 @@ export function TrendChart({
                   {texts[index]}
                   {point.partial ? ' (incomplete)' : ''}
                 </td>
-                {hasComparison && <td>{compared.has(point.key) ? valueLabel(compared.get(point.key) ?? 0) : ''}</td>}
+                {hasComparison && <td>{compared.has(point.key) ? pointText(compared.get(point.key) ?? 0) : ''}</td>}
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-    </section>
+    </>
   )
 }

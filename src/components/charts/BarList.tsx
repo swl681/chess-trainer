@@ -1,5 +1,5 @@
-import { useId } from 'react'
-import './charts.css'
+import { ChartFrame } from './frame'
+import type { ChartFrameProps } from './frame'
 import { cleanValue, formatNumber, fraction, shareText } from './scale'
 
 /** One row of a `BarList`. */
@@ -17,21 +17,23 @@ export interface BarListItem {
 }
 
 /** The props of `BarList`. */
-export interface BarListProps {
-  /** The heading of the chart, and its accessible name. */
-  title: string
+export interface BarListProps extends ChartFrameProps {
   /** The rows, in the order they are shown. The list does not sort them. */
   items: readonly BarListItem[]
-  /** With a total above zero, each row also shows its share of it. */
+  /**
+   * With a total above zero, each row also shows its share of it. A value
+   * below the total reads ">99%" at most, and a value above it reads "100%".
+   */
   total?: number
   /** Turns a value into text. Whole and decimal numbers with at most two places by default. */
   valueLabel?: (value: number) => string
-  /** Draws `secondary` as a stronger first part of the bar and names it below the row. */
+  /**
+   * Draws `secondary` as a stronger first part of the bar and names it below
+   * the row. A row whose secondary value is zero gets neither.
+   */
   showSecondary?: boolean
   /** Turns a secondary value into text, for example "9 blunders". */
   secondaryLabel?: (value: number) => string
-  /** Keeps the heading for screen readers only. */
-  hideTitle?: boolean
   /** Shown when there are no rows or every value is zero. */
   emptyText?: string
 }
@@ -48,34 +50,30 @@ export function BarList({
   valueLabel = formatNumber,
   showSecondary = false,
   secondaryLabel = (value) => `of which ${formatNumber(value)}`,
-  hideTitle = false,
   emptyText = 'Nothing to show yet',
+  ...frame
 }: BarListProps) {
-  const headingId = useId()
   const rows = items.map((item) => {
     const value = cleanValue(item.value)
     return {
       ...item,
       value,
       secondary: Math.min(value, cleanValue(item.secondary ?? 0)),
-      hasSecondary: item.secondary !== undefined,
     }
   })
   const max = Math.max(0, ...rows.map((row) => row.value))
 
   return (
-    <section className="chart chart-bars" aria-labelledby={headingId}>
-      <h3 id={headingId} className={hideTitle ? 'chart-title chart-sr-only' : 'chart-title'}>
-        {title}
-      </h3>
+    <ChartFrame title={title} {...frame}>
       {max === 0 ? (
         <p className="chart-empty">{emptyText}</p>
       ) : (
         <ol role="list" className="chart-bar-rows">
           {rows.map((row) => {
             const share = total === undefined ? '' : shareText(row.value, total)
-            const marked = showSecondary && row.hasSecondary
-            const strong = marked ? row.secondary : 0
+            const strong = showSecondary ? row.secondary : 0
+            const marked = strong > 0
+            const parts = (strong > 0 ? 1 : 0) + (row.value - strong > 0 ? 1 : 0)
             return (
               <li key={row.key} className="chart-bar-row">
                 <span className="chart-bar-label">{row.label}</span>
@@ -87,7 +85,7 @@ export function BarList({
                   {row.value > 0 && (
                     <span
                       className="chart-bar-fill"
-                      style={{ width: `${fraction(row.value, max) * 100}%`, minWidth: '3px' }}
+                      style={{ width: `${fraction(row.value, max) * 100}%`, minWidth: `${parts * 4 - 2}px` }}
                     >
                       {strong > 0 && <span className="chart-bar-part strong" style={{ flexGrow: strong / row.value }} />}
                       {row.value - strong > 0 && (
@@ -113,6 +111,6 @@ export function BarList({
           })}
         </ol>
       )}
-    </section>
+    </ChartFrame>
   )
 }

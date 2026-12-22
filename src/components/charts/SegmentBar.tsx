@@ -1,6 +1,6 @@
-import { useId } from 'react'
-import './charts.css'
-import { cleanValue, formatNumber, wholeShares } from './scale'
+import { ChartFrame } from './frame'
+import type { ChartFrameProps } from './frame'
+import { cleanValue, exactShares, formatNumber, wholeShares } from './scale'
 
 /** The most parts a `SegmentBar` draws. More are folded into one last part. */
 export const MAX_SEGMENTS = 5
@@ -16,9 +16,7 @@ export interface Segment {
 }
 
 /** The props of `SegmentBar`. */
-export interface SegmentBarProps {
-  /** The heading of the chart, and its accessible name. */
-  title: string
+export interface SegmentBarProps extends ChartFrameProps {
   /**
    * The parts, in the order they are drawn from left to right. With more than
    * `MAX_SEGMENTS` parts, the first four are kept and the rest are added up
@@ -29,8 +27,6 @@ export interface SegmentBarProps {
   valueLabel?: (value: number) => string
   /** The name of the part that holds the folded rest. */
   otherLabel?: string
-  /** Keeps the heading for screen readers only. */
-  hideTitle?: boolean
   /** Shown when there are no parts or every value is zero. */
   emptyText?: string
 }
@@ -40,23 +36,29 @@ export interface SegmentBarProps {
  * part in the same order, with its amount and its share. Each part has its
  * own fill (solid, striped one way, striped the other way, outlined), shown
  * again beside its name, so the parts can be told apart without colour.
+ * The shares are whole percentages that add up to 100, and a part above zero
+ * shows at least 1%.
  */
 export function SegmentBar({
   title,
   segments,
   valueLabel = formatNumber,
   otherLabel = 'Other',
-  hideTitle = false,
   emptyText = 'Nothing to show yet',
+  ...frame
 }: SegmentBarProps) {
-  const headingId = useId()
-  const clean = segments.map((segment) => ({ ...segment, value: cleanValue(segment.value) }))
+  // The keys get a prefix, so the key of the folded part can not be one of the caller's.
+  const clean = segments.map((segment) => ({
+    key: `part:${segment.key}`,
+    label: segment.label,
+    value: cleanValue(segment.value),
+  }))
   const parts =
     clean.length > MAX_SEGMENTS
       ? [
           ...clean.slice(0, MAX_SEGMENTS - 1),
           {
-            key: 'chart-other',
+            key: 'other',
             label: otherLabel,
             value: clean.slice(MAX_SEGMENTS - 1).reduce((sum, segment) => sum + segment.value, 0),
           },
@@ -64,14 +66,11 @@ export function SegmentBar({
       : clean
   const shares = wholeShares(parts.map((part) => part.value))
   const empty = parts.every((part) => part.value === 0)
-  // Flex weights are taken relative to the largest part, so huge values stay finite.
-  const max = Math.max(1, ...parts.map((part) => part.value))
+  // The widths follow the exact shares, which add up to 1 whatever the values are.
+  const widths = exactShares(parts.map((part) => part.value))
 
   return (
-    <section className="chart" aria-labelledby={headingId}>
-      <h3 id={headingId} className={hideTitle ? 'chart-title chart-sr-only' : 'chart-title'}>
-        {title}
-      </h3>
+    <ChartFrame title={title} {...frame}>
       {empty ? (
         <p className="chart-empty">{emptyText}</p>
       ) : (
@@ -83,7 +82,7 @@ export function SegmentBar({
                   <span
                     key={part.key}
                     className={`chart-segment chart-fill-${index}`}
-                    style={{ flexGrow: part.value / max, flexBasis: 0 }}
+                    style={{ flexGrow: widths[index], flexBasis: 0 }}
                   />
                 ),
             )}
@@ -96,7 +95,7 @@ export function SegmentBar({
                 <span className="chart-segment-value">
                   <strong>{valueLabel(part.value)}</strong>
                   <span className="chart-segment-share">
-                    {part.value > 0 && shares[index] === 0 ? '<1%' : `${shares[index]}%`}
+                    {shares[index]}%
                   </span>
                 </span>
               </li>
@@ -104,6 +103,6 @@ export function SegmentBar({
           </ul>
         </>
       )}
-    </section>
+    </ChartFrame>
   )
 }

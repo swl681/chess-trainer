@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BarList, SegmentBar, StatTiles, TrendChart } from './index'
 
 /** Every attribute of every SVG element and every inline style, to look for values that are not numbers. */
@@ -53,14 +53,63 @@ describe('BarList', () => {
     )
     const rows = screen.getAllByRole('listitem')
     expect(within(rows[0]).getByText('9 blunders')).toBeInTheDocument()
-    expect(within(rows[3]).getByText(/0 blunders/)).toBeInTheDocument()
-    expect(rows[3]).toHaveTextContent('0 blunders · No rule could name these')
+    // None of "Other" is a blunder, so that row says nothing about blunders.
+    expect(rows[3]).not.toHaveTextContent('blunders')
+    expect(rows[3].querySelector('.chart-key')).toBeNull()
+    expect(rows[1]).toHaveTextContent('Missed capture125 blunders')
     // All of "Hung piece" is blunders and none of "Other" is.
     expect(rows[0].querySelectorAll('.chart-bar-part')).toHaveLength(2)
     expect(rows[2].querySelectorAll('.chart-bar-part.strong')).toHaveLength(1)
     expect(rows[2].querySelectorAll('.chart-bar-part')).toHaveLength(1)
     expect(rows[3].querySelectorAll('.chart-bar-part.strong')).toHaveLength(0)
     expectNoBadNumbers(container)
+  })
+
+  it('joins a secondary caption and a note', () => {
+    render(
+      <BarList
+        title="Types"
+        showSecondary
+        secondaryLabel={(value) => `${value} blunders`}
+        items={[{ key: 'a', label: 'A', value: 3, secondary: 2, note: 'A note' }]}
+      />,
+    )
+    expect(screen.getByRole('listitem')).toHaveTextContent('2 blunders · A note')
+  })
+
+  it('does not call a part everything, and takes a value above the total as all of it', () => {
+    render(
+      <BarList
+        title="Types"
+        total={200}
+        items={[
+          { key: 'a', label: 'Nearly all', value: 199 },
+          { key: 'b', label: 'All', value: 200 },
+          { key: 'c', label: 'More', value: 250 },
+        ]}
+      />,
+    )
+    const shares = [...document.querySelectorAll('.chart-bar-share')].map((share) => share.textContent)
+    expect(shares).toEqual(['>99%', '100%', '100%'])
+  })
+
+  it('keeps room for both parts of a bar, however small one of them is', () => {
+    render(
+      <BarList
+        title="Types"
+        showSecondary
+        items={[
+          { key: 'a', label: 'One of many', value: 1000, secondary: 1 },
+          { key: 'b', label: 'All but one', value: 199, secondary: 198 },
+          { key: 'c', label: 'Small', value: 1, secondary: 1 },
+        ]}
+      />,
+    )
+    const rows = screen.getAllByRole('listitem')
+    expect(rows[0].querySelectorAll('.chart-bar-part')).toHaveLength(2)
+    expect(rows[1].querySelectorAll('.chart-bar-part')).toHaveLength(2)
+    const fills = [...document.querySelectorAll<HTMLElement>('.chart-bar-fill')].map((fill) => fill.style.minWidth)
+    expect(fills).toEqual(['6px', '6px', '2px'])
   })
 
   it('scales the bars to the largest value', () => {
@@ -196,6 +245,73 @@ describe('TrendChart', () => {
     expect(screen.getByRole('table').parentElement).toHaveClass('chart-sr-only')
   })
 
+  it('writes small values so that no two ticks read the same', () => {
+    const points = [0.02, 0.015, 0.012, 0.008].map((value, i) => ({ key: `g${i}`, label: `G${i}`, value }))
+    const { container } = render(<TrendChart title="Trend" points={points} yLabel="Rate" />)
+    const ticks = [...container.querySelectorAll('g > text')].map((text) => text.textContent)
+    expect(ticks).toEqual(['0', '0.005', '0.01', '0.015', '0.02'])
+    const rows = screen.getAllByRole('row').slice(1)
+    expect(rows.map((row) => row.textContent)).toEqual(['G00.02', 'G10.015', 'G20.012', 'G30.008'])
+  })
+
+  it('does not let a comparison point without a group stretch the scale', () => {
+    const { container } = render(
+      <TrendChart
+        title="Trend"
+        yLabel="Rate"
+        points={[
+          { key: 'a', label: 'A', value: 2.9 },
+          { key: 'b', label: 'B', value: 1.2 },
+        ]}
+        comparison={{ label: 'Other', points: [{ key: 'unknown', value: 99 }] }}
+      />,
+    )
+    const ticks = [...container.querySelectorAll('g > text')].map((text) => text.textContent)
+    expect(ticks).toEqual(['0', '1', '2', '3'])
+    // With no point that matches, there is no second series at all.
+    expect(container.querySelector('.chart-legend')).toBeNull()
+    expect(screen.getAllByRole('columnheader')).toHaveLength(2)
+  })
+
+  describe('with text that can be measured', () => {
+    const prototype = SVGElement.prototype as unknown as { getComputedTextLength?: () => number }
+
+    afterEach(() => {
+      delete prototype.getComputedTextLength
+    })
+
+    /** Every character as wide as the given number of pixels. */
+    function measureAs(pixels: number) {
+      prototype.getComputedTextLength = function (this: SVGElement) {
+        return (this.textContent ?? '').length * pixels
+      }
+    }
+
+    it('uses the measured width: wide text leaves only the last x label, cut short', () => {
+      measureAs(30)
+      const { container } = render(<TrendChart title="Trend" points={GROUPS} yLabel="Rate" />)
+      const labels = [...container.querySelectorAll('text.chart-x-label')]
+      expect(labels).toHaveLength(1)
+      expect(labels[0].textContent).toMatch(/^Games 31.*\u2026$|^Ga.*\u2026$/)
+      expect(labels[0].textContent?.endsWith('\u2026')).toBe(true)
+      expect(labels[0]).toHaveAttribute('text-anchor', 'end')
+      expect(Number(labels[0].getAttribute('x'))).toBeLessThanOrEqual(320)
+      // The table still has every label in full.
+      expect(screen.getByRole('rowheader', { name: 'Games 31 to 36' })).toBeInTheDocument()
+      // The probe that measures is taken out again.
+      expect(container.querySelector('text[visibility="hidden"]')).toBeNull()
+      expectNoBadNumbers(container)
+    })
+
+    it('uses the measured width: narrow text shows every x label', () => {
+      measureAs(3)
+      const { container } = render(<TrendChart title="Trend" points={GROUPS} yLabel="Rate" />)
+      const labels = [...container.querySelectorAll('text.chart-x-label')]
+      expect(labels.map((label) => label.textContent)).toEqual(GROUPS.map((group) => group.label))
+      expect(labels.map((label) => label.getAttribute('text-anchor'))).toEqual(['start', 'middle', 'middle', 'end'])
+    })
+  })
+
   it('says so instead of drawing a chart with no points', () => {
     const { container } = render(<TrendChart title="Trend" points={[]} yLabel="Rate" />)
     expect(screen.getByRole('region', { name: 'Trend' })).toHaveTextContent('Not enough data yet')
@@ -244,7 +360,8 @@ describe('TrendChart', () => {
     expect(container.querySelectorAll('.chart-trend-plot rect.chart-dot.compare')).toHaveLength(3)
     expect(container.querySelector('.chart-legend')).toHaveTextContent('BlundersMistakes')
     // A point of the comparison that matches no group does not stretch the scale.
-    expect(container.textContent).not.toContain('99')
+    const ticks = [...container.querySelectorAll('g > text')].map((text) => text.textContent)
+    expect(ticks).toEqual(['0', '1', '2', '3', '4'])
     expectNoBadNumbers(container)
   })
 
@@ -314,6 +431,10 @@ describe('TrendChart', () => {
       />,
     )
     expect(screen.getByRole('rowheader', { name: label })).toBeInTheDocument()
+    // Two labels this long can not both be shown: only the last one, cut short.
+    const labels = [...container.querySelectorAll('text.chart-x-label')]
+    expect(labels).toHaveLength(1)
+    expect(labels[0].textContent).toMatch(/^A very long.*\u2026$/)
     expectNoBadNumbers(container)
   })
 })
@@ -372,10 +493,25 @@ describe('StatTiles', () => {
     expect(screen.getByRole('region', { name: 'Summary' })).toHaveTextContent('Nothing to show yet')
   })
 
-  it('shows zero for a number that is not finite and renders very long labels', () => {
+  it('shows a negative number as it is and n/a for a number that is not finite', () => {
+    render(
+      <StatTiles
+        title="Summary"
+        tiles={[
+          { key: 'down', label: 'Rating change', value: -12.5 },
+          { key: 'nan', label: 'Not known', value: NaN },
+          { key: 'inf', label: 'Endless', value: Infinity },
+          { key: 'zero', label: 'Zero', value: 0 },
+        ]}
+      />,
+    )
+    const values = [...document.querySelectorAll('.chart-tile-value')].map((value) => value.textContent)
+    expect(values).toEqual(['\u221212.5', 'n/a', 'n/a', '0'])
+  })
+
+  it('renders very long labels', () => {
     const label = 'Averyveryverylonglabelwithoutanyspacesinitatall'.repeat(5)
-    render(<StatTiles title="Summary" tiles={[{ key: 'bad', label, value: NaN, caption: label }]} />)
-    expect(document.querySelector('.chart-tile-value')).toHaveTextContent('0')
+    render(<StatTiles title="Summary" tiles={[{ key: 'long', label, value: 1, caption: label }]} />)
     expect(screen.getAllByText(label)).toHaveLength(2)
   })
 })
@@ -428,7 +564,40 @@ describe('SegmentBar', () => {
         ]}
       />,
     )
-    expect(screen.getAllByRole('listitem')[0]).toHaveTextContent('A1<1%')
+    const rows = screen.getAllByRole('listitem')
+    expect(rows[0]).toHaveTextContent('A11%')
+    // And the other part is not called everything.
+    expect(rows[1]).toHaveTextContent('B99999%')
+  })
+
+  it('fills its width whatever the size of the values', () => {
+    const grow = () => [...document.querySelectorAll<HTMLElement>('.chart-segment')].map((part) => Number(part.style.flexGrow))
+    const { rerender } = render(
+      <SegmentBar
+        title="Small"
+        segments={[
+          { key: 'a', label: 'A', value: 0.1 },
+          { key: 'b', label: 'B', value: 0.2 },
+        ]}
+      />,
+    )
+    expect(grow()[0]).toBeCloseTo(1 / 3, 5)
+    expect(grow()[1]).toBeCloseTo(2 / 3, 5)
+    expect(screen.getAllByRole('listitem').map((row) => row.textContent)).toEqual(['A0.133%', 'B0.267%'])
+    rerender(<SegmentBar title="Small" segments={[{ key: 'a', label: 'A', value: 0.5 }]} />)
+    expect(grow()).toEqual([1])
+    rerender(<SegmentBar title="Small" segments={CLOCK} />)
+    expect(grow().reduce((a, b) => a + b, 0)).toBeCloseTo(1, 4)
+  })
+
+  it('keeps the folded part apart from a part of the caller with any key', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const keys = ['other', 'chart-other', 'part:other', 'a', 'b', 'c', 'd']
+    render(<SegmentBar title="Keys" segments={keys.map((key) => ({ key, label: `Part ${key}`, value: 1 }))} />)
+    expect(screen.getAllByRole('listitem')).toHaveLength(5)
+    expect(screen.getAllByRole('listitem')[4]).toHaveTextContent('Other3')
+    expect(errors).not.toHaveBeenCalled()
+    errors.mockRestore()
   })
 
   it('says so when there is nothing to show', () => {
@@ -462,6 +631,8 @@ describe('SegmentBar', () => {
     )
     const shares = [...container.querySelectorAll('.chart-segment-share')].map((share) => share.textContent)
     expect(shares).toEqual(['0%', '0%', '50%', '50%', '0%'])
+    const grown = [...container.querySelectorAll<HTMLElement>('.chart-segment')].map((part) => part.style.flexGrow)
+    expect(grown).toEqual(['0.5', '0.5'])
     expect(container.querySelectorAll('.chart-segment')).toHaveLength(2)
     expectNoBadNumbers(container)
   })
@@ -470,5 +641,45 @@ describe('SegmentBar', () => {
     const label = 'Withaverylongnameandnospacesatallanywhere'.repeat(6)
     render(<SegmentBar title="Long" segments={[{ key: 'a', label, value: 2 }]} />)
     expect(screen.getByText(label)).toBeInTheDocument()
+  })
+})
+
+describe('every chart', () => {
+  const charts = (props: { headingLevel?: 2 | 3 | 4; surface?: 'panel' | 'page' }) => (
+    <>
+      <BarList title="Bars" items={MISTAKES} {...props} />
+      <TrendChart title="Trend" points={GROUPS} yLabel="Rate" {...props} />
+      <TrendChart title="Trend without points" points={[]} yLabel="Rate" {...props} />
+      <StatTiles title="Tiles" tiles={[{ key: 'a', label: 'A', value: 1 }]} {...props} />
+      <SegmentBar title="Parts" segments={[{ key: 'a', label: 'A', value: 1 }]} {...props} />
+    </>
+  )
+  const names = ['Bars', 'Trend', 'Trend without points', 'Tiles', 'Parts']
+
+  it('has a heading of level 3 unless told otherwise', () => {
+    const { rerender } = render(charts({}))
+    expect(screen.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual(names)
+    for (const headingLevel of [2, 4] as const) {
+      rerender(charts({ headingLevel }))
+      expect(screen.getAllByRole('heading', { level: headingLevel }).map((heading) => heading.textContent)).toEqual(names)
+      expect(screen.queryAllByRole('heading', { level: 3 })).toHaveLength(0)
+      for (const name of names) expect(screen.getByRole('region', { name })).toBeInTheDocument()
+    }
+  })
+
+  it('is drawn for a panel unless it is told that it sits on the page', () => {
+    const { rerender } = render(charts({}))
+    expect(document.querySelectorAll('.chart')).toHaveLength(5)
+    expect(document.querySelectorAll('.chart.chart-on-page')).toHaveLength(0)
+    rerender(charts({ surface: 'page' }))
+    expect(document.querySelectorAll('.chart.chart-on-page')).toHaveLength(5)
+  })
+
+  it('keeps its content in a body that the layouts follow', () => {
+    render(charts({}))
+    for (const chart of document.querySelectorAll('.chart')) {
+      expect(chart.children).toHaveLength(2)
+      expect(chart.children[1]).toHaveClass('chart-body')
+    }
   })
 })

@@ -1,5 +1,6 @@
 /** Small charts without a charting library: plain data in, accessible markup out. */
 export { BarList } from './BarList'
+export type { ChartFrameProps } from './frame'
 export type { BarListItem, BarListProps } from './BarList'
 export { MAX_SEGMENTS, SegmentBar } from './SegmentBar'
 export type { Segment, SegmentBarProps } from './SegmentBar'

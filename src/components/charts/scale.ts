@@ -12,9 +12,41 @@ export function cleanValue(value: number): number {
   return Number.isFinite(value) && value > 0 ? value : 0
 }
 
-/** A number as text, with at most two decimal places. */
+/** A number as text, with at most two decimal places. For amounts: see `cleanValue`. */
 export function formatNumber(value: number): string {
-  return cleanValue(value).toLocaleString(undefined, { maximumFractionDigits: 2 })
+  return formatDecimals(value, 2)
+}
+
+/** A number as text with at most the given number of decimal places. For amounts: see `cleanValue`. */
+export function formatDecimals(value: number, decimals: number): string {
+  const places = Math.min(20, Math.max(0, Math.floor(cleanValue(decimals))))
+  return cleanValue(value).toLocaleString(undefined, { maximumFractionDigits: places })
+}
+
+/**
+ * A headline number as text. Unlike an amount that a bar shows, it may be
+ * below zero: that is written with a real minus sign. A value that is not a
+ * finite number is "n/a".
+ */
+export function formatFigure(value: number): string {
+  if (!Number.isFinite(value)) return 'n/a'
+  const text = Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 2 })
+  return value < 0 && text !== '0' ? `\u2212${text}` : text
+}
+
+/**
+ * How many decimal places it takes to write a tick step exactly, so that two
+ * ticks next to each other never print the same text: 0 for a step of 5, 1
+ * for 0.5, 3 for 0.025. At most 20.
+ */
+export function decimalsForStep(step: number): number {
+  const clean = cleanValue(step)
+  if (clean === 0) return 0
+  for (let decimals = 0; decimals < 20; decimals++) {
+    const shifted = clean * 10 ** decimals
+    if (Math.abs(shifted - Math.round(shifted)) < 1e-6 * shifted) return decimals
+  }
+  return 20
 }
 
 /** A y scale from zero up to a round number, with the values of its ticks. */
@@ -55,30 +87,47 @@ export function fraction(value: number, max: number): number {
 
 /**
  * One value as a share of a total, as text: "25%". A share above zero that
- * rounds to nothing is "<1%". Without a total above zero there is no share
- * and the text is empty.
+ * rounds to nothing is "<1%", and a value below the total never reads as
+ * everything: it is ">99%" at most. A value at or above the total is "100%"
+ * (a value above the total is taken to be all of it). Without a total above
+ * zero there is no share and the text is empty.
  */
 export function shareText(value: number, total: number): string {
   const whole = cleanValue(total)
   if (whole === 0) return ''
-  const percent = (cleanValue(value) / whole) * 100
+  const part = cleanValue(value)
+  if (part >= whole) return '100%'
+  const percent = (part / whole) * 100
   if (percent > 0 && percent < 0.5) return '<1%'
+  if (percent >= 99.5) return '>99%'
   return `${Math.round(percent)}%`
 }
 
 /**
- * The parts of one whole as whole percentages that add up to exactly 100
- * (largest remainder method), so shares shown side by side never sum to 99
- * or 101. All zeros when there is nothing to share out.
+ * The parts of one whole as fractions from 0 to 1 that add up to 1. All
+ * zeros when there is nothing to share out. Safe for huge values.
  */
-export function wholeShares(values: readonly number[]): number[] {
+export function exactShares(values: readonly number[]): number[] {
   const clean = values.map(cleanValue)
   const max = Math.max(0, ...clean)
   if (max === 0) return clean.map(() => 0)
   // Dividing by the largest value first keeps a sum of huge values finite.
   const scaled = clean.map((value) => value / max)
   const sum = scaled.reduce((a, b) => a + b, 0)
-  const exact = scaled.map((value) => (value / sum) * 100)
+  return scaled.map((value) => value / sum)
+}
+
+/**
+ * The parts of one whole as whole percentages that add up to exactly 100
+ * (largest remainder method), so shares shown side by side never sum to 99
+ * or 101. A part above zero is never rounded down to nothing: it gets at
+ * least 1, taken from the largest part, so that no part reads as 100 while
+ * another part exists. All zeros when there is nothing to share out. With
+ * more than 100 parts above zero the sum can not stay at 100.
+ */
+export function wholeShares(values: readonly number[]): number[] {
+  const exact = exactShares(values).map((share) => share * 100)
+  if (exact.every((value) => value === 0)) return exact
   const shares = exact.map(Math.floor)
   let left = 100 - shares.reduce((a, b) => a + b, 0)
   const order = exact
@@ -89,6 +138,13 @@ export function wholeShares(values: readonly number[]): number[] {
     if (left <= 0) break
     shares[index] += 1
     left -= 1
+  }
+  for (let index = 0; index < shares.length; index++) {
+    if (exact[index] > 0 && shares[index] === 0) {
+      const largest = shares.indexOf(Math.max(...shares))
+      if (shares[largest] > 1) shares[largest] -= 1
+      shares[index] = 1
+    }
   }
   return shares
 }
@@ -124,7 +180,8 @@ export function clampCentre(x: number, width: number, min: number, max: number):
 /**
  * Chooses which x labels to show so that none overlap. All of them when they
  * fit, otherwise every second, third and so on, always with the first and the
- * last. When even that is too crowded only the first and the last are shown.
+ * last. When even that is too crowded only the first and the last are shown,
+ * and when those two run into each other only the last.
  *
  * @param xs the x of each point
  * @param widths the width of each label
@@ -145,7 +202,7 @@ export function layoutXLabels(
   if (count === 1) return [place(0)]
   const last = count - 1
   const clear = (a: PlacedLabel, b: PlacedLabel) => b.x - widths[b.index] / 2 - (a.x + widths[a.index] / 2) >= gap
-  for (let stride = 1; stride < last; stride++) {
+  for (let stride = 1; stride <= last; stride++) {
     const indexes: number[] = []
     for (let i = 0; i < last; i += stride) indexes.push(i)
     let placed = [...indexes.map(place), place(last)]
@@ -155,7 +212,8 @@ export function layoutXLabels(
     }
     if (placed.every((label, i) => i === 0 || clear(placed[i - 1], label))) return placed
   }
-  return [place(0), place(last)]
+  const ends = [place(0), place(last)]
+  return clear(ends[0], ends[1]) ? ends : [ends[1]]
 }
 
 /** A point that a value label must keep clear of. */
@@ -200,4 +258,19 @@ export function valueLabelBaseline(
   const above = y - 10
   const below = y + 20
   return free(above) ? above : free(below) ? below : null
+}
+
+/**
+ * A text cut short to fit a width, ending in an ellipsis. The cut is worked
+ * out from the width of the whole text, so it is close, not exact.
+ *
+ * @param text the text
+ * @param width the width of the whole text
+ * @param room the width it has to fit in
+ */
+export function truncateText(text: string, width: number, room: number): string {
+  const space = cleanValue(room)
+  if (width <= space) return text
+  const keep = Math.floor((text.length * space) / width) - 2
+  return !(keep >= 1) ? '\u2026' : `${text.slice(0, keep).trimEnd()}\u2026`
 }
