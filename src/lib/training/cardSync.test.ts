@@ -183,9 +183,25 @@ describe('syncCards', () => {
     expect(await syncCards(store)).toMatchObject({ created: 0, deleted: 0 })
     expect(mistakes).not.toHaveBeenCalled()
 
+    // One flagged move more, on a move without a card: the cards are as they
+    // were, and the game is gone through again all the same.
+    const cardsBefore = await cardIds()
+    const extra = { ...fixture.mistakes[0], ply: 10, color: 'w' as const, severity: 'inaccuracy' as const, labels: [] }
+    await store.saveAnalysis(
+      { ...fixture.analysis, analysedAt: fixture.analysis.analysedAt + 2 },
+      0,
+      [...fixture.mistakes, extra],
+    )
+    expect(await cardIds()).toEqual(cardsBefore)
+    await syncCards(store)
+    expect(mistakes.mock.calls).toEqual([['scandi01']])
+    await syncCards(store)
+    expect(mistakes.mock.calls).toEqual([['scandi01']])
+    mistakes.mockClear()
+
     // One flagged move fewer: the store drops its cards, and the game is gone through again.
     const fewer = fixture.mistakes.filter((mistake) => mistake.ply !== 24)
-    await store.saveAnalysis({ ...fixture.analysis, analysedAt: fixture.analysis.analysedAt + 2 }, 0, fewer)
+    await store.saveAnalysis({ ...fixture.analysis, analysedAt: fixture.analysis.analysedAt + 3 }, 0, fewer)
     await syncCards(store)
     expect(mistakes.mock.calls).toEqual([['scandi01']])
     expect(await cardIds()).toEqual(

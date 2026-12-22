@@ -164,6 +164,8 @@ export function TrainView({
 
   async function start() {
     setFailure(null)
+    // The counts are out of date from here on. They are read again after the session.
+    setOverview(null)
     setPhase({ kind: 'loading' })
     try {
       await saving.current

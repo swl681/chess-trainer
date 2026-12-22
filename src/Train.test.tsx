@@ -4,6 +4,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import RealApp from './App'
+import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { fakeEngine, scholarsMateScript } from './lib/__fixtures__/engine'
 import { GameStore } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
@@ -46,6 +47,9 @@ async function seed(fixtures: DrillFixture[], first: string[] = []) {
   await withStore(async (store) => {
     await store.addGames(fixtures.map((fixture) => fixture.game))
     for (const { game, analysis, mistakes } of fixtures) await store.saveAnalysis(analysis, game.playedAt, mistakes)
+    // The labels are up to date, so the app has no old mistakes to work through
+    // and starts no card sync of its own at some later moment.
+    await store.setSetting(DETAILS_SETTING, DETAILS_VERSION)
     await syncCards(store)
     const cards = await Promise.all(first.map((id) => store.getCard(id)))
     await store.putCards(
@@ -458,7 +462,7 @@ it('goes back to the overview when a session is ended before any answer', async 
   fireEvent.click(screen.getByRole('button', { name: 'End session' }))
 
   await vi.waitFor(() => expect(screen.getByRole('heading', { name: 'Train', level: 2 })).toHaveFocus())
-  expect((await train()).getByRole('button', { name: 'Start training' })).toBeInTheDocument()
+  expect(await (await train()).findByRole('button', { name: 'Start training' })).toBeInTheDocument()
   expect(await withStore(async (store) => (await store.listCards()).every((each) => each.reviews === 0))).toBe(true)
 })
 
@@ -686,4 +690,46 @@ it('takes the message about a failed save away with the drill it was about', asy
 
   expect(await screen.findByText('Drill 2 of 2')).toBeInTheDocument()
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('saves the next answer after an answer that could not be saved', async () => {
+  await seed([scandinavian()])
+  await startSession()
+  vi.spyOn(GameStore.prototype, 'putCards').mockRejectedValueOnce(new DOMException('The disk is full', 'QuotaExceededError'))
+  play('O-O-O')
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+  await screen.findByText('Drill 2 of 2')
+
+  play('bxc4')
+  await screen.findByText('Correct. bxc4 was the threat.')
+
+  await vi.waitFor(async () => expect((await card('spot-threat:scandi01:24')).reviews).toBe(1))
+  expect((await card('find-better-move:scandi01:20')).reviews).toBe(0)
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('counts the cards for the summary only when the last answer is saved', async () => {
+  await seed([scandinavian()])
+  await startSession()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const put = GameStore.prototype.putCards
+  vi.spyOn(GameStore.prototype, 'putCards').mockImplementation(async function (this: GameStore, cards) {
+    await gate
+    return put.call(this, cards)
+  })
+  play('O-O-O')
+  fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
+  await screen.findByText('Drill 2 of 2')
+  fireEvent.click(screen.getByRole('button', { name: 'End session' }))
+  expect(await screen.findByRole('heading', { name: 'Session finished' })).toBeInTheDocument()
+
+  // The answer is still on its way into storage: no counts yet, and no old ones either.
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(screen.queryByRole('list', { name: 'Your drills' })).not.toBeInTheDocument()
+
+  release()
+  const counts = within(await (await train()).findByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '4 new', '1 still being learned', '0 well known'])
 })

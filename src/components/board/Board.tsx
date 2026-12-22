@@ -175,8 +175,13 @@ export function Board({
     moved.current = boardMoved
   })
 
+  // True while the board has no size on the page, as under a parent with `hidden`.
+  const [sizeless, setSizeless] = useState(false)
+
   // As text, so a parent that builds a new array on every render costs nothing.
-  const arrowList = (arrows ?? []).map(({ uci, tone }) => `${uci}:${tone}`).join(' ')
+  // A board without a size gets no arrows: chessground cannot place them there
+  // and would fill the console with errors about it. They follow when it is shown.
+  const arrowList = sizeless ? '' : (arrows ?? []).map(({ uci, tone }) => `${uci}:${tone}`).join(' ')
 
   const config = useMemo<Config>(() => {
     const turn = sideToMove(shownFen)
@@ -241,7 +246,26 @@ export function Board({
     const forgetPlace = () => instance.state.dom.bounds.clear()
     element.addEventListener('touchstart', forgetPlace, { capture: true, passive: true })
     element.addEventListener('mousedown', forgetPlace, { capture: true, passive: true })
+    // Arrows are worked out for the size of the board, and chessground's own
+    // resize handling moves the pieces only. So the arrows are held back while
+    // the board has no size (see `sizeless`), and when it gets one again
+    // everything is drawn again for that size.
+    let hadSize = element.getBoundingClientRect().width > 0
+    const sizeWatch =
+      typeof ResizeObserver === 'undefined'
+        ? null
+        : new ResizeObserver((entries) => {
+            const hasSize = (entries.at(-1)?.contentRect.width ?? 0) > 0
+            if (hasSize && !hadSize && !instance.state.dom.destroyed) {
+              forgetPlace()
+              instance.state.dom.redraw()
+            }
+            hadSize = hasSize
+            setSizeless(!hasSize)
+          })
+    sizeWatch?.observe(element)
     return () => {
+      sizeWatch?.disconnect()
       element.removeEventListener('touchstart', forgetPlace, { capture: true })
       element.removeEventListener('mousedown', forgetPlace, { capture: true })
       instance.destroy()
