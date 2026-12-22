@@ -39,3 +39,8 @@ compiled to WebAssembly by the [stockfish.js](https://github.com/nmrugg/stockfis
 project (the single-threaded "lite" build). Stockfish and stockfish.js are
 licensed under GPL-3.0. Their source code is available from the linked
 projects.
+
+The board is [chessground](https://github.com/lichess-org/chessground), the
+chess board of Lichess, licensed under GPL-3.0-or-later. The app also ships
+the brown board theme and the "cburnett" piece set (drawn by Colin M.L.
+Burnett) that come with chessground.
