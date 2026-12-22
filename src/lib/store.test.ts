@@ -165,6 +165,44 @@ describe('GameStore upgrade from version 1', () => {
   })
 })
 
+describe('GameStore.open while another tab has version 1 open', () => {
+  it('reports that it is blocked and opens once the other tab is closed', async () => {
+    store.close()
+    globalThis.indexedDB = new IDBFactory()
+    const old = await openDB('chess-trainer', 1, {
+      upgrade(database) {
+        const games = database.createObjectStore('games', { keyPath: 'id' })
+        games.createIndex('playedAt', 'playedAt')
+        games.createIndex('importedFor', ['importedFor', 'playedAt'])
+        database.createObjectStore('settings')
+      },
+    })
+    await old.put('games', game('a', 100))
+
+    let blocked!: () => void
+    const wasBlocked = new Promise<void>((resolve) => (blocked = resolve))
+    let settled = false
+    const opening = GameStore.open(undefined, { onBlocked: blocked }).finally(() => (settled = true))
+
+    await wasBlocked
+    expect(settled).toBe(false)
+
+    old.close()
+    const upgraded = await opening
+    expect(await upgraded.countGames()).toBe(1)
+    expect(await upgraded.countAnalysedGames()).toBe(0)
+    upgraded.close()
+  })
+
+  it('does not report a block when nothing is in the way', async () => {
+    store.close()
+    let blocked = false
+    const reopened = await GameStore.open(undefined, { onBlocked: () => (blocked = true) })
+    expect(blocked).toBe(false)
+    reopened.close()
+  })
+})
+
 describe('GameStore analyses', () => {
   beforeEach(async () => {
     await store.addGames([game('a', 100), game('c', 300), game('b', 200), game('d', 0)])
@@ -270,5 +308,40 @@ describe('GameStore analyses', () => {
     const reopened = await GameStore.open()
     expect(await reopened.countAnalysedGames()).toBe(1)
     expect(await reopened.listMistakes()).toHaveLength(1)
+  })
+
+  it('drops the analysis and mistakes of a PGN copy that a Lichess copy replaces', async () => {
+    const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn' }
+    await store.addGames([pgnCopy])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1), mistake(4)])
+    await store.saveAnalysis(analysis('a'), 100, [mistake(2)])
+    expect((await store.listUnanalysedGames()).map((g) => g.id)).toEqual(['c', 'b', 'd'])
+
+    // The same game arrives from Lichess with the user's colour and evaluations.
+    const lichessCopy: StoredGame = { ...game('p', 400, 'testuser'), userColor: 'white', evals: [{ cp: 10 }, { cp: 20 }] }
+    expect(await store.addGames([lichessCopy, game('a', 100)])).toEqual({ added: 0, duplicates: 2 })
+
+    expect(await store.getAnalysis('p')).toBeUndefined()
+    expect(await store.listGameMistakes('p')).toEqual([])
+    // The game waits for analysis again, first in line.
+    expect(await store.listUnanalysedGames(1)).toEqual([lichessCopy])
+    // A duplicate that replaced nothing keeps its analysis.
+    expect(await store.getAnalysis('a')).toEqual(analysis('a'))
+    expect((await store.listMistakes()).map((m) => m.id)).toEqual(['a:2'])
+    expect(await store.countMistakesBySeverity()).toEqual({ blunder: 1, mistake: 0, inaccuracy: 0 })
+  })
+
+  it('keeps the old analysis when the batch that would replace the game is not saved', async () => {
+    const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn' }
+    await store.addGames([pgnCopy])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1)])
+
+    const broken = { ...game('x', 500) } as unknown as StoredGame
+    Object.defineProperty(broken, 'id', { value: undefined, enumerable: true })
+    await expect(store.addGames([game('p', 400, 'testuser'), broken])).rejects.toThrow()
+
+    expect((await store.listGames(1))[0]).toEqual(pgnCopy)
+    expect(await store.getAnalysis('p')).toEqual(analysis('p'))
+    expect((await store.listGameMistakes('p')).map((m) => m.id)).toEqual(['p:1'])
   })
 })

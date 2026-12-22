@@ -124,6 +124,12 @@ progress {
   accent-color: var(--accent);
 }
 
+.progress-text {
+  margin: 0.25rem 0 0;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
 .counts {
   display: flex;
   flex-wrap: wrap;

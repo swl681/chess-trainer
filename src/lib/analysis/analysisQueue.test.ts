@@ -230,33 +230,105 @@ describe('runAnalysisQueue', () => {
     expect(createEngine).toHaveBeenCalledTimes(3)
   })
 
-  it('stops with a clear error when the engine fails twice on the same game', async () => {
+  it('gives up on a game the engine fails on twice, and goes on with the next', async () => {
     await store.addGames(GAMES)
+    // The second game kills the first engine and then its replacement.
     const { engines, createEngine } = factory((fen, call, engineNumber) => {
       if (engineNumber === 1 && call === 10) throw new Error('Engine worker failed: out of memory')
       if (engineNumber === 2 && call === 2) throw new Error('Engine worker failed: still out of memory')
       return scholarsMateScript(fen)
     })
 
-    const run = runAnalysisQueue({ store, createEngine })
-    await expect(run).rejects.toBeInstanceOf(EngineFailedError)
-    await expect(run).rejects.toThrow('The chess engine failed twice in a row: Engine worker failed: still out of memory')
-    expect(createEngine).toHaveBeenCalledTimes(2)
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 3, skipped: 1, stopped: false })
+    // A third engine passed the check on the starting position and did the last game.
+    expect(createEngine).toHaveBeenCalledTimes(3)
+    expect(engines[2].calls[0]).toEqual({ fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', depth: 1 })
+    expect(engines[2].calls).toHaveLength(8)
     expect(engines.every((engine) => engine.disposed)).toBe(true)
-    // The game finished before the failure is kept, and the rest can be retried.
-    expect(await analysedIds()).toEqual(['new'])
+
+    expect(await store.getAnalysis('mid')).toMatchObject({
+      evals: [],
+      error: 'The engine failed twice on this game: Engine worker failed: still out of memory',
+    })
+    expect(await store.listGameMistakes('mid')).toEqual([])
+    expect((await store.getAnalysis('new'))?.error).toBeUndefined()
+    expect((await store.getAnalysis('old'))?.error).toBeUndefined()
+    expect(await store.countAnalysedGames()).toBe(3)
+    expect(await store.countFailedAnalyses()).toBe(1)
+
+    // The game is not tried again on the next run.
+    const second = factory()
+    expect(await runAnalysisQueue({ store, createEngine: second.createEngine })).toEqual({
+      done: 0,
+      skipped: 0,
+      stopped: false,
+    })
+    expect(second.createEngine).not.toHaveBeenCalled()
   })
 
-  it('stops with a clear error when the engine cannot be started', async () => {
+  it('stops without marking any game when the engine cannot search at all', async () => {
+    await store.addGames(GAMES)
+    const { engines, createEngine } = factory(() => {
+      throw new Error('Engine worker failed: out of memory')
+    })
+
+    const run = runAnalysisQueue({ store, createEngine })
+    await expect(run).rejects.toBeInstanceOf(EngineFailedError)
+    await expect(run).rejects.toMatchObject({
+      phase: 'search',
+      message: 'The chess engine is not working: Engine worker failed: out of memory',
+    })
+    // Two tries at the newest game, then the check on the starting position.
+    expect(createEngine).toHaveBeenCalledTimes(3)
+    expect(engines.every((engine) => engine.disposed)).toBe(true)
+    // Every game is still waiting for the next run.
+    expect(await store.countAnalysedGames()).toBe(0)
+    expect((await store.listUnanalysedGames()).map((game) => game.id)).toEqual(['new', 'mid', 'old'])
+  })
+
+  it('stops without marking any game when the engine cannot be started', async () => {
     await store.addGames(GAMES)
     const createEngine = vi.fn(async (): Promise<FakeEngine> => {
       throw new Error('Engine did not start in time')
     })
 
-    await expect(runAnalysisQueue({ store, createEngine })).rejects.toThrow(
-      'The chess engine failed twice in a row: Engine did not start in time',
-    )
+    const run = runAnalysisQueue({ store, createEngine })
+    await expect(run).rejects.toBeInstanceOf(EngineFailedError)
+    await expect(run).rejects.toMatchObject({
+      phase: 'start',
+      message: 'The chess engine could not be started: Engine did not start in time',
+    })
     expect(createEngine).toHaveBeenCalledTimes(2)
+    expect(await store.countAnalysedGames()).toBe(0)
+  })
+
+  it('stops when the engine cannot be started again after two failed searches', async () => {
+    await store.addGames(GAMES)
+    const { createEngine } = factory(() => {
+      throw new Error('Engine worker failed')
+    })
+    createEngine.mockImplementationOnce(createEngine.getMockImplementation()!)
+    createEngine.mockImplementationOnce(createEngine.getMockImplementation()!)
+    createEngine.mockRejectedValueOnce(new Error('Engine did not start in time'))
+
+    await expect(runAnalysisQueue({ store, createEngine })).rejects.toMatchObject({ phase: 'start' })
+    expect(await store.countAnalysedGames()).toBe(0)
+  })
+
+  it('stops quietly when aborted during the check of a new engine', async () => {
+    await store.addGames(GAMES)
+    const controller = new AbortController()
+    const { createEngine } = factory((fen, _call, engineNumber) => {
+      if (engineNumber < 3) throw new Error('Engine worker failed')
+      controller.abort()
+      return scholarsMateScript(fen)
+    })
+
+    expect(await runAnalysisQueue({ store, createEngine, signal: controller.signal })).toEqual({
+      done: 0,
+      skipped: 0,
+      stopped: true,
+    })
     expect(await store.countAnalysedGames()).toBe(0)
   })
 

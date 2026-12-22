@@ -19,7 +19,8 @@ function games(count: number): string {
 function errorMessage(error: unknown): string {
   const saved = 'The games analysed so far are saved.'
   if (error instanceof EngineFailedError) {
-    return `The chess engine stopped working, so the analysis was paused. ${saved} Start again to continue.`
+    const what = error.phase === 'start' ? 'could not be started' : 'is not working'
+    return `The chess engine ${what}, so the analysis was paused. ${saved} Start again to continue.`
   }
   if (error instanceof DOMException && error.name === 'QuotaExceededError') {
     return "This browser's storage is full, so no more analysis can be saved."
@@ -27,12 +28,13 @@ function errorMessage(error: unknown): string {
   return `The analysis failed. ${saved} Start again to continue.`
 }
 
+/** Where the run is, in words. Shown next to the progress bar, not announced. */
 function describeProgress(progress: QueueProgress | null): string {
-  if (!progress || progress.total === 0) return 'Starting the analysis…'
+  if (!progress || progress.total === 0) return ''
   const game = Math.min(progress.done + 1, progress.total)
   const current = progress.current
   const position = current && current.positions > 0 ? `, position ${current.position} of ${current.positions}` : ''
-  return `Analysing game ${game.toLocaleString()} of ${progress.total.toLocaleString()}${position}.`
+  return `Game ${game.toLocaleString()} of ${progress.total.toLocaleString()}${position}.`
 }
 
 /** Finished games plus the finished share of the game in progress. */
@@ -46,9 +48,9 @@ interface Props {
   store: GameStore
   /** All stored games. */
   total: number
-  /** Stored games that have an analysis, including the ones that could not be read. */
+  /** Stored games that have an analysis, including the ones that could not be analysed. */
   analysed: number
-  /** Stored games that could not be read. */
+  /** Stored games that could not be analysed. */
   failed: number
   /** Starts the engine. */
   createEngine: () => Promise<Engine>
@@ -105,7 +107,7 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
         {total === 0
           ? 'No games to analyse yet.'
           : `${analysed.toLocaleString()} of ${games(total)} analysed${waiting === 0 ? '. Nothing left to do' : ''}.`}
-        {failed > 0 && ` ${games(failed)} could not be read and ${failed === 1 ? 'was' : 'were'} skipped.`}
+        {failed > 0 && ` ${games(failed)} could not be analysed and ${failed === 1 ? 'was' : 'were'} skipped.`}
       </p>
 
       <div className="actions">
@@ -119,11 +121,21 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
         )}
       </div>
 
+      {/* The position counter changes many times a second, so it stays out of
+          the live region below. A screen reader gets it from the progress bar. */}
       {running && status.progress && status.progress.total > 0 && (
-        <progress aria-label="Analysis progress" max={status.progress.total} value={progressValue(status.progress)} />
+        <>
+          <progress
+            aria-label="Analysis progress"
+            aria-valuetext={describeProgress(status.progress)}
+            max={status.progress.total}
+            value={progressValue(status.progress)}
+          />
+          <p className="progress-text">{describeProgress(status.progress)}</p>
+        </>
       )}
       <div role="status" aria-live="polite">
-        {running && <p>{describeProgress(status.progress)}</p>}
+        {running && <p>Analysing your games…</p>}
         {status.kind === 'done' && (
           <p>
             {status.result.stopped ? 'Analysis stopped. ' : 'Analysis finished. '}

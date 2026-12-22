@@ -1,10 +1,12 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { fireEvent, render, screen, within } from '@testing-library/react'
+import { openDB } from 'idb'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
 import { fakeEngine, hangingEngine, scholarsMateScript } from './lib/__fixtures__/engine'
 import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
+import { GameStore } from './lib/store'
 
 beforeEach(() => {
   globalThis.indexedDB = new IDBFactory()
@@ -12,6 +14,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 async function importAs(username: string) {
@@ -176,9 +179,13 @@ it('shows progress while analysing and stops on request', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
 
   const analysis = panel('Analyse games')
-  expect(await analysis.findByText('Analysing game 1 of 1.')).toBeInTheDocument()
-  expect(analysis.getByRole('status')).toHaveTextContent('Analysing game 1 of 1.')
-  expect(analysis.getByRole('progressbar', { name: 'Analysis progress' })).toHaveAttribute('max', '1')
+  expect(await analysis.findByText('Game 1 of 1.')).toBeInTheDocument()
+  // Only the steady message is announced. The counter stays outside the live region.
+  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysing your games…$/)
+  const bar = analysis.getByRole('progressbar', { name: 'Analysis progress' })
+  expect(bar).toHaveAttribute('max', '1')
+  expect(bar).toHaveAttribute('aria-valuetext', 'Game 1 of 1.')
+  expect(analysis.getByRole('status')).not.toContainElement(bar)
   expect(analysis.getByRole('button', { name: 'Start analysis' })).toBeDisabled()
 
   fireEvent.click(analysis.getByRole('button', { name: 'Stop' }))
@@ -198,7 +205,7 @@ it('shows a message when the engine fails, and can be started again', async () =
   fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent(
-    'The chess engine stopped working, so the analysis was paused. The games analysed so far are saved. Start again to continue.',
+    'The chess engine could not be started, so the analysis was paused. The games analysed so far are saved. Start again to continue.',
   )
   expect(screen.getByText('0 of 1 game analysed.')).toBeInTheDocument()
 
@@ -207,9 +214,8 @@ it('shows a message when the engine fails, and can be started again', async () =
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
-it('says when a game could not be read', async () => {
+it('says when a game could not be analysed', async () => {
   // Stored directly, because the importer would not let a broken game in.
-  const { GameStore } = await import('./lib/store')
   const db = await GameStore.open()
   await db.addGames([
     { id: 'broken', source: 'pgn', white: { name: 'A' }, black: { name: 'B' }, result: '*', playedAt: 5, moves: 'e4 Qh7' },
@@ -220,7 +226,88 @@ it('says when a game could not be read', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Start analysis' }))
   expect(await screen.findByText('Analysis finished. 0 games analysed.')).toBeInTheDocument()
   expect(
-    await screen.findByText('1 of 1 game analysed. Nothing left to do. 1 game could not be read and was skipped.'),
+    await screen.findByText('1 of 1 game analysed. Nothing left to do. 1 game could not be analysed and was skipped.'),
   ).toBeInTheDocument()
   expect(screen.getByText('No mistakes found in the games analysed so far.')).toBeInTheDocument()
+})
+
+it('keeps the position counter moving outside the live region', async () => {
+  // The engine answers the first three positions and then waits.
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const engine = fakeEngine(async (fen, call) => {
+    if (call === 4) await gate
+    return scholarsMateScript(fen)
+  })
+  render(<App createEngine={async () => engine} />)
+  await uploadPgn(SCHOLARS_MATE_PGN)
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+
+  const analysis = panel('Analyse games')
+  expect(await analysis.findByText('Game 1 of 1, position 3 of 8.')).toBeInTheDocument()
+  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysing your games…$/)
+
+  release()
+  expect(await analysis.findByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
+  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysis finished\. 1 game analysed\.$/)
+})
+
+it('remembers the username typed for a PGN upload', async () => {
+  const first = render(<App createEngine={vi.fn()} />)
+  await uploadPgn(SCHOLARS_MATE_PGN, 'TestUser')
+  first.unmount()
+
+  render(<App createEngine={vi.fn()} />)
+  expect(await screen.findByLabelText('Lichess username')).toHaveValue('TestUser')
+})
+
+it('asks to close other tabs while an older version of the app blocks the upgrade', async () => {
+  // Another tab still has the database open as version 1 of the app made it.
+  const old = await openDB('chess-trainer', 1, {
+    upgrade(database) {
+      const games = database.createObjectStore('games', { keyPath: 'id' })
+      games.createIndex('playedAt', 'playedAt')
+      games.createIndex('importedFor', ['importedFor', 'playedAt'])
+      database.createObjectStore('settings')
+    },
+  })
+  render(<App createEngine={vi.fn()} />)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'This app is open in another tab that uses an older version. Close the other tabs of this app to continue.',
+  )
+  expect(screen.queryByRole('region', { name: 'Import games' })).not.toBeInTheDocument()
+
+  old.close()
+  expect(await screen.findByRole('region', { name: 'Import games' })).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('ignores a slow earlier refresh that finishes after a newer one', async () => {
+  render(<App createEngine={async () => fakeEngine(scholarsMateScript)} />)
+  await uploadPgn(SCHOLARS_MATE_PGN)
+
+  // The next refresh reads "0 analysed", which is true now, but answers late.
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  let answered = false
+  const count = vi.spyOn(GameStore.prototype, 'countAnalysedGames').mockImplementationOnce(async () => {
+    await gate
+    answered = true
+    return 0
+  })
+  // Uploading the same file again changes nothing but refreshes the screen.
+  const file = new File([SCHOLARS_MATE_PGN], 'games.pgn', { type: 'application/x-chess-pgn' })
+  fireEvent.change(screen.getByLabelText('Or upload PGN files'), { target: { files: [file] } })
+  await screen.findByText('Added 0 games. 1 game already imported.')
+  await vi.waitFor(() => expect(count).toHaveBeenCalledTimes(1))
+
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  expect(await screen.findByText('1 of 1 game analysed. Nothing left to do.')).toBeInTheDocument()
+
+  release()
+  await vi.waitFor(() => expect(answered).toBe(true))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(screen.getByText('1 of 1 game analysed. Nothing left to do.')).toBeInTheDocument()
+  expect(panel('Your mistakes').getAllByRole('row')).toHaveLength(2)
 })

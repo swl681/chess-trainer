@@ -82,7 +82,10 @@ Done:
   severity and the latest 50. Only your own moves are flagged when the app
   knows which side you played, otherwise both sides' moves.
 - The engine is downloaded only when a game needs it. If it fails it is
-  restarted once for that game. A second failure stops the run with a message.
+  restarted once for that game. The run stops with a message only when the
+  engine cannot be started or a fresh engine does not work either.
+- A game that is replaced by its Lichess copy on a later import loses its old
+  analysis and is analysed again.
 
 Known limits:
 
@@ -91,8 +94,9 @@ Known limits:
 - When Lichess left out the final position, a depth 10 evaluation is compared
   with a deeper Lichess one for the last move only, which can flag or clear
   that move wrongly.
-- A game whose moves cannot be replayed is stored as analysed with an error
-  and skipped for good.
+- A game that cannot be analysed (its moves cannot be replayed, or the engine
+  fails on it twice while a fresh engine still works) is stored as analysed
+  with an error and skipped for good.
 - Stored analyses are not redone when the depth or the thresholds change, and
   there is no button to analyse a game again yet.
 - Mistakes carry no labels until classification (milestone 4) is plugged in.

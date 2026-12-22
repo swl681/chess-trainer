@@ -5,13 +5,35 @@ import type { Engine, FlaggedMove, MistakeLabel } from './types'
 /** How many un-analysed games are read from storage at a time. */
 const BATCH_SIZE = 20
 
-/** Thrown when the engine failed twice in a row on the same game. */
+/** Standard starting position, used to check that a new engine works at all. */
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+
+/**
+ * Thrown when the run cannot go on because the engine itself is broken:
+ * it could not be started (`phase` is `start`), or a newly started engine
+ * could not even search the starting position (`phase` is `search`).
+ */
 export class EngineFailedError extends Error {
-  constructor(cause: unknown) {
+  readonly phase: 'start' | 'search'
+
+  constructor(phase: 'start' | 'search', cause: unknown) {
     const detail = cause instanceof Error ? cause.message : String(cause)
-    super(`The chess engine failed twice in a row: ${detail}`, { cause })
+    const what = phase === 'start' ? 'The chess engine could not be started' : 'The chess engine is not working'
+    super(`${what}: ${detail}`, { cause })
     this.name = 'EngineFailedError'
+    this.phase = phase
   }
+}
+
+/** Marks a failure to start the engine, as opposed to a failed search. */
+class StartFailure extends Error {
+  constructor(cause: unknown) {
+    super('Engine start failed', { cause })
+  }
+}
+
+function detailOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 export interface QueueProgress {
@@ -19,7 +41,7 @@ export interface QueueProgress {
   done: number
   /** Games this run has to deal with: `done` plus the games still waiting. */
   total: number
-  /** Games of this run that were skipped because their moves could not be replayed. */
+  /** Games of this run that could not be analysed and were stored with an error. */
   skipped: number
   /** The game being analysed. Absent between games and at the end. */
   current?: {
@@ -53,7 +75,7 @@ export interface QueueOptions {
 export interface QueueResult {
   /** Games dealt with in this run, including the skipped ones. */
   done: number
-  /** Games skipped because their moves could not be replayed. */
+  /** Games that could not be analysed and were stored with an error. */
   skipped: number
   /** Whether the run ended because the signal aborted, with games still waiting. */
   stopped: boolean
@@ -70,12 +92,18 @@ export interface QueueResult {
  *
  * One engine is used for all games. It is started when the first game needs
  * it (games with a complete Lichess analysis do not) and disposed when the
- * run ends. When the engine fails, a new one is started and the game is tried
- * once more. A second failure on the same game rejects with an
- * `EngineFailedError`.
+ * run ends.
  *
- * A game whose moves cannot be replayed is stored as analysed with an `error`
- * (see `StoredAnalysis`) and skipped, so it is not tried again on later runs.
+ * When a search fails, a new engine is started and the game is tried once
+ * more. After a second failure the new engine is checked on the starting
+ * position. If that works, the game is the problem: it is stored as analysed
+ * with an `error` (see `StoredAnalysis`) and skipped, so it cannot block the
+ * games after it, now or on later runs. If the check fails too, or the engine
+ * cannot be started twice in a row, the engine is the problem: the run
+ * rejects with an `EngineFailedError` and no game is marked.
+ *
+ * A game whose moves cannot be replayed is stored with an `error` and skipped
+ * in the same way.
  *
  * Resolves when no games are left or the signal aborts. Rejects on an engine
  * failure as described, or with the storage error when saving fails.
@@ -83,7 +111,13 @@ export interface QueueResult {
 export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResult> {
   const { store, createEngine, classify, depth = DEFAULT_DEPTH, signal, onProgress } = options
   let engine: Engine | undefined
-  const getEngine = async () => (engine ??= await createEngine())
+  const getEngine = async () => {
+    try {
+      return (engine ??= await createEngine())
+    } catch (error) {
+      throw new StartFailure(error)
+    }
+  }
   const dropEngine = () => {
     engine?.dispose()
     engine = undefined
@@ -128,7 +162,7 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
           })
 
         let result: AnalysedGame | undefined
-        let unreadable = ''
+        let failure = ''
         try {
           try {
             result = await analyse()
@@ -137,17 +171,27 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
             // Anything else is the engine: a failed engine cannot recover, so
             // start a new one and give this game one more try.
             dropEngine()
-            try {
-              result = await analyse()
-            } catch (again) {
-              if (signal?.aborted || again instanceof UnreadableGameError) throw again
-              throw new EngineFailedError(again)
-            }
+            result = await analyse()
           }
         } catch (error) {
           if (signal?.aborted) break
-          if (!(error instanceof UnreadableGameError)) throw error
-          unreadable = error.message
+          if (error instanceof UnreadableGameError) {
+            failure = error.message
+          } else {
+            dropEngine()
+            if (error instanceof StartFailure) throw new EngineFailedError('start', error.cause)
+            // Two failed searches. Is it this game or the engine? A new engine
+            // that can search the starting position puts the blame on the game.
+            try {
+              await (await getEngine()).evaluate(START_FEN, { depth: 1, signal })
+            } catch (broken) {
+              if (signal?.aborted) break
+              dropEngine()
+              if (broken instanceof StartFailure) throw new EngineFailedError('start', broken.cause)
+              throw new EngineFailedError('search', broken)
+            }
+            failure = `The engine failed twice on this game: ${detailOf(error)}`
+          }
         }
 
         if (result) {
@@ -155,7 +199,7 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
           await store.saveAnalysis(result.analysis, game.playedAt, mistakes)
         } else {
           await store.saveAnalysis(
-            { gameId: game.id, source: 'engine', evals: [], analysedAt: Date.now(), error: unreadable },
+            { gameId: game.id, source: 'engine', evals: [], analysedAt: Date.now(), error: failure },
             game.playedAt,
             [],
           )

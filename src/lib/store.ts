@@ -3,9 +3,10 @@ import type { FlaggedMove, GameAnalysis, MistakeLabel, Severity } from './analys
 import type { StoredGame } from './game'
 
 /**
- * The stored analysis of one game. A game whose moves could not be replayed
- * is stored with `error` set and no evaluations, so that it counts as dealt
- * with and is not tried again.
+ * The stored analysis of one game. A game that could not be analysed (its
+ * moves cannot be replayed, or the engine failed on it twice) is stored with
+ * `error` set and no evaluations, so that it counts as dealt with and is not
+ * tried again.
  */
 export interface StoredAnalysis extends GameAnalysis {
   /** Why the game could not be analysed. Absent for a normal analysis. */
@@ -86,8 +87,19 @@ export class GameStore {
     this.db = db
   }
 
-  static async open(name = 'chess-trainer'): Promise<GameStore> {
+  /**
+   * Opens the database, creating or upgrading it when needed.
+   *
+   * An upgrade has to wait while another tab still has the old version open.
+   * `onBlocked` is called when that happens, so the screen can ask the user to
+   * close the other tabs. The promise stays pending and resolves normally once
+   * they are closed.
+   */
+  static async open(name = 'chess-trainer', options: { onBlocked?: () => void } = {}): Promise<GameStore> {
     const db = await openDB<Schema>(name, DB_VERSION, {
+      blocked() {
+        options.onBlocked?.()
+      },
       upgrade(database, oldVersion) {
         if (oldVersion < 1) {
           const games = database.createObjectStore('games', { keyPath: 'id' })
@@ -122,24 +134,33 @@ export class GameStore {
    * is left as it is and counted as a duplicate, with one exception: a copy
    * from the Lichess API replaces a copy of the same game from a PGN upload,
    * because it carries clocks and computer analysis that the PGN copy lacks.
+   * The analysis and the mistakes of the replaced copy are deleted with it,
+   * so the game is analysed again with what the new copy knows: the user's
+   * colour and the Lichess evaluations.
    *
    * The batch is saved as a whole or, on a storage error, not at all.
    */
   async addGames(games: StoredGame[]): Promise<{ added: number; duplicates: number }> {
-    const tx = this.db.transaction('games', 'readwrite')
+    const tx = this.db.transaction(['games', 'analyses', 'mistakes'], 'readwrite')
     // The rejection is reported through the awaits below.
     tx.done.catch(() => {})
+    const stored = tx.objectStore('games')
+    const mistakes = tx.objectStore('mistakes')
     let added = 0
     let duplicates = 0
     const seen = new Set<string>()
     try {
       for (const game of games) {
-        const existing = seen.has(game.id) ? game : await tx.store.get(game.id)
+        const existing = seen.has(game.id) ? game : await stored.get(game.id)
         if (!existing) {
-          await tx.store.add(game)
+          await stored.add(game)
           added++
         } else {
-          if (existing.source === 'pgn' && game.source === 'lichess') await tx.store.put(game)
+          if (existing.source === 'pgn' && game.source === 'lichess') {
+            await stored.put(game)
+            await tx.objectStore('analyses').delete(game.id)
+            for (const key of await mistakes.index('game').getAllKeys(gameRange(game.id))) await mistakes.delete(key)
+          }
           duplicates++
         }
         seen.add(game.id)
@@ -234,7 +255,7 @@ export class GameStore {
     return this.db.count('analyses')
   }
 
-  /** Games whose analysis was given up because their moves could not be replayed. */
+  /** Games whose analysis was given up: see `StoredAnalysis.error`. */
   countFailedAnalyses(): Promise<number> {
     return this.db.countFromIndex('analyses', 'error')
   }

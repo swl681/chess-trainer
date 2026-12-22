@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnalysisPanel } from './components/AnalysisPanel'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
@@ -52,6 +52,9 @@ interface Props {
 function App({ createEngine = startStockfish, classify }: Props) {
   const [store, setStore] = useState<GameStore | null>(null)
   const [storeError, setStoreError] = useState(false)
+  const [blocked, setBlocked] = useState(false)
+  /** Number of the newest load from storage. Results of older loads are dropped. */
+  const latestLoad = useRef(0)
   const [stored, setStored] = useState<Stored>(NOTHING_STORED)
   const { games, total } = stored
   const [username, setUsername] = useState('')
@@ -60,17 +63,26 @@ function App({ createEngine = startStockfish, classify }: Props) {
   useEffect(() => {
     let cancelled = false
     let opened: GameStore | null = null
-    GameStore.open()
+    GameStore.open(undefined, {
+      onBlocked: () => {
+        if (!cancelled) setBlocked(true)
+      },
+    })
       .then(async (db) => {
         opened = db
+        const request = ++latestLoad.current
         const [saved, found] = await Promise.all([db.getSetting('username'), load(db)])
         if (cancelled) return db.close()
+        setBlocked(false)
         setUsername(saved ?? '')
-        setStored(found)
+        if (request === latestLoad.current) setStored(found)
         setStore(db)
       })
       .catch(() => {
-        if (!cancelled) setStoreError(true)
+        if (!cancelled) {
+          setBlocked(false)
+          setStoreError(true)
+        }
       })
     return () => {
       cancelled = true
@@ -80,8 +92,13 @@ function App({ createEngine = startStockfish, classify }: Props) {
 
   const refresh = useCallback(() => {
     if (!store) return
+    // Refreshes can overlap (an import ending while the analysis reports a
+    // finished game). Only the newest one may update the screen.
+    const request = ++latestLoad.current
     load(store)
-      .then(setStored)
+      .then((found) => {
+        if (request === latestLoad.current) setStored(found)
+      })
       .catch(() => setStoreError(true))
   }, [store])
 
@@ -112,6 +129,11 @@ function App({ createEngine = startStockfish, classify }: Props) {
         <p role="alert" className="error">
           This browser's local storage is not working, so games cannot be saved or shown. Private browsing mode can
           cause this.
+        </p>
+      )}
+      {blocked && !store && (
+        <p role="alert" className="error">
+          This app is open in another tab that uses an older version. Close the other tabs of this app to continue.
         </p>
       )}
       {store && (
