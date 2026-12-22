@@ -181,14 +181,25 @@ describe("Scholar's Mate from Lichess analysis to flagged moves", () => {
     { mate: 1, best: 'g7g6' },
   ]
 
-  it('flags only the move that allowed the mate', () => {
+  it('flags the early queen move as an inaccuracy and the move that allowed the mate as a blunder', () => {
     const analysis = analysisFromLichess(game(SCHOLARS, lichess), 1)
     expect(analysis?.evals).toHaveLength(8)
 
     const flagged = findMistakes(movesFromSan(SCHOLARS), analysis!.evals)
 
-    expect(flagged).toHaveLength(1)
+    expect(flagged).toHaveLength(2)
+    // 2. Qh5 takes White from +30 to -35: about 6 points of winning chance.
     expect(flagged[0]).toMatchObject({
+      ply: 2,
+      color: 'w',
+      san: 'Qh5',
+      bestMove: 'g1f3',
+      severity: 'inaccuracy',
+      allowedMate: false,
+      missedMate: false,
+    })
+    expect(flagged[0].winChanceLoss).toBeCloseTo(0.0598, 3)
+    expect(flagged[1]).toMatchObject({
       ply: 5,
       color: 'b',
       san: 'Nf6',
@@ -201,13 +212,16 @@ describe("Scholar's Mate from Lichess analysis to flagged moves", () => {
       evalAfter: { mate: 1 },
     })
     // Black was slightly better (about 53%) and is now getting mated.
-    expect(flagged[0].winChanceLoss).toBeGreaterThan(0.5)
-    expect(flagged[0].winChanceLoss).toBeLessThan(0.56)
+    expect(flagged[1].winChanceLoss).toBeGreaterThan(0.5)
+    expect(flagged[1].winChanceLoss).toBeLessThan(0.56)
   })
 
-  it('does not flag the mating move or anything by the winner', () => {
+  it('does not flag the mating move, and keeps each side to its own moves', () => {
     const analysis = analysisFromLichess(game(SCHOLARS, lichess), 1)
-    expect(findMistakes(movesFromSan(SCHOLARS), analysis!.evals, { color: 'w' })).toEqual([])
+    const moves = movesFromSan(SCHOLARS)
+
+    expect(findMistakes(moves, analysis!.evals, { color: 'w' }).map((move) => move.san)).toEqual(['Qh5'])
+    expect(findMistakes(moves, analysis!.evals, { color: 'b' }).map((move) => move.san)).toEqual(['Nf6'])
   })
 
   it('gives the same result when Lichess does include the final position', () => {

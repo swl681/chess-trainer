@@ -95,6 +95,16 @@ function toPositionEval(entry: MoveEval | PositionEval): PositionEval {
  * Returns `null` when the game has no Lichess analysis or the analysis does
  * not cover the game: see `positionEvalsFromLichess` for the exact rule.
  * Throws when the game's moves are not legal.
+ *
+ * The last evaluation can be a placeholder. When Lichess has no entry for
+ * the final position (`game.evals` is one shorter than the move list, or its
+ * last entry has neither `cp` nor `mate`) and that position is not checkmate,
+ * stalemate or insufficient material, the final evaluation is a copy of the
+ * one before it and says nothing about the last move. The result does not
+ * mark this, so a caller with an engine should make the same check on
+ * `game.evals` and replace `evals[evals.length - 1]` with a real evaluation
+ * of the final position. Every other entry is Lichess data, apart from the
+ * fixed value for the start position.
  */
 export function analysisFromLichess(game: StoredGame, analysedAt: number = Date.now()): GameAnalysis | null {
   if (!game.evals || game.evals.length === 0) return null

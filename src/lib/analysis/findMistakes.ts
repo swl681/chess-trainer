@@ -5,25 +5,36 @@ import { forcedMateFor, winChance } from './winChance'
 export interface FindMistakesOptions {
   /** Only flag moves by this side, for example the app's user. Both sides when absent. */
   color?: 'w' | 'b'
-  /** Smallest winning chance loss, from 0 to 1, that counts as an inaccuracy. */
+  /** Smallest winning chance loss, from 0 to 1, that counts as an inaccuracy. Default 0.05. */
   inaccuracy?: number
-  /** Smallest winning chance loss that counts as a mistake. */
+  /** Smallest winning chance loss, from 0 to 1, that counts as a mistake. Default 0.10. */
   mistake?: number
-  /** Smallest winning chance loss that counts as a blunder. */
+  /** Smallest winning chance loss, from 0 to 1, that counts as a blunder. Default 0.15. */
   blunder?: number
   /**
    * A missed or allowed mate is a blunder unless the mover's winning chance
-   * after the move is still at least this high. Then it is a mistake.
+   * after the move is still at least this high. Then it is a mistake. This is
+   * a winning chance from 0 to 1, not a loss. Default 0.75.
    */
   clearlyWinning?: number
 }
 
-/** The Lichess thresholds on the loss of winning chance. */
+/**
+ * Default thresholds on the loss of winning chance, on the 0 to 1 scale of
+ * `FlaggedMove.winChanceLoss`.
+ *
+ * These are the Lichess thresholds. Lichess states them as 0.1, 0.2 and 0.3
+ * on a winning chance scale from -1 to +1, which is twice as wide, so the
+ * same cut-offs are 0.05, 0.10 and 0.15 here.
+ */
 export const DEFAULT_THRESHOLDS = {
-  inaccuracy: 0.1,
-  mistake: 0.2,
-  blunder: 0.3,
-  /** About +300 centipawns for the mover: a clean extra piece. */
+  inaccuracy: 0.05,
+  mistake: 0.1,
+  blunder: 0.15,
+  /**
+   * A winning chance from 0 to 1, not a loss: about +300 centipawns for the
+   * mover, a clean extra piece.
+   */
   clearlyWinning: 0.75,
 } as const
 
@@ -47,9 +58,12 @@ function isBestMove(move: PlayedMove, best: string | undefined): boolean {
  * point of view, and the last entry is the final position, so `evals` must be
  * one longer than `moves`.
  *
- * For each move the mover's winning chance before and after is compared. The
- * drop decides the severity: 0.10 is an inaccuracy, 0.20 a mistake and 0.30 a
- * blunder, as on Lichess. Smaller drops are not flagged.
+ * For each move the mover's winning chance before and after is compared, both
+ * from 0 to 1. The drop decides the severity: 0.05 is an inaccuracy, 0.10 a
+ * mistake and 0.15 a blunder. Smaller drops are not flagged. These are the
+ * Lichess cut-offs, which Lichess writes as 0.1, 0.2 and 0.3 on its scale
+ * from -1 to +1. From an equal position, losing about 55 centipawns is an
+ * inaccuracy, about 110 a mistake and about 170 a blunder.
  *
  * Mates are always flagged, whatever the drop:
  * - `missedMate`: the mover had a forced mate before the move and has none
