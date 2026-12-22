@@ -382,30 +382,6 @@ describe('GameStore analyses', () => {
     expect((await store.listGameMistakes('p')).map((m) => m.id)).toEqual(['p:1'])
   })
 
-  it('counts mistakes by label and by phase', async () => {
-    expect(await store.mistakePatterns()).toEqual({
-      labels: {},
-      unlabelled: 0,
-      phases: { opening: 0, middlegame: 0, endgame: 0 },
-    })
-    await store.saveAnalysis(analysis('a'), 100, [
-      { ...mistake(1, 'blunder', ['hung-piece']), phase: 'opening' },
-      { ...mistake(3, 'mistake', ['hung-piece', 'missed-threat']), phase: 'middlegame' },
-      { ...mistake(5), phase: 'middlegame' },
-    ])
-    await store.saveAnalysis(analysis('b'), 200, [
-      { ...mistake(2, 'blunder', ['missed-mate']), phase: 'endgame' },
-      // A record from before phases were stored.
-      mistake(4),
-    ])
-
-    expect(await store.mistakePatterns()).toEqual({
-      labels: { 'hung-piece': 2, 'missed-threat': 1, 'missed-mate': 1 },
-      unlabelled: 2,
-      phases: { opening: 1, middlegame: 2, endgame: 1 },
-    })
-  })
-
   it('stores the phase and the clock of a mistake', async () => {
     await store.saveAnalysis(analysis('a'), 100, [{ ...mistake(1), phase: 'endgame', clockSeconds: 12.5 }])
     expect((await store.listGameMistakes('a'))[0]).toMatchObject({ id: 'a:1', phase: 'endgame', clockSeconds: 12.5 })
@@ -476,17 +452,6 @@ describe('GameStore analyses', () => {
       ]),
     ).rejects.toThrow()
     expect((await store.listGameMistakes('a')).map((m) => m.labels)).toEqual([[], []])
-  })
-
-  it('counts a mistake whose labels this version does not know as unlabelled', async () => {
-    const future = 'missed-zwischenzug' as unknown as 'hung-piece'
-    await store.saveAnalysis(analysis('a'), 100, [
-      mistake(1, 'blunder', [future]),
-      mistake(3, 'blunder', [future, 'hung-piece']),
-      mistake(5, 'blunder', ['hung-piece', 'hung-piece']),
-    ])
-
-    expect(await store.mistakePatterns()).toMatchObject({ labels: { 'hung-piece': 2 }, unlabelled: 1 })
   })
 
   it('deletes a setting', async () => {

@@ -15,7 +15,8 @@ import type { DrillKind, ReviewCard } from '../training/types'
 /** The stored records the game statistics are worked out from. */
 export interface StatsSource {
   games: readonly StoredGame[]
-  analyses: readonly StoredAnalysis[]
+  /** Only the game and the failure are read, so a caller need not load whole analyses. */
+  analyses: readonly Pick<StoredAnalysis, 'gameId' | 'error'>[]
   mistakes: readonly StoredMistake[]
 }
 

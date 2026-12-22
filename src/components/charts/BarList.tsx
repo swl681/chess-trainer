@@ -25,6 +25,11 @@ export interface BarListProps extends ChartFrameProps {
    * below the total reads ">99%" at most, and a value above it reads "100%".
    */
   total?: number
+  /**
+   * The value that fills the width, for example 100 for percentages. Without
+   * it, and when a row is larger than it, the largest row fills the width.
+   */
+  max?: number
   /** Turns a value into text. Whole and decimal numbers with at most two places by default. */
   valueLabel?: (value: number) => string
   /**
@@ -47,6 +52,7 @@ export function BarList({
   title,
   items,
   total,
+  max: full,
   valueLabel = formatNumber,
   showSecondary = false,
   secondaryLabel = (value) => `of which ${formatNumber(value)}`,
@@ -62,6 +68,7 @@ export function BarList({
     }
   })
   const max = Math.max(0, ...rows.map((row) => row.value))
+  const scale = Math.max(max, cleanValue(full ?? 0))
 
   return (
     <ChartFrame title={title} {...frame}>
@@ -85,7 +92,7 @@ export function BarList({
                   {row.value > 0 && (
                     <span
                       className="chart-bar-fill"
-                      style={{ width: `${fraction(row.value, max) * 100}%`, minWidth: `${parts * 4 - 2}px` }}
+                      style={{ width: `${fraction(row.value, scale) * 100}%`, minWidth: `${parts * 4 - 2}px` }}
                     >
                       {strong > 0 && <span className="chart-bar-part strong" style={{ flexGrow: strong / row.value }} />}
                       {row.value - strong > 0 && (

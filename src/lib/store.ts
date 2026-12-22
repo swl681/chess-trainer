@@ -1,5 +1,4 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import { knownLabels } from './analysis/mistakeDetails'
 import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { StoredGame } from './game'
 import type { ReviewCard } from './training/types'
@@ -55,19 +54,6 @@ export interface StatsRecords {
   analyses: { gameId: string; failed: boolean }[]
   mistakes: StoredMistake[]
   cards: ReviewCard[]
-}
-
-/** How often each kind of mistake and each game phase occurs in the stored mistakes. */
-export interface MistakePatterns {
-  /** Mistakes per label. A mistake with several labels counts under each. */
-  labels: Partial<Record<MistakeLabel, number>>
-  /**
-   * Mistakes without any label that this version of the app knows: no rule
-   * named them, or only a newer version of the app can.
-   */
-  unlabelled: number
-  /** Mistakes per game phase. Records without a phase are not counted. */
-  phases: Record<GamePhase, number>
 }
 
 interface Schema extends DBSchema {
@@ -393,24 +379,6 @@ export class GameStore {
       index.count('blunder'),
     ])
     return { inaccuracy, mistake, blunder }
-  }
-
-  /**
-   * Counts the stored mistakes by label and by game phase. This reads every
-   * stored mistake once.
-   */
-  async mistakePatterns(): Promise<MistakePatterns> {
-    const patterns: MistakePatterns = { labels: {}, unlabelled: 0, phases: { opening: 0, middlegame: 0, endgame: 0 } }
-    let cursor = await this.db.transaction('mistakes').store.openCursor()
-    while (cursor) {
-      const { phase } = cursor.value
-      const labels = new Set(knownLabels(cursor.value.labels))
-      if (labels.size === 0) patterns.unlabelled++
-      for (const label of labels) patterns.labels[label] = (patterns.labels[label] ?? 0) + 1
-      if (phase !== undefined) patterns.phases[phase]++
-      cursor = await cursor.continue()
-    }
-    return patterns
   }
 
   getGame(id: string): Promise<StoredGame | undefined> {

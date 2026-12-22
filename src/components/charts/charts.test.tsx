@@ -65,6 +65,29 @@ describe('BarList', () => {
     expectNoBadNumbers(container)
   })
 
+  it('draws the bars against `max` when given, and against the largest row when that is larger', () => {
+    const widths = (view: HTMLElement) =>
+      Array.from(view.querySelectorAll<HTMLElement>('.chart-bar-fill'), (fill) => fill.style.width)
+    const items = [
+      { key: 'a', label: 'A', value: 80 },
+      { key: 'b', label: 'B', value: 40 },
+    ]
+    const without = render(<BarList title="Rates" items={items} />)
+    expect(widths(without.container)).toEqual(['100%', '50%'])
+    without.unmount()
+
+    const against = render(<BarList title="Rates" items={items} max={100} />)
+    expect(widths(against.container)).toEqual(['80%', '40%'])
+    against.unmount()
+
+    // A row above `max` still fits, and a `max` that is no amount is ignored.
+    const over = render(<BarList title="Rates" items={items} max={60} />)
+    expect(widths(over.container)).toEqual(['100%', '50%'])
+    over.unmount()
+    const bad = render(<BarList title="Rates" items={items} max={NaN} />)
+    expect(widths(bad.container)).toEqual(['100%', '50%'])
+  })
+
   it('joins a secondary caption and a note', () => {
     render(
       <BarList
