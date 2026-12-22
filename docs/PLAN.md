@@ -255,8 +255,8 @@ Known limits:
 ## Open decisions
 
 - **Hosting.** A workflow (`.github/workflows/deploy.yml`) publishes `main` to
-  GitHub Pages. It stays idle until Pages is enabled, which on a free GitHub
-  plan needs the repository to be public.
+  GitHub Pages on every push. The repository is public, which Pages needs on a
+  free GitHub plan.
 
 ## Risks
 
