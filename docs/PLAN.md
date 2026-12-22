@@ -166,9 +166,9 @@ Known limits:
 
 ## Open decisions
 
-- **Hosting.** GitHub Pages is free for public repositories only. This
-  repository is private, so the choice is: make it public, use a paid GitHub
-  plan, or deploy to another static host such as Cloudflare Pages.
+- **Hosting.** A workflow (`.github/workflows/deploy.yml`) publishes `main` to
+  GitHub Pages. It stays idle until Pages is enabled, which on a free GitHub
+  plan needs the repository to be public.
 
 ## Risks
 

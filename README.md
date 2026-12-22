@@ -23,6 +23,11 @@ npm test
 npm run build
 ```
 
+## Hosting
+
+Every push to `main` is published to GitHub Pages by the Deploy workflow, once
+Pages is enabled for the repository (Settings, Pages, Source: GitHub Actions).
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
