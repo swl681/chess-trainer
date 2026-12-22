@@ -1,12 +1,14 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import {
+  describeArrows,
   describePieces,
   describePosition,
   fenAfter,
   inCheck,
   isPromotion,
   legalDests,
+  normaliseSan,
   parseTypedMove,
   parseUci,
   promotionPreviewFen,
@@ -24,6 +26,8 @@ const PINNED = 'rnbqk1nr/pppp1ppp/8/4p3/1b1PP3/2N5/PPP2PPP/R1BQKBNR w KQkq - 0 1
 const IN_CHECK = 'rnb1kbnr/pppp1ppp/8/4p3/5P1q/5N2/PPPPP1PP/RNBQKB1R w KQkq - 0 1'
 const PROMOTION = '5n2/4P1k1/8/8/8/8/6K1/8 w - - 0 1'
 const FOOLS_MATE = 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3'
+/** Both the b-pawn and the bishop can take on c3. */
+const B_PAWN_OR_BISHOP = '4k3/8/8/8/8/2n5/1P1B4/4K3 w - - 0 1'
 const STALEMATE = '7k/5Q2/6K1/8/8/8/8/8 b - - 0 1'
 
 function sorted(squares: string[] | undefined) {
@@ -103,6 +107,7 @@ describe('UCI conversion', () => {
     expect(fenAfter(PROMOTION, 'e7f8n')).toBe('5N2/6k1/8/8/8/8/6K1/8 b - - 0 1')
     expect(fenAfter(START, 'e2e5')).toBeNull()
     expect(fenAfter(PROMOTION, 'e7e8')).toBeNull()
+    expect(fenAfter(START, 'e2e4q')).toBeNull()
     expect(uciToSan(START, 'g1f3')).toBe('Nf3')
     expect(uciToSan(CASTLING, 'e1c1')).toBe('O-O-O')
     expect(uciToSan(PROMOTION, 'e7e8q')).toBe('e8=Q')
@@ -139,6 +144,67 @@ describe('parseTypedMove', () => {
       ok: false,
       error: 'Add the piece to promote to, for example e7e8q.',
     })
+  })
+
+  it('reads SAN typed without care for capitals', () => {
+    expect(parseTypedMove(START, 'nf3')).toEqual({ ok: true, uci: 'g1f3' })
+    expect(parseTypedMove(START, 'NF3')).toEqual({ ok: true, uci: 'g1f3' })
+    expect(parseTypedMove(START, 'E4')).toEqual({ ok: true, uci: 'e2e4' })
+    expect(parseTypedMove(CASTLING, 'kf1')).toEqual({ ok: true, uci: 'e1f1' })
+    expect(parseTypedMove(CASTLING, 'RD1')).toEqual({ ok: true, uci: 'a1d1' })
+    expect(parseTypedMove(CASTLING, 'qe2')).toEqual({ ok: true, uci: 'd2e2' })
+    expect(parseTypedMove(IN_CHECK, 'nxh4')).toEqual({ ok: true, uci: 'f3h4' })
+    for (const short of ['o-o', 'O-o', '0-0', 'o-0']) {
+      expect(parseTypedMove(CASTLING, short)).toEqual({ ok: true, uci: 'e1g1' })
+    }
+    for (const long of ['o-o-o', 'O-O-o', '0-0-0', 'O-0-o']) {
+      expect(parseTypedMove(CASTLING, long)).toEqual({ ok: true, uci: 'e1c1' })
+    }
+    expect(parseTypedMove(PROMOTION, 'e8=q')).toEqual({ ok: true, uci: 'e7e8q' })
+    expect(parseTypedMove(PROMOTION, 'e8q')).toEqual({ ok: true, uci: 'e7e8q' })
+    expect(parseTypedMove(PROMOTION, 'e8Q+')).toEqual({ ok: true, uci: 'e7e8q' })
+    expect(parseTypedMove(PROMOTION, 'EXF8N')).toEqual({ ok: true, uci: 'e7f8n' })
+    expect(parseTypedMove(PROMOTION, 'exf8=b')).toEqual({ ok: true, uci: 'e7f8b' })
+  })
+
+  it('keeps a lower-case b for the pawn and an upper-case B for the bishop', () => {
+    expect(parseTypedMove(B_PAWN_OR_BISHOP, 'bxc3')).toEqual({ ok: true, uci: 'b2c3' })
+    expect(parseTypedMove(B_PAWN_OR_BISHOP, 'Bxc3')).toEqual({ ok: true, uci: 'd2c3' })
+    expect(parseTypedMove(B_PAWN_OR_BISHOP, 'BXC3')).toEqual({ ok: true, uci: 'd2c3' })
+    expect(parseTypedMove(B_PAWN_OR_BISHOP, 'b3')).toEqual({ ok: true, uci: 'b2b3' })
+    expect(parseTypedMove(B_PAWN_OR_BISHOP, 'Be3')).toEqual({ ok: true, uci: 'd2e3' })
+    expect(parseTypedMove(B_PAWN_OR_BISHOP, 'be3')).toEqual({ ok: false, error: 'be3 is not a legal move here.' })
+  })
+
+  it('asks for the piece when a bare promotion is typed in SAN', () => {
+    expect(parseTypedMove(PROMOTION, 'e8')).toEqual({
+      ok: false,
+      error: 'Add the piece to promote to, for example e8=Q.',
+    })
+    expect(parseTypedMove(PROMOTION, 'EXF8')).toEqual({
+      ok: false,
+      error: 'Add the piece to promote to, for example exf8=Q.',
+    })
+    expect(parseTypedMove(PROMOTION, 'd8')).toEqual({ ok: false, error: 'd8 is not a legal move here.' })
+  })
+
+  it('rejects text shaped like UCI with something wrong after it', () => {
+    expect(parseTypedMove(PROMOTION, 'e7e8k')).toEqual({ ok: false, error: 'e7e8k is not a legal move here.' })
+    expect(parseTypedMove(PROMOTION, 'e7e8qq')).toEqual({ ok: false, error: 'e7e8qq is not a legal move here.' })
+    expect(parseTypedMove(PROMOTION, 'E7E8Q')).toEqual({ ok: true, uci: 'e7e8q' })
+    expect(parseTypedMove(START, 'e2e4x')).toEqual({ ok: false, error: 'e2e4x is not a legal move here.' })
+    expect(parseTypedMove(START, 'e2e4q')).toEqual({ ok: false, error: 'e2e4q is not a legal move here.' })
+  })
+
+  it('tidies SAN', () => {
+    expect(normaliseSan('nf3')).toBe('Nf3')
+    expect(normaliseSan('NXE5+')).toBe('Nxe5+')
+    expect(normaliseSan('bxc3')).toBe('bxc3')
+    expect(normaliseSan('Bxc3')).toBe('Bxc3')
+    expect(normaliseSan('a8q')).toBe('a8=Q')
+    expect(normaliseSan('bxa1=n#')).toBe('bxa1=N#')
+    expect(normaliseSan('0-0-0+')).toBe('O-O-O+')
+    expect(normaliseSan('Nb8')).toBe('Nb8')
   })
 
   it('rejects illegal and empty input', () => {
@@ -181,5 +247,18 @@ describe('position facts', () => {
         'pawns a7, b7, c7, d7, e7, f7, g7 and h7.',
     )
     expect(describePieces('not a fen')).toBe('')
+  })
+
+  it('puts the arrows in words', () => {
+    expect(
+      describeArrows([
+        { uci: 'e2e4', tone: 'good', label: 'best move' },
+        { uci: 'g1h3', tone: 'bad' },
+        { uci: 'd2d4', tone: 'good' },
+        { uci: 'e7e8q', tone: 'neutral' },
+        { uci: 'nonsense', tone: 'good' },
+      ]),
+    ).toBe('Arrow: e2 to e4, best move. Arrow: g1 to h3, bad move. Arrow: d2 to d4, good move. Arrow: e7 to e8.')
+    expect(describeArrows([])).toBe('')
   })
 })

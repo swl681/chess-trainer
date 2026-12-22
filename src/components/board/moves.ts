@@ -102,7 +102,10 @@ function play(fen: string, uci: Uci): { chess: Chess; san: string } | null {
   const parsed = parseUci(uci)
   if (!chess || !parsed) return null
   try {
-    return { chess, san: chess.move(parsed).san }
+    const move = chess.move(parsed)
+    // chess.js lets a promotion letter pass on a move that does not promote.
+    if (move.promotion !== parsed.promotion) return null
+    return { chess, san: move.san }
   } catch {
     return null
   }
@@ -136,38 +139,63 @@ export function promotionPreviewFen(fen: string, from: string, to: string): stri
 /** What came of reading a typed move. */
 export type TypedMove = { ok: true; uci: Uci } | { ok: false; error: string }
 
+/** Four square characters in a row: the text is meant as UCI, whatever follows. */
+const UCI_SHAPE = /^[a-h][1-8][a-h][1-8]/i
+
+/**
+ * Tidies SAN typed in a hurry or on a phone keyboard: "nf3", "NF3", "o-o",
+ * "0-0-0", "a8q" and "a8=q" become "Nf3", "Nf3", "O-O", "O-O-O", "a8=Q" and
+ * "a8=Q". A leading lower-case "b" stays a pawn on the b-file ("bxc3"), and
+ * only an upper-case "B" is a bishop.
+ */
+export function normaliseSan(typed: string): string {
+  const castle = /^[o0]-[o0](-[o0])?([+#]?)$/i.exec(typed)
+  if (castle) return `${castle[1] ? 'O-O-O' : 'O-O'}${castle[2]}`
+  const first = typed.charAt(0)
+  const isPiece = 'NRQKnrqk'.includes(first) || first === 'B'
+  const san = isPiece ? first.toUpperCase() + typed.slice(1).toLowerCase() : typed.toLowerCase()
+  // A piece letter after a square on the last rank is the promotion piece.
+  return san.replace(/([a-h][18])=?([qrbn])([+#]?)$/, (_, square, piece, mark) => `${square}=${piece.toUpperCase()}${mark}`)
+}
+
 /**
  * Reads a move typed by the user, in SAN ("Nf3", "exd5", "O-O", "e8=Q") or in
- * UCI ("g1f3", "e7e8q"), and checks it against the position.
+ * UCI ("g1f3", "e7e8q"), and checks it against the position. SAN is first
+ * taken as typed and then tidied with {@link normaliseSan}.
  */
 export function parseTypedMove(fen: string, text: string): TypedMove {
   const typed = text.trim()
   if (!typed) return { ok: false, error: 'Type a move, for example Nf3 or g1f3.' }
-  const chess = load(fen)
-  if (!chess) return { ok: false, error: 'This position cannot be played.' }
+  if (!load(fen)) return { ok: false, error: 'This position cannot be played.' }
+  const illegal: TypedMove = { ok: false, error: `${typed} is not a legal move here.` }
 
-  const uci = parseUci(typed.toLowerCase())
-  if (uci) {
+  if (UCI_SHAPE.test(typed)) {
+    // Text of this shape can only be UCI, so anything left over is a mistake.
+    const uci = parseUci(typed.toLowerCase())
+    if (!uci) return illegal
     if (!uci.promotion && isPromotion(fen, uci.from, uci.to)) {
       return { ok: false, error: `Add the piece to promote to, for example ${uci.from}${uci.to}q.` }
     }
+    return fenAfter(fen, typed.toLowerCase()) ? { ok: true, uci: typed.toLowerCase() } : illegal
+  }
+
+  const tidy = normaliseSan(typed)
+  for (const san of new Set([typed, tidy])) {
+    const chess = new Chess(fen)
     try {
-      const move = chess.move(uci)
+      // Strict, so that chess.js does no guessing of its own.
+      const move = chess.move(san, { strict: true })
       return { ok: true, uci: toUci(move.from, move.to, move.promotion as PromotionPiece | undefined) }
     } catch {
-      // Something like "b1c3" can only be UCI, so there is nothing else to try.
-      return { ok: false, error: `${typed} is not a legal move here.` }
+      // Try the next spelling.
     }
   }
 
-  // Castling is often typed with zeros.
-  const san = typed.replace(/^0-0-0/, 'O-O-O').replace(/^0-0/, 'O-O')
-  try {
-    const move = chess.move(san)
-    return { ok: true, uci: toUci(move.from, move.to, move.promotion as PromotionPiece | undefined) }
-  } catch {
-    return { ok: false, error: `${typed} is not a legal move here.` }
-  }
+  // "e8" or "exf8" for a pawn that promotes there: say what is missing.
+  const bare = tidy.replace(/[+#]$/, '')
+  const promotes = new Chess(fen).moves({ verbose: true }).some((move) => move.promotion && move.san.replace(/=.*$/, '') === bare)
+  if (promotes) return { ok: false, error: `Add the piece to promote to, for example ${bare}=Q.` }
+  return illegal
 }
 
 /**
@@ -224,4 +252,20 @@ export function describePieces(fen: string): string {
     return `${capitalise(colorName(color))}: ${groups.join(', ')}.`
   })
   return sides.join(' ')
+}
+
+/**
+ * The arrows on the board in words, for screen readers, for example
+ * "Arrow: e2 to e4, best move." An arrow without a label of its own is
+ * called good or bad by its tone.
+ */
+export function describeArrows(arrows: readonly { uci: Uci; tone: 'good' | 'bad' | 'neutral'; label?: string }[]): string {
+  return arrows
+    .flatMap(({ uci, tone, label }) => {
+      const parsed = parseUci(uci)
+      if (!parsed) return []
+      const meaning = label ?? (tone === 'neutral' ? '' : `${tone} move`)
+      return [`Arrow: ${parsed.from} to ${parsed.to}${meaning ? `, ${meaning}` : ''}.`]
+    })
+    .join(' ')
 }

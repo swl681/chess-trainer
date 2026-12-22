@@ -2,7 +2,7 @@ import { Chessground } from 'chessground'
 import type { Api } from 'chessground/api'
 import type { Config } from 'chessground/config'
 import type { Key } from 'chessground/types'
-import { type FormEvent, type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { type FormEvent, type KeyboardEvent, type MouseEvent, useEffect, useId, useMemo, useRef, useState } from 'react'
 import 'chessground/assets/chessground.base.css'
 import 'chessground/assets/chessground.brown.css'
 import 'chessground/assets/chessground.cburnett.css'
@@ -11,6 +11,7 @@ import type { BoardColor, Uci } from '../../lib/training/types'
 import {
   PROMOTION_PIECES,
   type PromotionPiece,
+  describeArrows,
   describePieces,
   describePosition,
   fenAfter,
@@ -32,6 +33,11 @@ export interface BoardArrow {
   uci: Uci
   /** Green for good, red for bad, blue for neutral. */
   tone: 'good' | 'bad' | 'neutral'
+  /**
+   * What the arrow means, in a few words ("best move"), for the text read to
+   * screen readers. Without it a good or bad arrow is called just that.
+   */
+  label?: string
 }
 
 /** The props of {@link Board}. */
@@ -111,22 +117,34 @@ export function Board({
 }: BoardProps) {
   const host = useRef<HTMLDivElement>(null)
   const api = useRef<Api | null>(null)
-  const firstChoice = useRef<HTMLButtonElement>(null)
+  const picker = useRef<HTMLDivElement>(null)
+  const moveInput = useRef<HTMLInputElement>(null)
   const descriptionId = useId()
   const errorId = useId()
-  const [typed, setTyped] = useState('')
+  // The typed text belongs to one `fen` and is gone when the position changes.
+  const [typedFor, setTypedFor] = useState({ fen, text: '' })
+  const typed = typedFor.fen === fen ? typedFor.text : ''
+  const setTyped = (text: string) => setTypedFor({ fen, text })
 
   // Moves, the picker and the error belong to one position: a new `fen` or
   // `resetKey` makes them stale without an effect having to clear them.
   const key = `${resetKey ?? ''}|${fen}`
   const [stored, setLocal] = useState<Local>({ key })
   const local: Local = stored.key === key ? stored : { key }
-  const { pending, promotion, error } = local
+  const { pending, error } = local
+  // A board that stops taking moves drops a promotion that was not finished,
+  // for good: taking moves again later starts from the position.
+  if (!interactive && stored.promotion) setLocal({ ...stored, promotion: undefined })
+  const promotion = interactive ? local.promotion : undefined
 
   // Nothing to play when the game is over or the FEN cannot be read.
   const dests = useMemo(() => legalDests(fen), [fen])
   const canMove = interactive && !pending && !promotion && dests.size > 0
-  const shownFen = pending?.fen ?? (promotion ? promotionPreviewFen(fen, promotion.from, promotion.to) : fen)
+  // The position by the rules: what is described, and where check is looked for.
+  const shownFen = pending?.fen ?? fen
+  // The pieces as drawn. While the picker is open the pawn waits on its target
+  // square, which is no legal position, so only chessground is given this one.
+  const piecesFen = promotion ? promotionPreviewFen(fen, promotion.from, promotion.to) : shownFen
   const shownLastMove = pending?.uci ?? lastMove
   const shownLastMoveSan = pending ? (pending.san ?? undefined) : lastMoveSan
 
@@ -140,13 +158,18 @@ export function Board({
 
   /** Runs when chessground has moved a piece for the user. */
   function boardMoved(from: string, to: string) {
-    if (!canMove) return
+    if (!canMove) {
+      // Nothing changes here, so ask for the render that puts the piece back.
+      setLocal({ ...local })
+      return
+    }
     if (isPromotion(fen, from, to)) setLocal({ key, promotion: { from, to } })
     else commit(toUci(from, to))
   }
 
   // Chessground keeps the handler it was created with, so that one handler
   // looks up the newest `boardMoved` here.
+  const applied = useRef<{ instance: Api; config: Config; key: string } | null>(null)
   const moved = useRef(boardMoved)
   useEffect(() => {
     moved.current = boardMoved
@@ -158,7 +181,7 @@ export function Board({
   const config = useMemo<Config>(() => {
     const turn = sideToMove(shownFen)
     return {
-      fen: shownFen,
+      fen: piecesFen,
       orientation,
       turnColor: turn,
       check: inCheck(shownFen) ? turn : false,
@@ -175,7 +198,7 @@ export function Board({
         }),
       },
     }
-  }, [shownFen, orientation, shownLastMove, canMove, dests, arrowList])
+  }, [shownFen, piecesFen, orientation, shownLastMove, canMove, dests, arrowList])
 
   // One chessground instance for the life of the component. Under StrictMode
   // the first instance is destroyed and a second one takes over the element.
@@ -195,7 +218,14 @@ export function Board({
         free: false,
         showDests: true,
         rookCastle: false,
-        events: { after: (from, to) => moved.current(from, to) },
+        events: {
+          after: (from, to) => {
+            // Chessground has moved the piece itself and no longer matches what
+            // it was last told, so the next render must tell it again.
+            applied.current = null
+            moved.current(from, to)
+          },
+        },
       },
       premovable: { enabled: false },
       predroppable: { enabled: false },
@@ -205,7 +235,15 @@ export function Board({
       drawable: { enabled: false, visible: true },
     })
     api.current = instance
+    // Chessground remembers where the board is on the page and only forgets it
+    // on a scroll or a resize. The board also moves when something appears
+    // above it, so forget the place just before chessground reads a pointer.
+    const forgetPlace = () => instance.state.dom.bounds.clear()
+    element.addEventListener('touchstart', forgetPlace, { capture: true, passive: true })
+    element.addEventListener('mousedown', forgetPlace, { capture: true, passive: true })
     return () => {
+      element.removeEventListener('touchstart', forgetPlace, { capture: true })
+      element.removeEventListener('mousedown', forgetPlace, { capture: true })
       instance.destroy()
       if (api.current === instance) api.current = null
       element.replaceChildren()
@@ -213,26 +251,69 @@ export function Board({
   }, [])
 
   // Declared after the effect above, so the instance exists when this runs.
+  // It runs after every render and tells chessground only what is news to it.
   useEffect(() => {
-    api.current?.set(config)
-  }, [config])
+    const instance = api.current
+    if (!instance) return
+    // Nothing is known to be applied after a move made on the board, or to a new instance.
+    const known = applied.current?.instance === instance
+    const sameKey = known && applied.current?.key === key
+    const sameConfig = known && applied.current?.config === config
+    // A new position starts clean: no square selected, no drag under way.
+    if (known && !sameKey) instance.cancelMove()
+    // A move made on the board must be answered even when the parent's answer
+    // leaves this configuration the same as before the move, as it does when
+    // `onMove` changes `resetKey` straight away.
+    if (!sameKey || !sameConfig) instance.set(config)
+    applied.current = { instance, config, key }
+  })
 
+  // The picker is a modal dialog: it takes the focus, and gives it back.
+  const pickerOpen = promotion !== undefined
+  const closedByKeyboard = useRef(false)
   useEffect(() => {
-    if (promotion) firstChoice.current?.focus()
-  }, [promotion])
+    if (!pickerOpen) return
+    const before = document.activeElement
+    closedByKeyboard.current = false
+    picker.current?.querySelector('button')?.focus()
+    return () => giveFocusBack(before)
+  }, [pickerOpen])
 
-  function choosePromotion(piece: PromotionPiece) {
-    if (promotion) commit(toUci(promotion.from, promotion.to, piece))
+  /** Runs when the picker has closed: the focus goes back to where it was. */
+  function giveFocusBack(before: Element | null) {
+    // Leave the focus alone when it has already gone somewhere else.
+    if (document.activeElement && document.activeElement !== document.body) return
+    if (before instanceof HTMLElement && before !== document.body && before.isConnected) before.focus()
+    // A phone would open its keyboard for the input, so only a keyboard user is sent there.
+    else if (closedByKeyboard.current && moveInput.current) moveInput.current.focus()
+    else host.current?.focus()
   }
 
-  function cancelPromotion() {
+  function choosePromotion(piece: PromotionPiece, event: MouseEvent) {
+    if (!interactive || !promotion) return
+    // A click without a pointer comes from Enter or Space.
+    closedByKeyboard.current = event.detail === 0
+    commit(toUci(promotion.from, promotion.to, piece))
+  }
+
+  function cancelPromotion(byKeyboard: boolean) {
+    closedByKeyboard.current = byKeyboard
     setLocal({ key })
   }
 
   function pickerKeyDown(event: KeyboardEvent) {
-    if (event.key !== 'Escape') return
-    event.stopPropagation()
-    cancelPromotion()
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      cancelPromotion(true)
+      return
+    }
+    if (event.key !== 'Tab') return
+    // Tab goes round inside the picker while it is open.
+    const buttons = Array.from(picker.current?.querySelectorAll('button') ?? [])
+    const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+    const next = (index + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length
+    event.preventDefault()
+    buttons[index === -1 ? 0 : next]?.focus()
   }
 
   function submitTyped(event: FormEvent) {
@@ -254,24 +335,27 @@ export function Board({
         <div
           ref={host}
           className="board-squares cg-wrap"
+          tabIndex={-1}
           role="img"
           aria-label={label}
           aria-describedby={descriptionId}
         />
         {promotion && (
-          <div className="board-promotion" role="group" aria-label="Promote pawn to" onKeyDown={pickerKeyDown}>
-            {PROMOTION_PIECES.map((piece, index) => (
-              <button
-                key={piece}
-                ref={index === 0 ? firstChoice : undefined}
-                type="button"
-                onClick={() => choosePromotion(piece)}
-              >
+          <div
+            ref={picker}
+            className="board-promotion"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Promote pawn to"
+            onKeyDown={pickerKeyDown}
+          >
+            {PROMOTION_PIECES.map((piece) => (
+              <button key={piece} type="button" onClick={(event) => choosePromotion(piece, event)}>
                 <span aria-hidden="true">{PROMOTION_GLYPHS[piece]} </span>
                 {capitalise(pieceName(piece))}
               </button>
             ))}
-            <button type="button" className="secondary" onClick={cancelPromotion}>
+            <button type="button" className="secondary" onClick={(event) => cancelPromotion(event.detail === 0)}>
               Cancel
             </button>
           </div>
@@ -280,12 +364,14 @@ export function Board({
       <div id={descriptionId} className="board-hidden">
         <p aria-live="polite">{describePosition(shownFen, shownLastMove, shownLastMoveSan)}</p>
         <p>{describePieces(shownFen)}</p>
+        {arrows && arrows.length > 0 && <p>{describeArrows(arrows)}</p>}
       </div>
       {interactive && (
         <form className="board-move-form" onSubmit={submitTyped} noValidate>
           <label>
             Your move
             <input
+              ref={moveInput}
               type="text"
               value={typed}
               onChange={(event) => setTyped(event.target.value)}

@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import type { Api } from 'chessground/api'
 import type { Config } from 'chessground/config'
-import { StrictMode } from 'react'
+import { StrictMode, useState } from 'react'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { Board } from './Board'
 
@@ -178,7 +178,7 @@ it('asks for the promotion piece before reporting the move', () => {
   render(<Board fen={PROMOTION} orientation="white" interactive onMove={onMove} />)
   pointerMove('e7', 'f8')
 
-  const picker = within(screen.getByRole('group', { name: 'Promote pawn to' }))
+  const picker = within(screen.getByRole('dialog', { name: 'Promote pawn to' }))
   expect(picker.getAllByRole('button').map((button) => button.textContent)).toEqual([
     '♛ Queen',
     '♜ Rook',
@@ -196,7 +196,7 @@ it('asks for the promotion piece before reporting the move', () => {
   fireEvent.click(picker.getByRole('button', { name: 'Knight' }))
   expect(onMove).toHaveBeenCalledExactlyOnceWith('e7f8n')
   expect(pieceOn('f8')).toBe('white knight')
-  expect(screen.queryByRole('group', { name: 'Promote pawn to' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('dialog', { name: 'Promote pawn to' })).not.toBeInTheDocument()
   expect(screen.getByRole('img')).toHaveAccessibleDescription(/^Last move: exf8=N\. The game is drawn\. /)
 })
 
@@ -204,13 +204,13 @@ it.each(['the Cancel button', 'the Escape key'])('returns the pawn when the prom
   const onMove = vi.fn()
   render(<Board fen={PROMOTION} orientation="white" interactive onMove={onMove} />)
   pointerMove('e7', 'e8')
-  const picker = screen.getByRole('group', { name: 'Promote pawn to' })
+  const picker = screen.getByRole('dialog', { name: 'Promote pawn to' })
   expect(pieceOn('e8')).toBe('white pawn')
 
   if (how === 'the Cancel button') fireEvent.click(within(picker).getByRole('button', { name: 'Cancel' }))
   else fireEvent.keyDown(within(picker).getByRole('button', { name: 'Queen' }), { key: 'Escape' })
 
-  expect(screen.queryByRole('group', { name: 'Promote pawn to' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('dialog', { name: 'Promote pawn to' })).not.toBeInTheDocument()
   expect(onMove).not.toHaveBeenCalled()
   expect(pieceOn('e7')).toBe('white pawn')
   expect(pieceOn('e8')).toBeUndefined()
@@ -218,7 +218,7 @@ it.each(['the Cancel button', 'the Escape key'])('returns the pawn when the prom
 
   // The pawn can try again.
   pointerMove('e7', 'e8')
-  fireEvent.click(within(screen.getByRole('group', { name: 'Promote pawn to' })).getByRole('button', { name: 'Queen' }))
+  fireEvent.click(within(screen.getByRole('dialog', { name: 'Promote pawn to' })).getByRole('button', { name: 'Queen' }))
   expect(onMove).toHaveBeenCalledExactlyOnceWith('e7e8q')
 })
 
@@ -244,7 +244,7 @@ it('plays a typed promotion without the picker', () => {
   typeMove('e8=R')
 
   expect(onMove).toHaveBeenCalledExactlyOnceWith('e7e8r')
-  expect(screen.queryByRole('group', { name: 'Promote pawn to' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('dialog', { name: 'Promote pawn to' })).not.toBeInTheDocument()
   expect(pieceOn('e8')).toBe('white rook')
 })
 
@@ -369,4 +369,191 @@ it('survives the double mount of StrictMode with one live instance', () => {
   unmount()
   expect(boards[1].api.destroy).toHaveBeenCalledTimes(1)
   expect(removed.mock.calls).toHaveLength(added.mock.calls.length)
+})
+
+it('goes back to the position when the parent changes resetKey inside onMove', () => {
+  const onMove = vi.fn()
+  function TryAgain() {
+    const [resetKey, setResetKey] = useState(0)
+    return (
+      <Board
+        fen={START}
+        orientation="white"
+        interactive
+        resetKey={resetKey}
+        onMove={(uci) => {
+          onMove(uci)
+          setResetKey((count) => count + 1)
+        }}
+      />
+    )
+  }
+  render(<TryAgain />)
+  pointerMove('e2', 'e4')
+
+  expect(onMove).toHaveBeenCalledExactlyOnceWith('e2e4')
+  expect(pieceOn('e2')).toBe('white pawn')
+  expect(pieceOn('e4')).toBeUndefined()
+  // Chessground is told the legal moves again, so the next move works.
+  expect(board().api.state.movable.color).toBe('white')
+  expect(board().api.state.turnColor).toBe('white')
+  expect(board().api.state.movable.dests?.get('e2')?.toSorted()).toEqual(['e3', 'e4'])
+  pointerMove('d2', 'd4')
+  expect(onMove.mock.calls).toEqual([['e2e4'], ['d2d4']])
+  expect(pieceOn('d2')).toBe('white pawn')
+  expect(board().api.state.movable.dests?.size).toBe(10)
+})
+
+it('forgets where the board was on the page before chessground reads a pointer', () => {
+  const { unmount } = render(<Board fen={START} orientation="white" interactive />)
+  const { api, element } = board()
+  const clear = vi.spyOn(api.state.dom.bounds, 'clear')
+
+  fireEvent.mouseDown(element.querySelector('cg-board')!)
+  expect(clear).toHaveBeenCalledTimes(1)
+  fireEvent.touchStart(element.querySelector('cg-board')!)
+  expect(clear).toHaveBeenCalledTimes(2)
+
+  unmount()
+  fireEvent.mouseDown(element)
+  fireEvent.touchStart(element)
+  expect(clear).toHaveBeenCalledTimes(2)
+})
+
+it('describes the real position and keeps the check highlight while the picker is open', () => {
+  // The queen on f8 gives check, and the pawn can take it and promote.
+  const fen = '5q2/4P3/8/8/8/k7/8/5K2 w - - 0 1'
+  render(<Board fen={fen} orientation="white" interactive />)
+  expect(board().api.state.check).toBe('f1')
+  pointerMove('e7', 'f8')
+
+  expect(screen.getByRole('dialog', { name: 'Promote pawn to' })).toBeInTheDocument()
+  expect(pieceOn('f8')).toBe('white pawn')
+  expect(board().api.state.check).toBe('f1')
+  expect(screen.getByRole('img', { hidden: true })).toHaveAccessibleDescription(
+    'White is in check and to move. White: king f1, pawn e7. Black: king a3, queen f8.',
+  )
+})
+
+it('keeps the keyboard inside the promotion picker and gives the focus back', () => {
+  render(<Board fen={PROMOTION} orientation="white" interactive />)
+  const input = screen.getByLabelText('Your move')
+  input.focus()
+  pointerMove('e7', 'e8')
+
+  const dialog = screen.getByRole('dialog', { name: 'Promote pawn to' })
+  expect(dialog).toHaveAttribute('aria-modal', 'true')
+  const queen = within(dialog).getByRole('button', { name: 'Queen' })
+  const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
+  expect(queen).toHaveFocus()
+
+  // Tab goes round and never leaves the picker.
+  cancel.focus()
+  expect(fireEvent.keyDown(cancel, { key: 'Tab' })).toBe(false)
+  expect(queen).toHaveFocus()
+  expect(fireEvent.keyDown(queen, { key: 'Tab', shiftKey: true })).toBe(false)
+  expect(cancel).toHaveFocus()
+  expect(fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })).toBe(false)
+  expect(within(dialog).getByRole('button', { name: 'Knight' })).toHaveFocus()
+
+  fireEvent.keyDown(cancel, { key: 'Escape' })
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(input).toHaveFocus()
+})
+
+it('sends the focus to the move input after a choice by keyboard and to the board after one by pointer', () => {
+  const { rerender } = render(<Board fen={PROMOTION} orientation="white" interactive resetKey={0} />)
+  pointerMove('e7', 'e8')
+  // A click that comes from Enter or Space has no click count.
+  fireEvent.click(screen.getByRole('button', { name: 'Queen' }), { detail: 0 })
+  expect(screen.getByLabelText('Your move')).toHaveFocus()
+
+  screen.getByLabelText<HTMLInputElement>('Your move').blur()
+  rerender(<Board fen={PROMOTION} orientation="white" interactive resetKey={1} />)
+  pointerMove('e7', 'e8')
+  fireEvent.click(screen.getByRole('button', { name: 'Rook' }), { detail: 1 })
+  expect(screen.getByRole('img')).toHaveFocus()
+  expect(document.activeElement).not.toBe(document.body)
+})
+
+it('closes the promotion picker when the board stops taking moves', () => {
+  const onMove = vi.fn()
+  const { rerender } = render(<Board fen={PROMOTION} orientation="white" interactive onMove={onMove} />)
+  pointerMove('e7', 'e8')
+  expect(screen.getByRole('dialog')).toBeInTheDocument()
+
+  rerender(<Board fen={PROMOTION} orientation="white" onMove={onMove} />)
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(pieceOn('e7')).toBe('white pawn')
+  expect(pieceOn('e8')).toBeUndefined()
+  expect(onMove).not.toHaveBeenCalled()
+
+  // Taking moves again starts from the position, not from the old picker.
+  rerender(<Board fen={PROMOTION} orientation="white" interactive onMove={onMove} />)
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(board().api.state.movable.color).toBe('white')
+})
+
+it('clears the typed text when the position changes', () => {
+  const { rerender } = render(<Board fen={START} orientation="white" interactive resetKey={0} />)
+  fireEvent.change(screen.getByLabelText('Your move'), { target: { value: 'Nf' } })
+
+  // A reset of the same position keeps what was typed.
+  rerender(<Board fen={START} orientation="white" interactive resetKey={1} />)
+  expect(screen.getByLabelText('Your move')).toHaveValue('Nf')
+  rerender(<Board fen={AFTER_E4} orientation="white" interactive resetKey={1} />)
+  expect(screen.getByLabelText('Your move')).toHaveValue('')
+})
+
+it('plays moves typed the way a phone keyboard gives them', () => {
+  const onMove = vi.fn()
+  render(<Board fen={PROMOTION} orientation="white" interactive onMove={onMove} />)
+  typeMove('e8')
+  expect(screen.getByRole('alert')).toHaveTextContent('Add the piece to promote to, for example e8=Q.')
+  typeMove('e7e8k')
+  expect(screen.getByRole('alert')).toHaveTextContent('e7e8k is not a legal move here.')
+  expect(onMove).not.toHaveBeenCalled()
+  typeMove('e8q')
+  expect(onMove).toHaveBeenCalledExactlyOnceWith('e7e8q')
+})
+
+it('drops the selected square when the position changes', () => {
+  const { rerender } = render(<Board fen={START} orientation="white" interactive resetKey={0} />)
+  act(() => board().api.selectSquare('g1'))
+  expect(board().api.state.selected).toBe('g1')
+
+  // The same position drawn again keeps the selection.
+  rerender(<Board fen={START} orientation="white" interactive resetKey={0} label="Again" />)
+  expect(board().api.state.selected).toBe('g1')
+
+  rerender(<Board fen={AFTER_E4} orientation="white" interactive resetKey={0} />)
+  expect(board().api.state.selected).toBeUndefined()
+
+  act(() => board().api.selectSquare('g8'))
+  rerender(<Board fen={AFTER_E4} orientation="white" interactive resetKey={1} />)
+  expect(board().api.state.selected).toBeUndefined()
+})
+
+it('puts the arrows in the description', () => {
+  const { rerender } = render(
+    <Board
+      fen={START}
+      orientation="white"
+      arrows={[
+        { uci: 'e2e4', tone: 'good', label: 'best move' },
+        { uci: 'g1h3', tone: 'bad' },
+      ]}
+    />,
+  )
+  expect(screen.getByRole('img')).toHaveAccessibleDescription(
+    /pawns a7, b7, c7, d7, e7, f7, g7 and h7\. Arrow: e2 to e4, best move\. Arrow: g1 to h3, bad move\.$/,
+  )
+  // The label is not part of what chessground draws.
+  expect(board().api.state.drawable.autoShapes).toEqual([
+    { orig: 'e2', dest: 'e4', brush: 'green' },
+    { orig: 'g1', dest: 'h3', brush: 'red' },
+  ])
+
+  rerender(<Board fen={START} orientation="white" />)
+  expect(screen.getByRole('img')).toHaveAccessibleDescription(/and h7\.$/)
 })

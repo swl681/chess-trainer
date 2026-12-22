@@ -51,6 +51,11 @@
   padding: 0 0 2px 2px;
 }
 
+/* Focused only by the app, when the promotion picker gives the focus back. */
+.board-squares:focus {
+  outline: none;
+}
+
 /* A board that takes no moves lets touches through, so the page still scrolls. */
 .board-fixed cg-board {
   pointer-events: none;
