@@ -353,10 +353,70 @@ describe('findBetterMoveDrills, which mistakes are worth a drill', () => {
     return plies(findBetterMoveDrills(game, mistakes)).includes(19)
   }
 
-  it('builds a drill for a blunder with or without a label', () => {
-    expect(white({ labels: [] })).toBe(true)
+  /** White misses 2. Qh5+, a check that takes nothing. Flagged: 2. a3 (ply 2). */
+  const whiteCheck = (change: Partial<LabelledMistake> = {}) => {
+    const fixture = drillFixture('wcheck01', 'e4 f5 a3 a6 a4', 'white', { 2: { cp: 300, best: 'd1h5' } })
+    const { game, mistakes } = withMistake(fixture, 2, { labels: [], ...change })
+    return plies(findBetterMoveDrills(game, mistakes)).includes(2)
+  }
+  /** The same with colours turned round: Black misses 2... Qh4+. Flagged: 2... a6 (ply 3). */
+  const blackCheck = (change: Partial<LabelledMistake> = {}) => {
+    const fixture = drillFixture('bcheck01', 'f4 e5 a3 a6 a4', 'black', { 3: { cp: -300, best: 'd8h4' } })
+    const { game, mistakes } = withMistake(fixture, 3, { labels: [], ...change })
+    return plies(findBetterMoveDrills(game, mistakes)).includes(3)
+  }
+
+  it('builds a drill for a blunder with a label, whatever the best move', () => {
+    // Castling long is neither a capture nor a check.
+    expect(white({})).toBe(true)
+    expect(white({ labels: ['missed-pin'] })).toBe(true)
+    expect(black({})).toBe(true)
+  })
+
+  it('builds a drill for a blunder without a label only when the best move takes or gives check', () => {
+    // Quiet best moves: castling long for White, a knight to f6 for Black.
+    expect(white({ labels: [] })).toBe(false)
+    expect(plies(findBetterMoveDrills(legals().game, legals().mistakes))).toEqual([9])
+    // A capture: the knight takes on g3, the bishop on e6.
     expect(black({ labels: [] })).toBe(true)
-    expect(plies(findBetterMoveDrills(legals().game, legals().mistakes))).toEqual([7, 9])
+    expect(white({ labels: [], bestMove: 'c4e6' })).toBe(true)
+    // A check that takes nothing, and the same positions with a quiet best move.
+    expect(whiteCheck()).toBe(true)
+    expect(blackCheck()).toBe(true)
+    expect(whiteCheck({ bestMove: 'g1f3' })).toBe(false)
+    expect(blackCheck({ bestMove: 'g8f6' })).toBe(false)
+    expect(whiteCheck({ bestMove: 'g1f3', labels: ['missed-fork'] })).toBe(true)
+  })
+
+  it('builds no drill in a position that was already lost, unless a piece or the king was given away', () => {
+    // 376 centipawns down are just over a winning chance of 0.2 and 377 just under.
+    expect(winChance({ cp: -376 }, 'w', 'w')).toBeGreaterThan(0.2)
+    expect(winChance({ cp: -377 }, 'w', 'w')).toBeLessThan(0.2)
+    const lostWhite = { evalBefore: { cp: -377 }, evalAfter: { cp: -900 } }
+    const lostBlack = { evalBefore: { cp: 377 }, evalAfter: { cp: 900 } }
+    expect(white({ ...lostWhite, labels: ['missed-pin'] })).toBe(false)
+    expect(white({ evalBefore: { cp: -376 }, evalAfter: { cp: -900 }, labels: ['missed-pin'] })).toBe(true)
+    expect(white({ ...lostWhite, evalBefore: { mate: -5 }, labels: ['missed-threat'] })).toBe(false)
+    expect(black({ ...lostBlack, labels: ['missed-capture'] })).toBe(false)
+    expect(black({ evalBefore: { cp: 376 }, evalAfter: { cp: 900 }, labels: ['missed-capture'] })).toBe(true)
+    expect(blackCheck({ ...lostBlack })).toBe(false)
+    // The same numbers with the sign turned round are a won position.
+    expect(white({ evalBefore: { cp: 377 }, evalAfter: { cp: 0 }, labels: ['missed-pin'] })).toBe(true)
+    expect(black({ evalBefore: { cp: -377 }, evalAfter: { cp: 0 }, labels: ['missed-capture'] })).toBe(true)
+    // Dropping a piece or walking into mate is a drill even then.
+    expect(white({ ...lostWhite, labels: ['hung-piece'] })).toBe(true)
+    expect(white({ ...lostWhite, evalAfter: { mate: -1 }, labels: ['allowed-mate'] })).toBe(true)
+    expect(black({ ...lostBlack, labels: ['hung-piece'] })).toBe(true)
+    expect(black({ ...lostBlack, evalAfter: { mate: 1 }, labels: ['missed-threat', 'allowed-mate'] })).toBe(true)
+  })
+
+  it('builds a drill for a free capture that was missed in a position that stayed won', () => {
+    expect(white({ evalAfter: { cp: 500 }, labels: ['hung-piece'] })).toBe(false)
+    expect(white({ evalAfter: { cp: 500 }, labels: ['missed-capture'] })).toBe(true)
+    expect(white({ evalAfter: { cp: 500 }, labels: ['missed-fork', 'missed-capture'] })).toBe(true)
+    expect(black({ evalAfter: { cp: -500 }, labels: ['missed-threat'] })).toBe(false)
+    expect(black({ evalAfter: { cp: -500 }, labels: ['missed-capture'] })).toBe(true)
+    expect(black({ evalBefore: { mate: -6 }, evalAfter: { cp: -900 }, labels: ['missed-mate', 'missed-capture'] })).toBe(true)
   })
 
   it('builds a drill for a mistake only when it has a label', () => {
@@ -386,21 +446,32 @@ describe('findBetterMoveDrills, which mistakes are worth a drill', () => {
     expect(black({ evalAfter: { cp: 299 } })).toBe(true)
   })
 
-  it('still builds a drill for a missed mate in one or two in a won position', () => {
+  it('still builds a drill for a missed mate in one, or in two starting with a check, in a won position', () => {
     for (const evalAfter of [{ cp: 900 }, { mate: 7 }]) {
+      // A mate in one is always asked for. The best moves here are quiet.
       expect(white({ evalBefore: { mate: 1 }, evalAfter })).toBe(true)
-      expect(white({ evalBefore: { mate: 2 }, evalAfter })).toBe(true)
-      expect(white({ evalBefore: { mate: 3 }, evalAfter })).toBe(false)
+      expect(whiteCheck({ evalBefore: { mate: 1 }, evalAfter, bestMove: 'g1f3' })).toBe(false)
+      expect(whiteCheck({ evalBefore: { mate: 1 }, evalAfter, bestMove: 'g1f3', labels: ['missed-mate'] })).toBe(true)
+      // A mate in two only when it starts with a check.
+      expect(white({ evalBefore: { mate: 2 }, evalAfter })).toBe(false)
+      expect(white({ evalBefore: { mate: 2 }, evalAfter, bestMove: 'e2e6' })).toBe(true)
+      expect(whiteCheck({ evalBefore: { mate: 2 }, evalAfter, labels: ['missed-mate'] })).toBe(true)
+      expect(whiteCheck({ evalBefore: { mate: 2 }, evalAfter, labels: ['missed-mate'], bestMove: 'g1f3' })).toBe(false)
+      // A longer mate never, check or not.
+      expect(whiteCheck({ evalBefore: { mate: 3 }, evalAfter, labels: ['missed-mate'] })).toBe(false)
       expect(white({ evalBefore: { mate: 6 }, evalAfter })).toBe(false)
       // A mate for the other side before the move is no mate the user missed.
-      expect(white({ evalBefore: { mate: -2 }, evalAfter })).toBe(false)
+      expect(whiteCheck({ evalBefore: { mate: -2 }, evalAfter, labels: ['missed-mate'] })).toBe(false)
       expect(white({ evalBefore: { mate: 0 }, evalAfter })).toBe(false)
     }
     for (const evalAfter of [{ cp: -900 }, { mate: -7 }]) {
       expect(black({ evalBefore: { mate: -1 }, evalAfter })).toBe(true)
-      expect(black({ evalBefore: { mate: -2 }, evalAfter })).toBe(true)
-      expect(black({ evalBefore: { mate: -3 }, evalAfter })).toBe(false)
-      expect(black({ evalBefore: { mate: 2 }, evalAfter })).toBe(false)
+      // The knight takes on g3 without check.
+      expect(black({ evalBefore: { mate: -2 }, evalAfter })).toBe(false)
+      expect(blackCheck({ evalBefore: { mate: -2 }, evalAfter, labels: ['missed-mate'] })).toBe(true)
+      expect(blackCheck({ evalBefore: { mate: -2 }, evalAfter, labels: ['missed-mate'], bestMove: 'g8f6' })).toBe(false)
+      expect(blackCheck({ evalBefore: { mate: -3 }, evalAfter, labels: ['missed-mate'] })).toBe(false)
+      expect(blackCheck({ evalBefore: { mate: 2 }, evalAfter, labels: ['missed-mate'] })).toBe(false)
     }
     // A long mate missed is still a drill when the win is gone with it.
     expect(white({ evalBefore: { mate: 6 }, evalAfter: { cp: 100 } })).toBe(true)
@@ -428,7 +499,8 @@ describe('findBetterMoveDrills, which mistakes are worth a drill', () => {
   })
 
   it('keeps a drill with another answer, and counts the distance from the drill that was kept', () => {
-    const other = withMistake(neverTakes(), 6, { bestMove: 'g1f3' })
+    // At ply 6 the bishop can also give check on b5.
+    const other = withMistake(neverTakes(), 6, { bestMove: 'f1b5' })
     expect(plies(findBetterMoveDrills(other.game, other.mistakes))).toEqual([2, 6, 12])
     // Without the first mistake the second one is the drill, and ply 12 is within 8 plies of it.
     const fixture = neverTakes()
@@ -437,6 +509,31 @@ describe('findBetterMoveDrills, which mistakes are worth a drill', () => {
     // A mistake that gives no drill of its own (here an unlabelled mistake) hides nothing.
     const quiet = withMistake(neverTakes(), 2, { severity: 'mistake', labels: [] })
     expect(plies(findBetterMoveDrills(quiet.game, quiet.mistakes))).toEqual([4])
+  })
+})
+
+describe('findBetterMoveDrills, the same answer from another square', () => {
+  /**
+   * Either knight can go to c3: the one from b1 at ply 4 and at ply 6, and
+   * the one from e2 at ply 6. Flagged for White: plies 4 and 6.
+   */
+  const twoKnights = (later: string) => {
+    const fixture = drillFixture('same0001', 'e4 d5 Ne2 a6 a3 b6 h3 c6 g3', 'white', {
+      4: { cp: 300, best: 'b1c3' },
+      6: { cp: 300, best: later },
+    })
+    const labelled = withMistake(withMistake(fixture, 4, { labels: ['missed-fork'] }), 6, { labels: ['missed-fork'] })
+    return plies(findBetterMoveDrills(labelled.game, labelled.mistakes))
+  }
+
+  it('counts the same kind of piece to the same square as the same answer', () => {
+    expect(twoKnights('b1c3')).toEqual([4])
+    expect(twoKnights('e2c3')).toEqual([4])
+  })
+
+  it('keeps a drill for another piece to that square, or the same piece to another square', () => {
+    expect(twoKnights('c2c3')).toEqual([4, 6])
+    expect(twoKnights('e2f4')).toEqual([4, 6])
   })
 })
 

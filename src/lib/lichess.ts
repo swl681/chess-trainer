@@ -95,7 +95,7 @@ export async function* fetchLichessGames(
   }
 
   if (response.status === 404) {
-    throw new LichessError('not-found', `Lichess has no user named "${username}".`)
+    throw new LichessError('not-found', `Lichess did not find games for ${username}. Check the spelling of the username.`)
   }
   if (response.status === 429) {
     throw new LichessError('rate-limited', 'Lichess is limiting requests. Wait a minute and try again.')

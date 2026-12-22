@@ -100,6 +100,8 @@ export function TrainView({
   const [reload, setReload] = useState(0)
   const [failure, setFailure] = useState<string | null>(null)
   const answers = useRef<SessionAnswer[]>([])
+  /** The saving of answers, one after the other. Never rejects. */
+  const saving = useRef<Promise<void>>(Promise.resolve())
   const heading = useRef<HTMLHeadingElement>(null)
 
   // One engine for the session, started by the first move that needs it.
@@ -136,8 +138,9 @@ export function TrainView({
     if (inSession || !active) return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    store
-      .listCards()
+    // The last answer of a session may still be on its way into storage.
+    saving.current
+      .then(() => store.listCards())
       .then((cards) => {
         if (cancelled) return
         const at = Date.now()
@@ -163,6 +166,7 @@ export function TrainView({
     setFailure(null)
     setPhase({ kind: 'loading' })
     try {
+      await saving.current
       const now = Date.now()
       const items = await planSession(await store.listDueCards(now), now, createDrillLoader(store))
       answers.current = []
@@ -195,8 +199,8 @@ export function TrainView({
   /** Saves the card at once, so that closing the page loses nothing. */
   function answered(item: SessionItem, correct: boolean) {
     answers.current.push({ kind: item.drill.kind, correct })
-    store
-      .getCard(item.card.id)
+    saving.current = saving.current
+      .then(() => store.getCard(item.card.id))
       // A card that was deleted meanwhile, because its drill no longer exists, stays deleted.
       .then((stored) => (stored ? store.putCards([review(item.card, correct, Date.now())]) : undefined))
       .catch(() => {

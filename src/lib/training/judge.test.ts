@@ -144,23 +144,58 @@ describe('judgeFindBetterMove', () => {
     expect((await judge(white, 'd2e3', { cp: 1000 }, { mate: 1 })).correct).toBe(true)
   })
 
-  it('rejects a move that gives up a short forced mate, whatever the winning chance', async () => {
+  // The same positions with a best move that gives check: the queen takes on e6, the queen goes to h4.
+  const whiteCheck: FindBetterMoveDrill = { ...white, bestUci: 'e2e6' }
+  const blackCheck: FindBetterMoveDrill = {
+    kind: 'find-better-move',
+    id: 'find-better-move:bcheck01:3',
+    gameId: 'bcheck01',
+    ply: 3,
+    orientation: 'black',
+    labels: ['missed-mate'],
+    fen: 'rnbqkbnr/pppp1ppp/8/4p3/5P2/P7/1PPPP1PP/RNBQKBNR b KQkq - 0 2',
+    playedUci: 'a7a6',
+    playedSan: 'a6',
+    bestUci: 'd8h4',
+  }
+
+  it('rejects a move that gives up a mate in two that starts with a check, whatever the winning chance', async () => {
+    for (const drill of [whiteCheck, blackCheck]) expect(validateDrill(drill)).toBeNull()
     const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
       judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
     // One more move to mate after the best move: a mate in two from the drill's position.
-    expect(await judge(black, 'd7d6', { mate: -1 }, { cp: -900 })).toEqual({
+    expect(await judge(blackCheck, 'd7d6', { mate: -1 }, { cp: -900 })).toEqual({
       correct: false,
-      message: 'That lets the mate slip. The best move was g6.',
-      showUci: 'g7g6',
+      message: 'That lets the mate slip. The best move was Qh4+.',
+      showUci: 'd8h4',
     })
-    expect(await judge(white, 'd2e3', { mate: 1 }, { cp: 900 })).toEqual({
+    expect(await judge(whiteCheck, 'd2e3', { mate: 1 }, { cp: 900 })).toEqual({
       correct: false,
-      message: 'That lets the mate slip. The best move was O-O-O.',
-      showUci: 'e1c1',
+      message: 'That lets the mate slip. The best move was Qxe6+.',
+      showUci: 'e2e6',
     })
     // A slower mate is still a mate.
-    expect((await judge(black, 'd7d6', { mate: -1 }, { mate: -6 })).correct).toBe(true)
-    expect((await judge(white, 'd2e3', { mate: 1 }, { mate: 6 })).correct).toBe(true)
+    expect((await judge(blackCheck, 'd7d6', { mate: -1 }, { mate: -6 })).correct).toBe(true)
+    expect((await judge(whiteCheck, 'd2e3', { mate: 1 }, { mate: 6 })).correct).toBe(true)
+    // A mate in three is too long, also when it starts with a check.
+    expect((await judge(blackCheck, 'd7d6', { mate: -2 }, { cp: -900 })).correct).toBe(true)
+    expect((await judge(whiteCheck, 'd2e3', { mate: 2 }, { cp: 900 })).correct).toBe(true)
+  })
+
+  it('accepts another crushing move next to a mate in two that starts quietly', async () => {
+    const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
+      judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
+    // Castling long and g6 give no check. No drill is built for such a mate, and no move is refused for it.
+    expect(await judge(white, 'd2e3', { mate: 1 }, { cp: 900 })).toEqual({
+      correct: true,
+      message: "Good, that also works. The engine's choice was O-O-O.",
+    })
+    expect(await judge(black, 'd7d6', { mate: -1 }, { cp: -900 })).toEqual({
+      correct: true,
+      message: "Good, that also works. The engine's choice was g6.",
+    })
+    expect((await judge(white, 'd2e3', { mate: 1 }, { cp: 200 })).message).toBe('Not quite. The best move was O-O-O.')
+    expect((await judge(black, 'd7d6', { mate: -1 }, { cp: -200 })).message).toBe('Not quite. The best move was g6.')
   })
 
   it('accepts another crushing move next to a longer forced mate', async () => {

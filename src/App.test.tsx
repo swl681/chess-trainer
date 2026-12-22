@@ -63,7 +63,7 @@ it('shows a message for an unknown user', async () => {
   render(<App />)
   await importAs('NoSuchUser')
 
-  expect(await screen.findByRole('alert')).toHaveTextContent('Lichess has no user named "NoSuchUser".')
+  expect(await screen.findByRole('alert')).toHaveTextContent('Lichess did not find games for NoSuchUser. Check the spelling of the username.')
 })
 
 it('asks for a username before importing', async () => {

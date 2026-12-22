@@ -261,7 +261,7 @@ describe('syncCards', () => {
     const results = await Promise.all([first, second])
 
     expect(most).toBe(1)
-    expect(results.map((result) => result.created)).toEqual([14, 0])
+    expect(results.map((result) => result.created)).toEqual([13, 0])
     const cards = await store.listCards()
     expect(cards.map((card) => card.id)).toEqual(drillIds(scandinavian(), scotch(), scholars(), legals()))
     expect(cards.every((card) => card.createdAt === 1000)).toBe(true)

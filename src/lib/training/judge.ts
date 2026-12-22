@@ -65,10 +65,11 @@ async function evaluateAfter(move: Move, engine: Engine, depth: number, signal?:
  * 6. With an engine, the position after the attempt and the position after
  *    the best move are searched to `depth` (10), the attempt first. The
  *    attempt is wrong when it gives the opponent a forced mate and the best
- *    move does not. It is also wrong when the best move keeps a short forced
- *    mate for the user (at most `SHORT_MATE_MOVES`, 2, moves counted from the
+ *    move does not. It is also wrong when the best move is the start of a
+ *    short forced mate for the user (a mate in one, or a mate in
+ *    `SHORT_MATE_MOVES`, 2, that starts with a check, counted from the
  *    drill's position) and the attempt keeps no forced mate at all. Next to
- *    a longer mate any move is judged by the winning chance. Otherwise the attempt is correct when the
+ *    any other mate a move is judged by the winning chance. Otherwise the attempt is correct when the
  *    user's winning chance after it is less than `margin` (0.05) below the
  *    winning chance after the best move.
  *    Evaluations are from White's point of view and are turned into the
@@ -119,9 +120,11 @@ export async function judgeFindBetterMove(
     return wrong(`That allows mate. The best move was ${bestSan}.`)
   }
   // After the best move the user needs one move fewer than before it. Only a
-  // short mate has to be found: next to a long one, another winning move is
-  // judged by the winning chance below like any other move.
-  const shortMate = Math.abs(afterBest.mate ?? Infinity) <= SHORT_MATE_MOVES - 1
+  // short mate has to be found, as in `findBetterMoveDrills`: a mate in one,
+  // or a mate in two that starts with a check. Next to any other mate,
+  // another winning move is judged by the winning chance below.
+  const movesLeft = Math.abs(afterBest.mate ?? Infinity)
+  const shortMate = movesLeft === 0 || (movesLeft <= SHORT_MATE_MOVES - 1 && /[+#]$/.test(best.san))
   if (mateAfterBest === user && mateAfterAttempt !== user && shortMate) {
     return wrong(`That lets the mate slip. The best move was ${bestSan}.`)
   }

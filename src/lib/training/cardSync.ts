@@ -16,7 +16,7 @@ import type { Drill, ReviewCard } from './types'
  * through again: cards of drills that no longer exist are deleted, and the
  * cards of the drills that still exist keep their progress.
  */
-export const SYNC_VERSION = '3'
+export const SYNC_VERSION = '4'
 
 /**
  * The setting that records which games were gone through, as JSON:

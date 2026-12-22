@@ -67,9 +67,10 @@ export const LOPSIDED_CP = 600
 export const SAFE_MAX_CP_DROP = 100
 
 /**
- * A forced mate in at most this many moves of the mating side counts as
+ * A forced mate in at most this many moves of the mating side can count as
  * short: one a player is expected to find, and worth a drill even in a won
- * position.
+ * position. A mate in one always does, a longer one only when it starts
+ * with a check.
  */
 export const SHORT_MATE_MOVES = 2
 
@@ -87,6 +88,9 @@ export const CALM_MOVES_AFTER = 2
 
 /** The user's winning chance from which a position counts as clearly won. */
 export const CLEARLY_WINNING = DEFAULT_THRESHOLDS.clearlyWinning
+
+/** The user's winning chance below which a position counts as clearly lost. */
+export const CLEARLY_LOST = 0.2
 
 const UCI_PATTERN = /^[a-h][1-8][a-h][1-8][qrbn]?$/
 
@@ -208,41 +212,58 @@ function valid<T extends Drill>(drills: T[]): T[] {
   return drills.filter((drill) => validateDrill(drill) === null)
 }
 
+/** Whether a move gives check or mate, by its notation. */
+function givesCheck(move: Move): boolean {
+  return move.san.endsWith('+') || move.san.endsWith('#')
+}
+
 /**
- * Whether the evaluation is a forced mate for `side` in at most
- * `SHORT_MATE_MOVES` moves. A position that is already checkmate is not one.
+ * Whether the user missed a mate that is short enough to ask for: a mate in
+ * one, or a mate in `SHORT_MATE_MOVES` (2) that starts with a check. `best`
+ * is the best move in the position that was evaluated.
  */
-function shortMateFor(evaluation: PositionEval, side: Side): boolean {
+function missedShortMate(evaluation: PositionEval, side: Side, best: Move): boolean {
   const mate = evaluation.mate
-  if (mate === undefined || mate === 0) return false
-  return (side === 'w' ? mate > 0 : mate < 0) && Math.abs(mate) <= SHORT_MATE_MOVES
+  if (mate === undefined || mate === 0 || (side === 'w' ? mate < 0 : mate > 0)) return false
+  const moves = Math.abs(mate)
+  return moves === 1 || (moves <= SHORT_MATE_MOVES && givesCheck(best))
 }
 
 /** See `findBetterMoveDrills` for the rule. */
-function worthFinding(mistake: DrillMistake, side: Side): boolean {
+function worthFinding(mistake: DrillMistake, side: Side, best: Move): boolean {
+  const labels = mistake.labels
   if (mistake.severity === 'mistake') {
     // An unlabelled mistake is mostly a matter of taste between quiet moves.
-    if (mistake.labels.length === 0) return false
-  } else if (mistake.severity !== 'blunder') {
+    if (labels.length === 0) return false
+  } else if (mistake.severity === 'blunder') {
+    // Without a label only a forcing best move is something to look for.
+    if (labels.length === 0 && best.captured === undefined && !givesCheck(best)) return false
+  } else {
     return false
   }
-  // Still clearly winning after the move played: only a short mate is worth finding.
+  // Lost before the move: only walking into mate or dropping a piece is worth a drill.
+  const lost = winChance(mistake.evalBefore, side, side) < CLEARLY_LOST
+  if (lost && !labels.includes('allowed-mate') && !labels.includes('hung-piece')) return false
+  // Still clearly winning after the move played: only a free capture or a short mate is.
   const stillWinning = winChance(mistake.evalAfter, side, other(side)) >= CLEARLY_WINNING
-  return !stillWinning || shortMateFor(mistake.evalBefore, side)
+  return !stillWinning || labels.includes('missed-capture') || missedShortMate(mistake.evalBefore, side, best)
 }
 
 function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[]): FindBetterMoveDrill[] {
   const drills: FindBetterMoveDrill[] = []
+  /** The piece and target square of the best move of each drill, to spot the same answer again. */
+  const answers: { ply: number; piece: PieceSymbol; to: Square }[] = []
   for (const mistake of userMistakes(context, mistakes)) {
-    if (!worthFinding(mistake, context.side)) continue
     const before = load(mistake.fenBefore)
     const best = before && engineMove(before, mistake.bestMove)
     if (!best || uciOf(best) === mistake.uci) continue
-    const bestUci = uciOf(best)
-    // The same answer a few moves after an earlier drill of this game: the
-    // user kept missing one and the same move, and one drill covers it.
-    const repeated = drills.some(
-      (earlier) => earlier.bestUci === bestUci && mistake.ply - earlier.ply <= SAME_ANSWER_PLIES,
+    if (!worthFinding(mistake, context.side, best)) continue
+    // The same kind of piece to the same square a few moves after an earlier
+    // drill of this game: the user kept missing one and the same idea, and
+    // one drill covers it.
+    const repeated = answers.some(
+      (earlier) =>
+        earlier.piece === best.piece && earlier.to === best.to && mistake.ply - earlier.ply <= SAME_ANSWER_PLIES,
     )
     if (repeated) continue
     const drill: FindBetterMoveDrill = {
@@ -255,9 +276,12 @@ function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[])
       fen: mistake.fenBefore,
       playedUci: mistake.uci,
       playedSan: mistake.san,
-      bestUci,
+      bestUci: uciOf(best),
     }
-    if (validateDrill(drill) === null) drills.push(drill)
+    if (validateDrill(drill) === null) {
+      drills.push(drill)
+      answers.push({ ply: mistake.ply, piece: best.piece, to: best.to })
+    }
   }
   return drills
 }
@@ -511,17 +535,23 @@ function safeOrBlunder(
  * A best move that an engine wrote as "king takes rook" castling is stored
  * as the normal king move. A mistake gives a drill when all of these hold:
  *
- * - It is a `blunder`, or a `mistake` with at least one label. An unlabelled
- *   mistake is mostly a choice between quiet moves, and an inaccuracy never
- *   gives a drill.
+ * - It is a `mistake` with at least one label, or a `blunder` that has a
+ *   label or whose best move is a capture or a check. Without a label the
+ *   choice is mostly one between quiet moves, and an inaccuracy never gives
+ *   a drill.
+ * - The user was not already clearly lost before the move (a winning chance
+ *   under `CLEARLY_LOST`, 0.2), unless the mistake is labelled `allowed-mate`
+ *   or `hung-piece`: walking into mate or dropping a piece is worth a drill
+ *   in any position.
  * - The user was not still clearly winning after the move played (a winning
- *   chance of `CLEARLY_WINNING`, 0.75, or more), unless the evaluation before
- *   the move was a forced mate for the user in at most `SHORT_MATE_MOVES` (2)
- *   moves. A missed mate in one or two is worth finding in any position, a
- *   slower win in a won position is not.
+ *   chance of `CLEARLY_WINNING`, 0.75, or more), unless the mistake is
+ *   labelled `missed-capture`, or the evaluation before the move was a mate
+ *   in one for the user, or a mate in two whose best move gives check. A
+ *   slower or quieter win in a won position is not worth finding.
  * - No earlier drill of this game, at most `SAME_ANSWER_PLIES` (8) plies
- *   before it, has the same best move. When one move was missed several
- *   times in a row, only the first time is a drill.
+ *   before it, has a best move by the same kind of piece to the same square.
+ *   When one idea was missed several times in a row, only the first time is
+ *   a drill.
  *
  * Returns the drills in ply order. Returns none when `game.userColor` is
  * unknown or the moves cannot be replayed.
