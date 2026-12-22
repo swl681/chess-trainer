@@ -5,11 +5,11 @@ import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import RealApp from './App'
 import { ProgressView } from './components/dashboard/ProgressView'
-import { fakeEngine, scholarsMateScript } from './lib/__fixtures__/engine'
+import { fakeEngine, hangingEngine, scholarsMateScript } from './lib/__fixtures__/engine'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { DAY_MS, analysis, card, game, gamesWithBlunders, mistake, sevenGames } from './lib/stats/testHelpers'
 import type { StatsSource } from './lib/stats'
-import { GameStore } from './lib/store'
+import { GameStore, type StoredAnalysis } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
 import { scandinavian } from './lib/training/drillFixtures'
 import type { ReviewCard } from './lib/training/types'
@@ -50,7 +50,7 @@ async function seed(source: StatsSource, cards: ReviewCard[] = []) {
     for (const each of source.analyses) {
       const played = source.games.find((stored) => stored.id === each.gameId)?.playedAt ?? 0
       await store.saveAnalysis(
-        each,
+        each as StoredAnalysis,
         played,
         source.mistakes.filter((flagged) => flagged.gameId === each.gameId),
       )
@@ -271,11 +271,12 @@ it('shows every section with the numbers of the stored games', async () => {
   expect(screen.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual([
     'Your analysed games in numbers',
     'Blunders and mistakes by type',
-    'By move number',
-    'By game phase',
+    // The titles say what is counted: the first two both kinds, the clock chart blunders only.
+    'Blunders and mistakes by move number',
+    'Blunders and mistakes by game phase',
     'Blunders by time left on the clock',
     'Blunders per game by time control',
-    'Your drills',
+    'Your 4 drills',
     'Right at the first try',
   ])
   expect(screen.queryByRole('heading', { level: 4 })).not.toBeInTheDocument()
@@ -311,13 +312,13 @@ it('shows every section with the numbers of the stored games', async () => {
   ).toBeInTheDocument()
 
   // In the order of the game, not by size.
-  expect(bars('By move number')).toEqual([
+  expect(bars('Blunders and mistakes by move number')).toEqual([
     ['Moves 1 to 10', '3', '50%', '2 blunders'],
     ['Moves 11 to 20', '1', '17%', ''],
     ['Moves 21 to 30', '1', '17%', ''],
     ['Move 31 and later', '1', '17%', '1 blunder'],
   ])
-  expect(segments('By game phase')).toEqual([
+  expect(segments('Blunders and mistakes by game phase')).toEqual([
     ['Opening', '2', '33%'],
     ['Middlegame', '2', '33%'],
     ['Endgame', '1', '17%'],
@@ -331,7 +332,6 @@ it('shows every section with the numbers of the stored games', async () => {
     ['More than 2 minutes left', '1', '33%'],
     ['No clock recorded', '1', '33%'],
   ])
-  expect(screen.queryByText(/^Most of your blunders came with plenty of time left/)).not.toBeInTheDocument()
 
   expect(bars('Blunders per game by time control')).toEqual([
     ['Bullet', '0.0 per game', '', '0 blunders in 1 game'],
@@ -342,17 +342,22 @@ it('shows every section with the numbers of the stored games', async () => {
 
   const trend = region('Over time')
   expect(
-    trend.getByText('Not enough games yet for a chart. It starts at 11 analysed games: 7 more games to go.'),
+    trend.getByText(
+      'Not enough games yet to show how this changes over time. That takes 20 analysed games: 16 more games to go.',
+    ),
   ).toBeInTheDocument()
   expect(trend.queryByRole('table')).not.toBeInTheDocument()
 
-  expect(tiles('Your drills')).toEqual([
-    ['Due now', '1', 'Seen before, ready again'],
-    ['New', '1', 'Never answered'],
-    ['Learning', '2', 'Coming back soon'],
-    ['Mature', '1', 'Known for weeks'],
+  // The words of the Train view. What is due is part of the other groups, so it stands apart.
+  expect(paragraphs('1 to review now, of your 4 drills.')).toHaveLength(1)
+  expect(tiles('Your 4 drills')).toEqual([
+    ['New', '1'],
+    ['Still being learned', '2'],
+    ['Well known', '1'],
   ])
-  expect(region('Training').getByText('2 drills answered in the last 7 days.')).toBeInTheDocument()
+  expect(
+    region('Training').getByText('Every drill is in one of these three groups. 2 drills answered in the last 7 days.'),
+  ).toBeInTheDocument()
   // Four answers with one slip, and one answer without. The kind never answered has no row.
   expect(bars('Right at the first try')).toEqual([
     ['Find a better move', '75%', '', '3 of 4 answers'],
@@ -389,8 +394,8 @@ it('shows the trend once there are groups of games to compare', async () => {
   ])
   expect(tiles('Your analysed games in numbers')).toEqual([
     ['Games analysed', '25'],
-    // Fewer blunders is the good direction, and it is said in words.
-    ['Blunders per game', '1.4', 'Better: down from 2.0 in your first 10 games to 1.0 in your latest 10'],
+    // The two rates and no verdict.
+    ['Blunders per game', '1.4', '2.0 in your first 10 games, 1.0 in your latest 10'],
     ['Games with a blunder', '25 of 25', '100%'],
     ['Blunders and mistakes', '35', '35 blunders, 0 mistakes'],
   ])
@@ -399,9 +404,6 @@ it('shows the trend once there are groups of games to compare', async () => {
     ['30 seconds to 2 minutes left', '0', '0%'],
     ['More than 2 minutes left', '35', '100%'],
   ])
-  expect(
-    region('When it happens').getByText('Most of your blunders came with plenty of time left. There was time to check.'),
-  ).toBeInTheDocument()
   // One time control only: nothing to compare.
   expect(screen.queryByRole('heading', { name: 'By time control' })).not.toBeInTheDocument()
 
@@ -416,6 +418,8 @@ it('shows the trend once there are groups of games to compare', async () => {
     ['Games 11 to 20', '1'],
     ['Games 21 to 25', '1 (incomplete)'],
   ])
+  // Three groups: all of them are in the table and there is nothing more to show.
+  expect(trend.queryByRole('button', { name: 'Show all groups' })).not.toBeInTheDocument()
   expect(chart.getByText('The ring (Games 21 to 25) is a group that is not complete yet.')).toBeInTheDocument()
   expect(tableRows(trend.getByRole('table', { name: 'Most common types, per group' }))).toEqual([
     ['Games', 'Hung piece', 'Missed capture'],
@@ -425,7 +429,7 @@ it('shows the trend once there are groups of games to compare', async () => {
   ])
 })
 
-it('says that things got worse without calling it better, and mentions games without a date', async () => {
+it('gives the two rates when things got worse, and mentions games without a date', async () => {
   const source = gamesWithBlunders(21, (n) => (n <= 10 ? 1 : 3))
   source.games[20].playedAt = 0
   await seed(source)
@@ -435,8 +439,9 @@ it('says that things got worse without calling it better, and mentions games wit
   expect(tiles('Your analysed games in numbers')[1]).toEqual([
     'Blunders per game',
     '2.0',
-    'Worse: up from 1.0 in your first 10 games to 3.0 in your latest 10',
+    '1.0 in your first 10 games, 3.0 in your latest 10',
   ])
+  expect(document.body.textContent).not.toMatch(/Better|Worse/)
   expect(region('Over time').getByText('1 game without a date is left out here.')).toBeInTheDocument()
 })
 
@@ -444,7 +449,9 @@ it('says how many more games the chart needs', async () => {
   await seed(gamesWithBlunders(10, () => 1))
   await openProgress()
   expect(
-    region('Over time').getByText('Not enough games yet for a chart. It starts at 11 analysed games: 1 more game to go.'),
+    region('Over time').getByText(
+      'Not enough games yet to show how this changes over time. That takes 20 analysed games: 10 more games to go.',
+    ),
   ).toBeInTheDocument()
 })
 
@@ -501,14 +508,12 @@ it('shows a saved training answer the next time Progress is opened', async () =>
     ])
   })
   await openProgress()
-  const drills = () => tiles('Your drills').map((tile) => tile.slice(0, 2))
-  expect(drills()).toEqual([
-    ['Due now', '1'],
+  expect(paragraphs('1 to review now, of your 5 drills.')).toHaveLength(1)
+  expect(tiles('Your 5 drills')).toEqual([
     ['New', '4'],
-    ['Learning', '1'],
-    ['Mature', '0'],
+    ['Still being learned', '1'],
+    ['Well known', '0'],
   ])
-  expect(region('Training').getByText('1 drill answered in the last 7 days.')).toBeInTheDocument()
   expect(paragraphs('No first try was right so far.')).toHaveLength(1)
 
   const nav = within(screen.getByRole('navigation', { name: 'Views' }))
@@ -521,8 +526,8 @@ it('shows a saved training answer the next time Progress is opened', async () =>
   await vi.waitFor(async () => expect(await withStore((store) => store.getCard(first))).toMatchObject({ reviews: 2 }))
 
   fireEvent.click(nav.getByRole('link', { name: 'Progress' }))
-  await vi.waitFor(() => expect(drills()[0]).toEqual(['Due now', '0']))
-  expect(drills()[2]).toEqual(['Learning', '1'])
+  await vi.waitFor(() => expect(paragraphs('0 to review now, of your 5 drills.')).toHaveLength(1))
+  expect(tiles('Your 5 drills')[1]).toEqual(['Still being learned', '1'])
   // Two answers on that card now, one of them right.
   expect(bars('Right at the first try')).toEqual([['Find a better move', '50%', '', '1 of 2 answers']])
 })
@@ -614,6 +619,14 @@ it('says so when storage cannot be read, and keeps earlier numbers', async () =>
   rerender({ revision: 1 })
   expect(await screen.findByRole('alert')).toHaveTextContent("Your numbers could not be read from this browser's storage.")
   expect(blunders()).toBe(2)
+
+  // Storage works again and has one more game: the button reads again without any other change.
+  vi.restoreAllMocks()
+  await store.addGames([game('later', { playedAt: 9 * DAY_MS })])
+  await store.saveAnalysis(analysis('later'), 9 * DAY_MS, [mistake('later', 0)])
+  fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Try again' }))
+  await vi.waitFor(() => expect(blunders()).toBe(3))
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   store.close()
 })
 
@@ -624,9 +637,170 @@ it('says nothing about types while they are still being worked out', async () =>
   expect(findings()).toEqual(['Not enough games yet to show a trend: 4 of the 20 analysed games it needs.'])
   expect(region('What goes wrong most').getByRole('status')).toHaveTextContent(/^Working out mistake types…$/)
   expect(screen.queryByRole('region', { name: 'Blunders and mistakes by type' })).not.toBeInTheDocument()
+  // A mistake without its phase would count as "Unknown", so that chart waits too.
+  expect(region('When it happens').getByRole('status')).toHaveTextContent(/^Working out mistake types…$/)
+  expect(screen.queryByRole('region', { name: 'Blunders and mistakes by game phase' })).not.toBeInTheDocument()
+  expect(screen.getByRole('region', { name: 'Blunders and mistakes by move number' })).toBeInTheDocument()
 
   rerender({ typesPending: false })
   expect(findings()[0]).toBe('Your most common type of mistake: missed captures, 3 of your 6 blunders and mistakes.')
   expect(bars('Blunders and mistakes by type')[0]).toEqual(['Missed capture', '3', '50%', '1 blunder'])
+  expect(segments('Blunders and mistakes by game phase')[0]).toEqual(['Opening', '2', '33%'])
   store.close()
+})
+
+it('draws no conclusion from one blunder of difference', async () => {
+  // 21 blunders in games 1 to 10 and 20 in games 11 to 20.
+  await seed(gamesWithBlunders(20, (n) => (n === 1 ? 3 : 2)))
+  await openProgress()
+
+  expect(findings()).toContain('Blunders per game: 2.1 in your first 10 games, 2.0 in your latest 10.')
+  const tile = screen.getByText('Blunders per game', { selector: 'dt' }).parentElement as HTMLElement
+  expect(Array.from(tile.children, (line) => line.textContent)).toEqual([
+    'Blunders per game',
+    '2.1',
+    '2.1 in your first 10 games, 2.0 in your latest 10',
+  ])
+  // No verdict in words, in colour or as an arrow.
+  expect(tile.querySelector('.chart-tile-direction, svg')).toBeNull()
+  expect(document.body.textContent).not.toMatch(/Better|Worse|\bdown\b|\bup\b/)
+})
+
+it('shows no line and no table over time before there are two full groups', async () => {
+  // 18 games: one full group and a partial one, and the second has more blunders.
+  await seed(gamesWithBlunders(18, (n) => (n <= 10 ? 1 : 3)))
+  await openProgress()
+
+  expect(findings()).toContain('Not enough games yet to show a trend: 18 of the 20 analysed games it needs.')
+  const trend = region('Over time')
+  expect(
+    trend.getByText(
+      'Not enough games yet to show how this changes over time. That takes 20 analysed games: 2 more games to go.',
+    ),
+  ).toBeInTheDocument()
+  expect(trend.queryByRole('region', { name: 'Blunders per game over time' })).not.toBeInTheDocument()
+  expect(trend.queryByRole('table')).not.toBeInTheDocument()
+  expect(trend.queryByRole('heading', { level: 3 })).not.toBeInTheDocument()
+  expect(tiles('Your analysed games in numbers')[1]).toEqual(['Blunders per game', '1.9'])
+})
+
+it('does not say that most blunders came with time left when most have no clock', async () => {
+  // 25 blunders, 5 of them with a clock, all five with plenty of time.
+  const source = gamesWithBlunders(25, () => 1)
+  source.mistakes.forEach((flagged, index) => {
+    if (index >= 5) flagged.clockSeconds = undefined
+  })
+  await seed(source)
+  await openProgress()
+
+  // The headline counts the blunders with a clock and says so.
+  expect(findings()).toContain(
+    '5 of your 5 blunders with a recorded clock came with more than 2 minutes on the clock. You have time to check.',
+  )
+  expect(segments('Blunders by time left on the clock')).toEqual([
+    ['Under 30 seconds left', '0', '0%'],
+    ['30 seconds to 2 minutes left', '0', '0%'],
+    ['More than 2 minutes left', '5', '20%'],
+    ['No clock recorded', '20', '80%'],
+  ])
+  expect(region('When it happens').queryByText(/most of your blunders/i)).not.toBeInTheDocument()
+})
+
+it('shows the latest six groups of the table, and all of them on request', async () => {
+  const source = gamesWithBlunders(85, () => 1)
+  for (const flagged of source.mistakes) flagged.labels = ['hung-piece']
+  await seed(source)
+  await openProgress()
+
+  const trend = region('Over time')
+  const groups = () => tableRows(trend.getByRole('table', { name: 'Most common types, per group' })).slice(1)
+  expect(groups()).toEqual([
+    ['31 to 40', '10'],
+    ['41 to 50', '10'],
+    ['51 to 60', '10'],
+    ['61 to 70', '10'],
+    ['71 to 80', '10'],
+    ['81 to 85 (so far)', '5'],
+  ])
+  expect(trend.getByText(/The latest 6 of 9 groups\.$/)).toBeInTheDocument()
+  // The chart keeps every group.
+  const chart = within(trend.getByRole('region', { name: 'Blunders per game over time' }))
+  expect(tableRows(chart.getByRole('table'))).toHaveLength(10)
+
+  const button = trend.getByRole('button', { name: 'Show all groups' })
+  expect(button).toHaveAttribute('aria-expanded', 'false')
+  button.focus()
+  fireEvent.click(button)
+  expect(groups()).toHaveLength(9)
+  expect(groups()[0]).toEqual(['1 to 10', '10'])
+  expect(button).toHaveAttribute('aria-expanded', 'true')
+  expect(button).toHaveTextContent('Show the latest 6 groups')
+  expect(button).toHaveFocus()
+  expect(document.getElementById(button.getAttribute('aria-controls') ?? '')).toContainElement(
+    trend.getByRole('table', { name: 'Most common types, per group' }),
+  )
+
+  fireEvent.click(button)
+  expect(groups()).toHaveLength(6)
+  expect(button).toHaveFocus()
+})
+
+it('never rounds a share of games to 0% or 100% when it is neither', async () => {
+  const one = gamesWithBlunders(300, (n) => (n === 1 ? 1 : 0))
+  await seed(one)
+  const first = await openProgress()
+  expect(tiles('Your analysed games in numbers')[2]).toEqual(['Games with a blunder', '1 of 300', '<1%'])
+  first.unmount()
+
+  globalThis.indexedDB = new IDBFactory()
+  await seed(gamesWithBlunders(300, (n) => (n === 1 ? 0 : 1)))
+  await openProgress()
+  expect(tiles('Your analysed games in numbers')[2]).toEqual(['Games with a blunder', '299 of 300', '>99%'])
+})
+
+it('draws the first-try rates against 100 percent', async () => {
+  await seed(sevenGames(), fourCards())
+  await openProgress()
+  const fills = Array.from(
+    screen.getByRole('region', { name: 'Right at the first try' }).querySelectorAll<HTMLElement>('.chart-bar-fill'),
+    (fill) => fill.style.width,
+  )
+  // 75% and 100%: the bar of the smaller one is three quarters of the width, not of the larger one.
+  expect(fills).toEqual(['75%', '100%'])
+})
+
+it('says that an analysis is running, with nothing analysed yet and with some games done', async () => {
+  await seed({ games: [game('a'), game('b', { playedAt: 2 * DAY_MS }), game('c', { playedAt: 3 * DAY_MS })], analyses: [], mistakes: [] })
+  const { store, rerender } = await renderView({ analysing: true })
+  await vi.waitFor(() => expect(screen.queryByText('Loading your numbers…')).not.toBeInTheDocument())
+  expect(screen.getByRole('status')).toHaveTextContent(
+    /^Analysis is running: 0 of 3 games so far\. Your numbers appear here as games are finished\.$/,
+  )
+  expect(document.body.textContent).not.toMatch(/Start the analysis/)
+
+  await store.saveAnalysis(analysis('a'), DAY_MS, [mistake('a', 0)])
+  rerender({ analysing: true, revision: 1 })
+  await vi.waitFor(() => expect(blunders()).toBe(1))
+  expect(within(screen.getByRole('region', { name: 'Progress' })).getByRole('status')).toHaveTextContent(
+    /^Analysis is running: 1 of 3 games so far\. These numbers will change\.$/,
+  )
+
+  // Stopped or finished: the line goes, the element that announces it stays.
+  rerender({ analysing: false, revision: 1 })
+  expect(within(screen.getByRole('region', { name: 'Progress' })).getByRole('status')).toBeEmptyDOMElement()
+  store.close()
+})
+
+it('mentions a running analysis when Progress is opened from the app', async () => {
+  const { game: played } = scandinavian()
+  await withStore((store) => store.addGames([played, { ...played, id: 'second' }]))
+  render(<TestApp createEngine={async () => hangingEngine()} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Start analysis' }))
+  await screen.findByRole('progressbar', { name: 'Analysis progress' })
+
+  fireEvent.click(within(screen.getByRole('navigation', { name: 'Views' })).getByRole('link', { name: 'Progress' }))
+  await vi.waitFor(() =>
+    expect(paragraphs(/^Analysis is running: 0 of 2 games so far\. Your numbers appear here as games are finished\.$/)).toHaveLength(1),
+  )
+  expect(document.body.textContent).not.toMatch(/None of your 2 games is analysed yet/)
 })

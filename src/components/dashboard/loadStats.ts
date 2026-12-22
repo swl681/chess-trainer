@@ -1,4 +1,4 @@
-import type { GameStore, StoredAnalysis } from '../../lib/store'
+import type { GameStore } from '../../lib/store'
 import { dashboardStats, type DashboardStats } from '../../lib/stats'
 
 /**
@@ -11,10 +11,7 @@ export async function loadDashboardStats(store: GameStore, now: number = Date.no
   const { games, analyses, mistakes, cards } = await store.readStatsRecords()
   return dashboardStats({
     games,
-    // Only `gameId` and `error` are read (see `prepare` of the statistics).
-    analyses: analyses.map(
-      ({ gameId, failed }) => (failed ? { gameId, error: 'failed' } : { gameId }) as StoredAnalysis,
-    ),
+    analyses: analyses.map(({ gameId, failed }) => (failed ? { gameId, error: 'failed' } : { gameId })),
     mistakes,
     cards,
     now,

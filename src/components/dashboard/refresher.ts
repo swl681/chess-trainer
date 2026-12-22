@@ -32,6 +32,8 @@ export interface Refresher {
   setActive(active: boolean): void
   /** The stored data changed. The numbers are read again when the screen is shown, not too often. */
   invalidate(): void
+  /** Reads again now, or right after the read that is under way, whether anything changed or not. */
+  refresh(): void
   /** Stops everything. A read that is under way is dropped when it ends. */
   dispose(): void
 }
@@ -120,6 +122,12 @@ export function createRefresher<T>(options: RefresherOptions<T>): Refresher {
     invalidate() {
       if (disposed) return
       dirty = true
+      schedule()
+    },
+    refresh() {
+      if (disposed) return
+      dirty = true
+      urgent = true
       schedule()
     },
     dispose() {

@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { GameStore } from '../../lib/store'
 import { OTHER_KEY, UNKNOWN_KEY, type DashboardStats, type HeadlineItem } from '../../lib/stats'
 import type { View } from '../../lib/view'
-import { BarList, SegmentBar, StatTiles, TrendChart, type StatDirection, type StatTile } from '../charts'
+import { BarList, SegmentBar, StatTiles, TrendChart, type StatTile } from '../charts'
 import { ViewLink } from '../ViewTabs'
 import { count, percent, rate, whole } from './format'
 import { loadDashboardStats } from './loadStats'
@@ -10,6 +10,8 @@ import { createRefresher, type Refresher } from './refresher'
 
 /** How many kinds of mistake the table under the trend chart follows. */
 export const TREND_LABELS_SHOWN = 3
+/** How many groups of games that table shows before it is asked for all of them: the latest ones. */
+export const TREND_GROUPS_SHOWN = 6
 
 interface Props {
   store: GameStore
@@ -23,6 +25,8 @@ interface Props {
    * without a type would wrongly count as "Other".
    */
   typesPending?: boolean
+  /** True while an analysis of the stored games is running, so the numbers are still growing. */
+  analysing?: boolean
   /** The least time between two reads that follow a change, in milliseconds. Tests set 0. */
   refreshIntervalMs?: number
   /** Called when the user follows a link to another screen. */
@@ -35,7 +39,15 @@ interface Props {
  * the screen is opened and again when the data behind them changes, never
  * while the screen is hidden.
  */
-export function ProgressView({ store, active, revision, typesPending = false, refreshIntervalMs, onShowView }: Props) {
+export function ProgressView({
+  store,
+  active,
+  revision,
+  typesPending = false,
+  analysing = false,
+  refreshIntervalMs,
+  onShowView,
+}: Props) {
   const [stats, setStats] = useState<DashboardStats | null>(null)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -69,9 +81,12 @@ export function ProgressView({ store, active, revision, typesPending = false, re
   }, [revision])
 
   const problem = failed && (
-    <p role="alert" className="error">
-      Your numbers could not be read from this browser's storage.
-    </p>
+    <div role="alert" className="error progress-problem">
+      <p>Your numbers could not be read from this browser's storage.</p>
+      <button type="button" className="secondary small" onClick={() => refresher.current?.refresh()}>
+        Try again
+      </button>
+    </div>
   )
 
   if (!stats) {
@@ -116,6 +131,13 @@ export function ProgressView({ store, active, revision, typesPending = false, re
         Import more games on {gamesLink}.
       </p>
     )
+  } else if (games.analysed === 0 && analysing) {
+    empty = (
+      <p role="status">
+        Analysis is running: {whole(games.stored - games.notAnalysed)} of {count(games.stored, 'game', 'games')} so
+        far. Your numbers appear here as games are finished.
+      </p>
+    )
   } else if (games.analysed === 0) {
     empty = (
       <p>
@@ -147,7 +169,6 @@ export function ProgressView({ store, active, revision, typesPending = false, re
   if (games.failed > 0) leftOut.push(`${count(games.failed, 'game', 'games')} that could not be analysed`)
   const headline = stats.headline.filter((item) => !(typesPending && item.kind === 'top-label'))
   const trendItem = stats.headline.find((item) => item.kind === 'trend')
-  const clockItem = stats.headline.find((item) => item.kind === 'clock')
 
   return (
     <div className="progress" aria-busy={busy}>
@@ -156,6 +177,15 @@ export function ProgressView({ store, active, revision, typesPending = false, re
           Progress
         </h2>
         {problem}
+        {/* The element stays, so that the line is announced when it appears. */}
+        <div role="status">
+          {analysing && games.notAnalysed > 0 && (
+            <p className="progress-running">
+              Analysis is running: {whole(games.stored - games.notAnalysed)} of {count(games.stored, 'game', 'games')}{' '}
+              so far. These numbers will change.
+            </p>
+          )}
+        </div>
         {clean && (
           <p className="progress-clean">
             {games.analysed === 1
@@ -212,7 +242,7 @@ export function ProgressView({ store, active, revision, typesPending = false, re
             <section className="panel" aria-labelledby="progress-when-heading">
               <h2 id="progress-when-heading">When it happens</h2>
               <BarList
-                title="By move number"
+                title="Blunders and mistakes by move number"
                 headingLevel={3}
                 items={stats.byMoveNumber.rows.map((row) => ({
                   key: row.key,
@@ -225,12 +255,16 @@ export function ProgressView({ store, active, revision, typesPending = false, re
                 showSecondary
                 secondaryLabel={blundersText}
               />
-              <SegmentBar
-                title="By game phase"
-                headingLevel={3}
-                segments={stats.byPhase.rows.map((row) => ({ key: row.key, label: row.label, value: row.count }))}
-                valueLabel={whole}
-              />
+              {/* Without its phase a mistake would wrongly count as "Unknown". */}
+              <div role="status">{typesPending && <p>Working out mistake types…</p>}</div>
+              {!typesPending && (
+                <SegmentBar
+                  title="Blunders and mistakes by game phase"
+                  headingLevel={3}
+                  segments={stats.byPhase.rows.map((row) => ({ key: row.key, label: row.label, value: row.count }))}
+                  valueLabel={whole}
+                />
+              )}
               <SegmentBar
                 title="Blunders by time left on the clock"
                 headingLevel={3}
@@ -242,9 +276,6 @@ export function ProgressView({ store, active, revision, typesPending = false, re
                 valueLabel={whole}
                 emptyText="No blunders, so nothing to show here."
               />
-              {clockItem && (
-                <p className="hint">Most of your blunders came with plenty of time left. There was time to check.</p>
-              )}
             </section>
           </div>
 
@@ -286,24 +317,18 @@ function blundersText(value: number): string {
   return count(value, 'blunder', 'blunders')
 }
 
-/** The tiles of "Key numbers". The change of the blunder rate is shown only when the statistics give one. */
+/** The tiles of "Key numbers". The two rates of the trend are shown only when the statistics give them. */
 function keyTiles(stats: DashboardStats, trendItem: HeadlineItem | undefined): StatTile[] {
   const { overview } = stats
   const { games } = overview
-  let direction: StatDirection | undefined
+  // The two rates as the statistics give them, and no verdict: a difference of one blunder is no trend.
+  let change: string | undefined
   if (trendItem?.kind === 'trend') {
     const { groupSize } = trendItem
-    const first = groupSize === 1 ? 'your first game' : `your first ${whole(groupSize)} games`
-    const latest = groupSize === 1 ? 'your latest' : `your latest ${whole(groupSize)}`
-    direction =
-      trendItem.direction === 'flat'
-        ? { trend: 'flat', tone: 'neutral', text: `About the same in ${first} and ${latest}` }
-        : {
-            trend: trendItem.direction,
-            // Fewer blunders is the good direction.
-            tone: trendItem.direction === 'down' ? 'better' : 'worse',
-            text: `${trendItem.direction} from ${rate(trendItem.first)} in ${first} to ${rate(trendItem.latest)} in ${latest}`,
-          }
+    change =
+      groupSize === 1
+        ? `${rate(trendItem.first)} in your first game, ${rate(trendItem.latest)} in your latest`
+        : `${rate(trendItem.first)} in your first ${whole(groupSize)} games, ${rate(trendItem.latest)} in your latest ${whole(groupSize)}`
   }
   return [
     {
@@ -312,12 +337,12 @@ function keyTiles(stats: DashboardStats, trendItem: HeadlineItem | undefined): S
       value: whole(games.analysed),
       caption: games.stored > games.analysed ? `of ${whole(games.stored)} imported` : undefined,
     },
-    { key: 'blunders-per-game', label: 'Blunders per game', value: rate(overview.blundersPerGame), direction },
+    { key: 'blunders-per-game', label: 'Blunders per game', value: rate(overview.blundersPerGame), caption: change },
     {
       key: 'games-with-blunder',
       label: 'Games with a blunder',
       value: `${whole(overview.gamesWithBlunder)} of ${whole(games.analysed)}`,
-      caption: percent(overview.shareOfGamesWithBlunder),
+      caption: percent(overview.gamesWithBlunder, games.analysed),
     },
     {
       key: 'total',
@@ -328,12 +353,20 @@ function keyTiles(stats: DashboardStats, trendItem: HeadlineItem | undefined): S
   ]
 }
 
-/** "Over time": blunders per game across the groups of games, and the commonest types per group. */
+/**
+ * "Over time": blunders per game across the groups of games, and the
+ * commonest types per group. Shown from two full groups on, as the
+ * statistics compare nothing before that. Until then a line and a table
+ * would suggest a trend that the headline says cannot be told yet.
+ */
 function TrendPanel({ stats, typesPending }: { stats: DashboardStats; typesPending: boolean }) {
   const { trend } = stats
-  const enough = trend.groups.length >= 2
-  const needed = trend.groupSize + 1
+  const [allGroups, setAllGroups] = useState(false)
+  const tableId = useId()
+  const enough = trend.fullGroups >= 2
+  const needed = trend.groupSize * 2
   const labels = trend.labels.filter((label) => label.key !== OTHER_KEY).slice(0, TREND_LABELS_SHOWN)
+  const hidden = allGroups ? 0 : Math.max(0, trend.groups.length - TREND_GROUPS_SHOWN)
   return (
     <section className="panel" aria-labelledby="progress-trend-heading">
       <h2 id="progress-trend-heading">Over time</h2>
@@ -362,7 +395,7 @@ function TrendPanel({ stats, typesPending }: { stats: DashboardStats; typesPendi
             {!typesPending && labels.length > 0 && (
               <div>
                 <h3 id="progress-trend-types-heading">Most common types, per group</h3>
-                <div className="table-scroll">
+                <div className="table-scroll" id={tableId}>
                   <table className="trend-types" aria-labelledby="progress-trend-types-heading">
                     <thead>
                       <tr>
@@ -375,30 +408,49 @@ function TrendPanel({ stats, typesPending }: { stats: DashboardStats; typesPendi
                       </tr>
                     </thead>
                     <tbody>
-                      {trend.groups.map((group, index) => (
-                        <tr key={group.key}>
-                          <th scope="row">
-                            {group.firstGame === group.lastGame
-                              ? whole(group.firstGame)
-                              : `${whole(group.firstGame)} to ${whole(group.lastGame)}`}
-                            {group.partial && ' (so far)'}
-                          </th>
-                          {labels.map((label) => (
-                            <td key={label.key}>{whole(label.counts[index])}</td>
-                          ))}
-                        </tr>
-                      ))}
+                      {trend.groups.map(
+                        (group, index) =>
+                          index >= hidden && (
+                            <tr key={group.key}>
+                              <th scope="row">
+                                {group.firstGame === group.lastGame
+                                  ? whole(group.firstGame)
+                                  : `${whole(group.firstGame)} to ${whole(group.lastGame)}`}
+                                {group.partial && ' (so far)'}
+                              </th>
+                              {labels.map((label) => (
+                                <td key={label.key}>{whole(label.counts[index])}</td>
+                              ))}
+                            </tr>
+                          ),
+                      )}
                     </tbody>
                   </table>
                 </div>
-                <p className="hint">Blunders and mistakes of each type in each group of games.</p>
+                <p className="hint">
+                  Blunders and mistakes of each type in each group of games.
+                  {hidden > 0 && ` The latest ${whole(TREND_GROUPS_SHOWN)} of ${whole(trend.groups.length)} groups.`}
+                </p>
+                {/* One button that stays in place, so the focus stays on it. */}
+                {trend.groups.length > TREND_GROUPS_SHOWN && (
+                  <button
+                    type="button"
+                    className="secondary small trend-types-toggle"
+                    aria-expanded={allGroups}
+                    aria-controls={tableId}
+                    onClick={() => setAllGroups(!allGroups)}
+                  >
+                    {allGroups ? `Show the latest ${whole(TREND_GROUPS_SHOWN)} groups` : 'Show all groups'}
+                  </button>
+                )}
               </div>
             )}
           </div>
         </>
       ) : (
         <p>
-          Not enough games yet for a chart. It starts at {count(needed, 'analysed game', 'analysed games')}
+          Not enough games yet to show how this changes over time. That takes{' '}
+          {count(needed, 'analysed game', 'analysed games')}
           {trend.undatedGames > 0 && ' with a known date'}:{' '}
           {count(Math.max(0, needed - trend.games), 'more game', 'more games')} to go.
         </p>
@@ -427,17 +479,22 @@ function TrainingPanel({ stats, onShowView }: { stats: DashboardStats; onShowVie
       ) : (
         <div className="progress-split">
           <div>
-            <StatTiles
-              title="Your drills"
-              headingLevel={3}
-              tiles={[
-                { key: 'due', label: 'Due now', value: whole(summary.due), caption: 'Seen before, ready again' },
-                { key: 'new', label: 'New', value: whole(summary.new), caption: 'Never answered' },
-                { key: 'learning', label: 'Learning', value: whole(summary.learning), caption: 'Coming back soon' },
-                { key: 'mature', label: 'Mature', value: whole(summary.mature), caption: 'Known for weeks' },
-              ]}
-            />
+            <p className="progress-due">
+              <strong>{whole(summary.due)}</strong> to review now, of your {count(summary.total, 'drill', 'drills')}.
+            </p>
+            <div className="progress-three">
+              <StatTiles
+                title={summary.total === 1 ? 'Your drill' : `Your ${whole(summary.total)} drills`}
+                headingLevel={3}
+                tiles={[
+                  { key: 'new', label: 'New', value: whole(summary.new) },
+                  { key: 'learning', label: 'Still being learned', value: whole(summary.learning) },
+                  { key: 'mature', label: 'Well known', value: whole(summary.mature) },
+                ]}
+              />
+            </div>
             <p className="hint">
+              Every drill is in one of these three groups.{' '}
               {training.reviewedLast7Days === 1
                 ? '1 drill answered in the last 7 days.'
                 : `${whole(training.reviewedLast7Days)} drills answered in the last 7 days.`}
@@ -455,6 +512,7 @@ function TrainingPanel({ stats, onShowView }: { stats: DashboardStats; onShowVie
                   value: Math.round((kind.successRate ?? 0) * 100),
                   note: `${whole(kind.answers - kind.lapses)} of ${count(kind.answers, 'answer', 'answers')}`,
                 }))}
+              max={100}
               valueLabel={(value) => `${whole(value)}%`}
               emptyText={
                 training.answers > 0 ? 'No first try was right so far.' : 'Nothing answered yet. Start a session on Train.'

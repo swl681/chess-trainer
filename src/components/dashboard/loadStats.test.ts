@@ -3,7 +3,7 @@ import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, expect, it } from 'vitest'
 import { dashboardStats } from '../../lib/stats'
 import { DAY_MS, card, sevenGames } from '../../lib/stats/testHelpers'
-import { GameStore } from '../../lib/store'
+import { GameStore, type StoredAnalysis } from '../../lib/store'
 import { loadDashboardStats } from './loadStats'
 
 beforeEach(() => {
@@ -17,7 +17,7 @@ async function storeSevenGames(store: GameStore) {
     const played = source.games.find((game) => game.id === analysis.gameId)?.playedAt ?? 0
     // Evaluations as a real analysis holds them: the statistics must not need them.
     await store.saveAnalysis(
-      { ...analysis, evals: Array.from({ length: 80 }, () => ({ cp: 20, best: 'e2e4', pv: ['e2e4', 'e7e5'] })) },
+      { ...(analysis as StoredAnalysis), evals: Array.from({ length: 80 }, () => ({ cp: 20, best: 'e2e4', pv: ['e2e4', 'e7e5'] })) },
       played,
       source.mistakes.filter((mistake) => mistake.gameId === analysis.gameId),
     )

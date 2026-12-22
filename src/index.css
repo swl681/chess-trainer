@@ -470,3 +470,35 @@ button.small {
     align-items: start;
   }
 }
+
+.progress-problem p,
+.progress-running,
+.progress-due {
+  margin: 0 0 0.75rem;
+}
+
+.progress-problem {
+  margin-bottom: 0.75rem;
+}
+
+.progress-running {
+  color: var(--muted);
+}
+
+.progress-due strong {
+  font-size: 1.25rem;
+}
+
+.trend-types-toggle {
+  margin-top: 0.5rem;
+}
+
+/* Three groups that add up: always side by side. */
+.progress-three .chart-tiles {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* The numbers on one line, however the names above them wrap. */
+.progress-three .chart-tile-value {
+  margin-top: auto;
+}

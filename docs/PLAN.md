@@ -261,8 +261,8 @@ Done:
   the headline findings, key numbers, what goes wrong most (by type), when it
   happens (move number, game phase, clock at the blunders), blunders per game
   by time control (left out with one time control), the trend over groups of
-  10 analysed games with the three most common types per group, and the
-  state of the training. A footnote says which games are left out.
+  10 analysed games with the three most common types per group (the latest
+  six groups, all on request), and the state of the training. A footnote says which games are left out.
 - Empty states: no games, no game analysed, no game that could be analysed,
   the side of the user unknown in every analysed game, and analysed games
   without a blunder or a mistake.
@@ -275,17 +275,26 @@ Done:
   links to Progress for the tallies by type. Label names come from
   `src/lib/stats/labels.ts` everywhere.
 
+- The screen states numbers and draws no conclusion from them. The blunder
+  rate of the first and the latest games is given as two rates, without a
+  better or worse verdict, arrow or colour. The chart and the table over
+  time appear only from two full groups (20 dated analysed games); before
+  that there is only a note with the number of games still needed.
+- A running analysis is named at the top, because the numbers still change.
+  A failed read can be tried again. While mistake types are worked out, the
+  charts by type and by game phase wait.
+- Titles say what a chart counts: blunders and mistakes, or blunders only.
+- Training uses the words of the Train view: what is due stands apart from
+  the three groups (new, still being learned, well known) that add up to
+  all drills.
+
 Known limits:
 
 - Every refresh reads all games, mistakes and cards and counts them on the
   main thread. Fine for hundreds of games. With many thousands the read
   should move to a cursor over the few fields that are used.
-- A bar list scales to its largest value, so the bars of the first-try
-  rates are not drawn against 100%. The percentage is written on each row.
 - The table of types per group gives counts, not rates, so the last,
   incomplete group reads lower than a full one. It is marked "so far".
-- The trend sentence and the direction hint appear from 20 dated analysed
-  games on. The chart starts at 11.
 - A training answer saved in another tab shows up the next time Progress is
   opened, not while it is shown.
 

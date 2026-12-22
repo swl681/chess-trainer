@@ -201,6 +201,29 @@ it('reports a failed read and tries again on the next change', async () => {
   expect(results).toEqual(['again'])
 })
 
+it('reads again at once when asked to, with no change and inside the interval', async () => {
+  const { refresher, load, results, finish } = setup(1000)
+  refresher.setActive(true)
+  await finish('first')
+  refresher.refresh()
+  expect(load).toHaveBeenCalledTimes(2)
+  // Asked again during that read: one more follows it.
+  refresher.refresh()
+  expect(load).toHaveBeenCalledTimes(2)
+  await finish('second')
+  expect(load).toHaveBeenCalledTimes(3)
+  await finish('third')
+  expect(results).toEqual(['first', 'second', 'third'])
+})
+
+it('does not read on request while hidden, but when it is shown', async () => {
+  const { refresher, load } = setup(1000)
+  refresher.refresh()
+  expect(load).not.toHaveBeenCalled()
+  refresher.setActive(true)
+  expect(load).toHaveBeenCalledTimes(1)
+})
+
 it('uses real timers and a default interval when none are given', async () => {
   vi.useFakeTimers()
   try {

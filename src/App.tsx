@@ -370,6 +370,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             active={view === 'progress'}
             revision={refreshes + sync.version}
             typesPending={typesPending}
+            analysing={analysing !== null}
             refreshIntervalMs={progressRefreshMs}
             onShowView={showView}
           />

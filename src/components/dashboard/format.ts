@@ -1,4 +1,5 @@
 /** How the Progress screen writes its numbers. */
+import { shareText } from '../charts'
 
 /** A whole number in the user's locale, for example "1,204". */
 export function whole(value: number): string {
@@ -17,7 +18,11 @@ export function rate(value: number): string {
   return rounded.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
 }
 
-/** A share from 0 to 1 as a whole percentage, for example "67%". */
-export function percent(share: number): string {
-  return `${Math.round(share * 100).toLocaleString()}%`
+/**
+ * A part of a total as a whole percentage, for example "67%", by the rule of
+ * the charts: a part above zero never reads "0%" and a part below the total
+ * never reads "100%". Empty when the total is zero.
+ */
+export function percent(part: number, total: number): string {
+  return shareText(part, total)
 }
