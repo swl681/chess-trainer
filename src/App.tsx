@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnalysisPanel } from './components/AnalysisPanel'
+import { ProgressView } from './components/dashboard/ProgressView'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
 import { MISTAKES_SHOWN, MistakeList } from './components/MistakeList'
@@ -12,13 +13,7 @@ import { classifyMistake } from './lib/classify'
 import { createStockfishEngine } from './lib/engine/stockfishEngine'
 import type { StoredGame } from './lib/game'
 import { isValidUsername } from './lib/lichess'
-import {
-  GameStore,
-  type ImportedRange,
-  type MistakePatterns,
-  type SeverityCounts,
-  type StoredMistake,
-} from './lib/store'
+import { GameStore, type ImportedRange, type SeverityCounts, type StoredMistake } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
 import { viewFromHash, type View } from './lib/view'
 
@@ -30,7 +25,6 @@ interface Stored {
   failed: number
   mistakes: StoredMistake[]
   counts: SeverityCounts
-  patterns: MistakePatterns
 }
 
 const NOTHING_STORED: Stored = {
@@ -40,24 +34,29 @@ const NOTHING_STORED: Stored = {
   failed: 0,
   mistakes: [],
   counts: { blunder: 0, mistake: 0, inaccuracy: 0 },
-  patterns: { labels: {}, unlabelled: 0, phases: { opening: 0, middlegame: 0, endgame: 0 } },
 }
 
 async function load(db: GameStore): Promise<Stored> {
-  const [games, total, analysed, failed, mistakes, counts, patterns] = await Promise.all([
+  const [games, total, analysed, failed, mistakes, counts] = await Promise.all([
     db.listGames(SHOWN),
     db.countGames(),
     db.countAnalysedGames(),
     db.countFailedAnalyses(),
     db.listMistakes(MISTAKES_SHOWN),
     db.countMistakesBySeverity(),
-    db.mistakePatterns(),
   ])
-  return { games, total, analysed, failed, mistakes, counts, patterns }
+  return { games, total, analysed, failed, mistakes, counts }
 }
 
 /** While old mistakes are brought up to date, the screen is refreshed at most this often. */
 const BACKFILL_REFRESH_MS = 1000
+
+/** The heading that takes the focus when a view is opened. */
+const VIEW_HEADING: Record<View, string> = {
+  games: 'import-heading',
+  train: 'train-heading',
+  progress: 'progress-heading',
+}
 
 const startStockfish = () => createStockfishEngine()
 
@@ -68,9 +67,11 @@ interface Props {
   classify?: Classifier
   /** How long a new drill ignores answers, in milliseconds. Default 400. Tests set 0. */
   answerGuardMs?: number
+  /** The least time between two refreshes of the Progress screen, in milliseconds. Tests set 0. */
+  progressRefreshMs?: number
 }
 
-function App({ createEngine = startStockfish, classify = classifyMistake, answerGuardMs }: Props) {
+function App({ createEngine = startStockfish, classify = classifyMistake, answerGuardMs, progressRefreshMs }: Props) {
   const [store, setStore] = useState<GameStore | null>(null)
   const [storeError, setStoreError] = useState(false)
   const [blocked, setBlocked] = useState(false)
@@ -85,6 +86,8 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
     classifier.current = classify
   }, [classify])
   const [stored, setStored] = useState<Stored>(NOTHING_STORED)
+  /** Counts the refreshes from storage: each one means that the stored data may have changed. */
+  const [refreshes, setRefreshes] = useState(0)
   const { games, total } = stored
   const [username, setUsername] = useState('')
   const [view, setView] = useState<View>(() => viewFromHash(window.location.hash))
@@ -107,7 +110,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   useEffect(() => {
     if (!moveFocus.current) return
     moveFocus.current = false
-    document.getElementById(view === 'train' ? 'train-heading' : 'import-heading')?.focus()
+    document.getElementById(VIEW_HEADING[view])?.focus()
   }, [view])
 
   // The view is kept in the address, so a reload or the back button finds it again.
@@ -168,6 +171,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
     // Refreshes can overlap (an import ending while the analysis reports a
     // finished game). Only the newest one may update the screen.
     const request = ++latestLoad.current
+    setRefreshes((count) => count + 1)
     try {
       const found = await load(store)
       if (request === latestLoad.current) setStored(found)
@@ -308,7 +312,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
           This app is open in another tab that uses an older version. Close the other tabs of this app to continue.
         </p>
       )}
-      {/* Both screens stay in place and one is hidden: the analysis keeps
+      {/* All screens stay in place and one is shown: the analysis keeps
           running while training, and a session is still there after a look
           at the games. */}
       {store && (
@@ -352,11 +356,23 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
           <MistakeList
             mistakes={stored.mistakes}
             counts={stored.counts}
-            patterns={stored.patterns}
             analysed={stored.analysed}
             typesPending={typesPending}
+            onShowView={showView}
           />
           <GameList games={games} total={total} />
+        </div>
+      )}
+      {store && (
+        <div hidden={view !== 'progress'}>
+          <ProgressView
+            store={store}
+            active={view === 'progress'}
+            revision={refreshes + sync.version}
+            typesPending={typesPending}
+            refreshIntervalMs={progressRefreshMs}
+            onShowView={showView}
+          />
         </div>
       )}
     </main>

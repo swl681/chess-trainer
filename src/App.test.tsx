@@ -155,12 +155,10 @@ it('analyses the imported games and lists the mistakes', async () => {
     'Opening',
   ])
 
-  // The summary counts the one mistake under each of its labels.
-  const tallies = (name: string) =>
-    within(mistakes.getByRole('list', { name })).getAllByRole('listitem').map((item) => item.textContent)
-  expect(mistakes.getByRole('heading', { name: 'What goes wrong most' })).toBeInTheDocument()
-  expect(tallies('Mistakes by type, most frequent first')).toEqual(['Missed threat 1', 'Allowed mate 1'])
-  expect(tallies('Mistakes by game phase')).toEqual(['Opening 1'])
+  // The tallies by type and by phase are on the Progress screen, and a link leads there.
+  expect(mistakes.queryByRole('heading', { name: 'What goes wrong most' })).not.toBeInTheDocument()
+  expect(mistakes.queryByRole('list', { name: /^Mistakes by (type|game phase)/ })).not.toBeInTheDocument()
+  expect(mistakes.getByRole('link', { name: 'Progress' })).toHaveAttribute('href', '#progress')
 })
 
 it('lists the mistakes of both sides when the user colour is unknown, with an injected classifier', async () => {
@@ -185,12 +183,6 @@ it('lists the mistakes of both sides when the user colour is unknown, with an in
     ['Move', 'Type', 'Best move', 'Severity', 'Phase'],
     ['3... Nf6', 'Allowed mate, Missed threat', 'g6', 'Blunder', 'Opening'],
     ['2. Qh5', 'Other', '', 'Blunder', 'Opening'],
-  ])
-  const types = within(panel('Your mistakes').getByRole('list', { name: 'Mistakes by type, most frequent first' }))
-  expect(types.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
-    'Missed threat 1',
-    'Allowed mate 1',
-    'Other 1',
   ])
 })
 
@@ -392,6 +384,19 @@ async function storedDetailsVersion() {
   return version
 }
 
+/** Waits until the stored mistakes have their types and the screen shows them. */
+async function typesWorkedOut() {
+  await vi.waitFor(() =>
+    expect(within(screen.getByRole('region', { name: 'Your mistakes' })).getByRole('status')).toBeEmptyDOMElement(),
+  )
+}
+
+/** The Type column of the latest mistakes. */
+function mistakeTypes(): (string | null)[] {
+  const rows = within(screen.getByRole('region', { name: 'Your mistakes' })).getAllByRole('row')
+  return rows.slice(1).map((row) => row.children[2].textContent)
+}
+
 /** Stands in for the Web Locks API and holds every request until `release` is called. */
 function heldLocks() {
   let release!: () => void
@@ -412,16 +417,13 @@ it('says that mistake types are being worked out, and shows no "Other" until the
 
   const mistakes = within(await screen.findByRole('region', { name: 'Your mistakes' }))
   expect(mistakes.getByRole('status')).toHaveTextContent(/^Working out mistake types…$/)
-  expect(mistakes.queryByRole('list', { name: 'Mistakes by type, most frequent first' })).not.toBeInTheDocument()
   expect(mistakes.queryByText('Other')).not.toBeInTheDocument()
   expect(mistakes.getAllByText('Not worked out yet')).toHaveLength(2)
 
   locks.release()
-  const types = await mistakes.findByRole('list', { name: 'Mistakes by type, most frequent first' })
-  expect(within(types).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Hung piece 2'])
-  expect(mistakes.getByRole('status')).toBeEmptyDOMElement()
+  await vi.waitFor(() => expect(mistakes.getByRole('status')).toBeEmptyDOMElement())
   expect(mistakes.queryByText('Not worked out yet')).not.toBeInTheDocument()
-  expect(mistakes.getAllByText('Hung piece')).toHaveLength(3)
+  expect(mistakes.getAllByText('Hung piece')).toHaveLength(2)
 })
 
 it('shows no status line when no stored mistake waits for its type', async () => {
@@ -431,7 +433,7 @@ it('shows no status line when no stored mistake waits for its type', async () =>
   await screen.findByText('Analysis finished. 1 game analysed.')
 
   const mistakes = panel('Your mistakes')
-  await mistakes.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  await mistakes.findByRole('table')
   expect(mistakes.getByRole('status')).toBeEmptyDOMElement()
 })
 
@@ -440,21 +442,21 @@ it('refreshes the screen while mistake types are being worked out', async () => 
   // Every look at the clock is a second later, so each saved batch may refresh.
   let clock = 1_800_000_000_000
   vi.spyOn(Date, 'now').mockImplementation(() => (clock += 1000))
-  const loads = vi.spyOn(GameStore.prototype, 'mistakePatterns')
+  const loads = vi.spyOn(GameStore.prototype, 'countMistakesBySeverity')
   render(<App createEngine={vi.fn()} classify={() => ['hung-piece']} />)
 
-  const types = await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
-  expect(within(types).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Hung piece 60'])
+  await typesWorkedOut()
+  expect(mistakeTypes()).toEqual(Array.from({ length: 50 }, () => 'Hung piece'))
   // The first load, one per batch of 25 (three batches) and the last one.
   expect(loads).toHaveBeenCalledTimes(5)
 })
 
 it('does not refresh more than once a second while mistake types are being worked out', async () => {
   await storeOldMistakes(60)
-  const loads = vi.spyOn(GameStore.prototype, 'mistakePatterns')
+  const loads = vi.spyOn(GameStore.prototype, 'countMistakesBySeverity')
   render(<App createEngine={vi.fn()} classify={() => ['hung-piece']} />)
 
-  await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  await typesWorkedOut()
   // The whole run takes far less than a second here: the first load and the last.
   expect(loads).toHaveBeenCalledTimes(2)
 })
@@ -468,8 +470,9 @@ it('works out mistake types once under StrictMode', async () => {
     </StrictMode>,
   )
 
-  const types = await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
-  expect(within(types).getAllByRole('listitem')).not.toHaveLength(0)
+  await typesWorkedOut()
+  expect(mistakeTypes()).toHaveLength(3)
+  expect(mistakeTypes()).not.toContain('Not worked out yet')
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(classify).toHaveBeenCalledTimes(3)
   expect(await storedDetailsVersion()).toBe(DETAILS_VERSION)
@@ -508,6 +511,6 @@ it('shows the types another tab worked out while this one waited', async () => {
   other.close()
   locks.release()
 
-  const types = await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
-  expect(within(types).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Missed pin 2'])
+  await typesWorkedOut()
+  expect(mistakeTypes()).toEqual(['Missed pin', 'Missed pin'])
 })

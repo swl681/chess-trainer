@@ -252,6 +252,43 @@ Known limits:
 - Trend over time, per label.
 - Done when: totals in the dashboard match the stored analysis in tests.
 
+Done:
+
+- Pure statistics in `src/lib/stats/` and small chart components without a
+  charting library in `src/components/charts/`.
+- A third view, Progress (`#progress`), after Games and Train
+  (`src/components/dashboard/ProgressView.tsx`). Its panels, top to bottom:
+  the headline findings, key numbers, what goes wrong most (by type), when it
+  happens (move number, game phase, clock at the blunders), blunders per game
+  by time control (left out with one time control), the trend over groups of
+  10 analysed games with the three most common types per group, and the
+  state of the training. A footnote says which games are left out.
+- Empty states: no games, no game analysed, no game that could be analysed,
+  the side of the user unknown in every analysed game, and analysed games
+  without a blunder or a mistake.
+- Reading: `GameStore.readStatsRecords` reads games, mistakes and cards in
+  one transaction and the analyses as keys only. The numbers are read when
+  the view is opened and when the data changes while it is shown (import,
+  analysis progress, backfill, card sync), at most once in 2 seconds, one
+  read at a time, never while hidden (`src/components/dashboard/refresher.ts`).
+- The Games view keeps the counts by severity and the latest mistakes and
+  links to Progress for the tallies by type. Label names come from
+  `src/lib/stats/labels.ts` everywhere.
+
+Known limits:
+
+- Every refresh reads all games, mistakes and cards and counts them on the
+  main thread. Fine for hundreds of games. With many thousands the read
+  should move to a cursor over the few fields that are used.
+- A bar list scales to its largest value, so the bars of the first-try
+  rates are not drawn against 100%. The percentage is written on each row.
+- The table of types per group gives counts, not rates, so the last,
+  incomplete group reads lower than a full one. It is marked "so far".
+- The trend sentence and the direction hint appear from 20 dated analysed
+  games on. The chart starts at 11.
+- A training answer saved in another tab shows up the next time Progress is
+  opened, not while it is shown.
+
 ## Open decisions
 
 - **Hosting.** A workflow (`.github/workflows/deploy.yml`) publishes `main` to
