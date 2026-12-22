@@ -344,4 +344,118 @@ describe('GameStore analyses', () => {
     expect(await store.getAnalysis('p')).toEqual(analysis('p'))
     expect((await store.listGameMistakes('p')).map((m) => m.id)).toEqual(['p:1'])
   })
+
+  it('counts mistakes by label and by phase', async () => {
+    expect(await store.mistakePatterns()).toEqual({
+      labels: {},
+      unlabelled: 0,
+      phases: { opening: 0, middlegame: 0, endgame: 0 },
+    })
+    await store.saveAnalysis(analysis('a'), 100, [
+      { ...mistake(1, 'blunder', ['hung-piece']), phase: 'opening' },
+      { ...mistake(3, 'mistake', ['hung-piece', 'missed-threat']), phase: 'middlegame' },
+      { ...mistake(5), phase: 'middlegame' },
+    ])
+    await store.saveAnalysis(analysis('b'), 200, [
+      { ...mistake(2, 'blunder', ['missed-mate']), phase: 'endgame' },
+      // A record from before phases were stored.
+      mistake(4),
+    ])
+
+    expect(await store.mistakePatterns()).toEqual({
+      labels: { 'hung-piece': 2, 'missed-threat': 1, 'missed-mate': 1 },
+      unlabelled: 2,
+      phases: { opening: 1, middlegame: 2, endgame: 1 },
+    })
+  })
+
+  it('stores the phase and the clock of a mistake', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [{ ...mistake(1), phase: 'endgame', clockSeconds: 12.5 }])
+    expect((await store.listGameMistakes('a'))[0]).toMatchObject({ id: 'a:1', phase: 'endgame', clockSeconds: 12.5 })
+  })
+
+  it('reads one game', async () => {
+    expect(await store.getGame('b')).toEqual(game('b', 200))
+    expect(await store.getGame('nope')).toBeUndefined()
+  })
+
+  it('lists mistakes in batches by id', async () => {
+    await store.saveAnalysis(analysis('b'), 200, [mistake(7)])
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(3), mistake(5)])
+
+    const first = await store.listMistakesAfter(undefined, 2)
+    expect(first.map((m) => m.id)).toEqual(['a:1', 'a:3'])
+    expect((await store.listMistakesAfter('a:3', 2)).map((m) => m.id)).toEqual(['a:5', 'b:7'])
+    expect(await store.listMistakesAfter('b:7', 2)).toEqual([])
+  })
+
+  it('replaces the labels, phase and clock of stored mistakes and keeps the rest', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [{ ...mistake(1), clockSeconds: 30 }, mistake(3), mistake(5)])
+    const [one, three] = await store.listGameMistakes('a')
+
+    const rewritten = await store.saveMistakeDetails([
+      { expected: one, details: { labels: ['hung-piece'], phase: 'middlegame' } },
+      { expected: three, details: { labels: [], phase: 'endgame', clockSeconds: 4.5 } },
+      { expected: { ...one, id: 'a:99' }, details: { labels: ['missed-mate'], phase: 'opening' } },
+    ])
+
+    expect(rewritten).toBe(2)
+    const [first, second, third] = await store.listGameMistakes('a')
+    // The clock that the new values no longer carry is gone.
+    expect(first).toEqual({ ...mistake(1, 'blunder', ['hung-piece']), phase: 'middlegame', id: 'a:1', gameId: 'a', playedAt: 100 })
+    expect(second).toMatchObject({ id: 'a:3', labels: [], phase: 'endgame', clockSeconds: 4.5, san: 'e5' })
+    expect(third).toEqual({ ...mistake(5), id: 'a:5', gameId: 'a', playedAt: 100 })
+    // A mistake that is not stored was not created.
+    expect(await store.listMistakes()).toHaveLength(3)
+  })
+
+  it('skips details that were worked out from a record that has changed since', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(3)])
+    const [one, three] = await store.listGameMistakes('a')
+    // The game is analysed again: another move at ply 1, the same move at ply 3.
+    const other = { ...mistake(1), san: 'Qe7', uci: 'd8e7', fenBefore: 'elsewhere', labels: ['missed-capture' as const] }
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 2 }, 100, [other, mistake(3)])
+
+    const rewritten = await store.saveMistakeDetails([
+      { expected: one, details: { labels: ['hung-piece'], phase: 'opening' } },
+      { expected: three, details: { labels: ['hung-piece'], phase: 'opening' } },
+    ])
+
+    expect(rewritten).toBe(1)
+    const [first, second] = await store.listGameMistakes('a')
+    expect(first).toEqual({ ...other, id: 'a:1', gameId: 'a', playedAt: 100 })
+    expect(second).toMatchObject({ id: 'a:3', labels: ['hung-piece'], phase: 'opening' })
+  })
+
+  it('saves none of a batch of details when one cannot be stored', async () => {
+    await store.saveAnalysis(analysis('a'), 100, [mistake(1), mistake(3)])
+    const [one, three] = await store.listGameMistakes('a')
+    const unstorable = { labels: [], phase: { toJSON: () => 0 } } as unknown as { labels: []; phase: 'opening' }
+
+    await expect(
+      store.saveMistakeDetails([
+        { expected: one, details: { labels: ['hung-piece'], phase: 'opening' } },
+        { expected: three, details: unstorable },
+      ]),
+    ).rejects.toThrow()
+    expect((await store.listGameMistakes('a')).map((m) => m.labels)).toEqual([[], []])
+  })
+
+  it('counts a mistake whose labels this version does not know as unlabelled', async () => {
+    const future = 'missed-zwischenzug' as unknown as 'hung-piece'
+    await store.saveAnalysis(analysis('a'), 100, [
+      mistake(1, 'blunder', [future]),
+      mistake(3, 'blunder', [future, 'hung-piece']),
+      mistake(5, 'blunder', ['hung-piece', 'hung-piece']),
+    ])
+
+    expect(await store.mistakePatterns()).toMatchObject({ labels: { 'hung-piece': 2 }, unlabelled: 1 })
+  })
+
+  it('deletes a setting', async () => {
+    await store.setSetting('x', '1')
+    await store.deleteSetting('x')
+    await store.deleteSetting('never set')
+    expect(await store.getSetting('x')).toBeUndefined()
+  })
 })

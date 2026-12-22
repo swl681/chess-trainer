@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { EngineFailedError, runAnalysisQueue, type QueueProgress, type QueueResult } from '../lib/analysis/analysisQueue'
-import type { Engine, FlaggedMove, MistakeLabel } from '../lib/analysis/types'
+import type { Classifier } from '../lib/analysis/mistakeDetails'
+import type { Engine } from '../lib/analysis/types'
 import type { GameStore } from '../lib/store'
 
 /** While analysis runs, the rest of the screen is refreshed at most this often. */
@@ -55,7 +56,7 @@ interface Props {
   /** Starts the engine. */
   createEngine: () => Promise<Engine>
   /** Labels each flagged move, when a classifier is available. */
-  classify?: (flagged: FlaggedMove) => MistakeLabel[]
+  classify?: Classifier
   /** Called when stored analyses may have changed. */
   onChange: () => void
 }

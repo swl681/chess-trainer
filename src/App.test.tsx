@@ -2,9 +2,13 @@ import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { openDB } from 'idb'
+import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
-import { fakeEngine, hangingEngine, scholarsMateScript } from './lib/__fixtures__/engine'
+import { analyseGame } from './lib/analysis/analyseGame'
+import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
+import { classifyMistake } from './lib/classify'
+import { fakeEngine, hangingEngine, scholarsMateScript, storedGame } from './lib/__fixtures__/engine'
 import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
 import { GameStore } from './lib/store'
 
@@ -136,18 +140,30 @@ it('analyses the imported games and lists the mistakes', async () => {
   expect(within(rows[0]).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
     'Date',
     'Move',
+    'Type',
     'Best move',
     'Severity',
+    'Phase',
   ])
   expect(within(rows[1]).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
     new Date(Date.UTC(2024, 2, 5)).toLocaleDateString(),
     '3... Nf6',
+    // From the app's own classifier: the mate on f7 was already threatened.
+    'Allowed mate, Missed threat',
     'g6',
     'Blunder',
+    'Opening',
   ])
+
+  // The summary counts the one mistake under each of its labels.
+  const tallies = (name: string) =>
+    within(mistakes.getByRole('list', { name })).getAllByRole('listitem').map((item) => item.textContent)
+  expect(mistakes.getByRole('heading', { name: 'What goes wrong most' })).toBeInTheDocument()
+  expect(tallies('Mistakes by type, most frequent first')).toEqual(['Missed threat 1', 'Allowed mate 1'])
+  expect(tallies('Mistakes by game phase')).toEqual(['Opening 1'])
 })
 
-it('lists the mistakes of both sides when the user colour is unknown, with their labels', async () => {
+it('lists the mistakes of both sides when the user colour is unknown, with an injected classifier', async () => {
   const script = (fen: string) =>
     // After 2. Qh5 the script calls White clearly worse, so that move is flagged too.
     fen.startsWith('rnbqkbnr/pppp1ppp/8/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR b')
@@ -166,9 +182,15 @@ it('lists the mistakes of both sides when the user colour is unknown, with their
   const rows = within(await panel('Your mistakes').findByRole('table')).getAllByRole('row')
   const cells = rows.map((row) => Array.from(row.children, (cell) => cell.textContent).slice(1))
   expect(cells).toEqual([
-    ['Move', 'Best move', 'Severity', 'Type'],
-    ['3... Nf6', 'g6', 'Blunder', 'Allowed mate, Missed threat'],
-    ['2. Qh5', '', 'Blunder', ''],
+    ['Move', 'Type', 'Best move', 'Severity', 'Phase'],
+    ['3... Nf6', 'Allowed mate, Missed threat', 'g6', 'Blunder', 'Opening'],
+    ['2. Qh5', 'Other', '', 'Blunder', 'Opening'],
+  ])
+  const types = within(panel('Your mistakes').getByRole('list', { name: 'Mistakes by type, most frequent first' }))
+  expect(types.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+    'Missed threat 1',
+    'Allowed mate 1',
+    'Other 1',
   ])
 })
 
@@ -310,4 +332,182 @@ it('ignores a slow earlier refresh that finishes after a newer one', async () =>
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(screen.getByText('1 of 1 game analysed. Nothing left to do.')).toBeInTheDocument()
   expect(panel('Your mistakes').getAllByRole('row')).toHaveLength(2)
+})
+
+it('works out labels and phases for mistakes stored by an earlier version, once', async () => {
+  // A game analysed before labels and phases existed: the mistake has neither.
+  const db = await GameStore.open()
+  const game = storedGame({ userColor: 'black', clocks: [6000, 6000, 5900, 5800, 5700, 5432, 5600] })
+  await db.addGames([game])
+  const { analysis, mistakes } = await analyseGame(game, { getEngine: () => fakeEngine(scholarsMateScript) })
+  await db.saveAnalysis(
+    analysis,
+    game.playedAt,
+    mistakes.map((flagged) => ({ ...flagged, labels: [] })),
+  )
+  expect((await db.listMistakes())[0]).not.toHaveProperty('phase')
+  db.close()
+
+  const classify = vi.fn(classifyMistake)
+  const first = render(<App createEngine={vi.fn()} classify={classify} />)
+  const cells = async () => {
+    const mistakes = within(await screen.findByRole('region', { name: 'Your mistakes' }))
+    return Array.from((await mistakes.findAllByRole('row'))[1].children, (cell) => cell.textContent).slice(1)
+  }
+  await vi.waitFor(async () =>
+    expect(await cells()).toEqual(['3... Nf6', 'Allowed mate, Missed threat', 'g6', 'Blunder', 'Opening']),
+  )
+  expect(classify).toHaveBeenCalledTimes(1)
+  first.unmount()
+
+  // The stored record was rewritten, with the clock, and the next visit does no more work.
+  const check = await GameStore.open()
+  expect((await check.listMistakes())[0]).toMatchObject({
+    labels: ['allowed-mate', 'missed-threat'],
+    phase: 'opening',
+    clockSeconds: 54.32,
+  })
+  check.close()
+  render(<App createEngine={vi.fn()} classify={classify} />)
+  expect(await cells()).toEqual(['3... Nf6', 'Allowed mate, Missed threat', 'g6', 'Blunder', 'Opening'])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(classify).toHaveBeenCalledTimes(1)
+})
+
+/** Stores a Scholar's Mate with `copies` unlabelled mistakes, as an earlier version of the app left them. */
+async function storeOldMistakes(copies: number) {
+  const db = await GameStore.open()
+  const game = storedGame({ userColor: 'black' })
+  await db.addGames([game])
+  const { analysis, mistakes } = await analyseGame(game, { getEngine: () => fakeEngine(scholarsMateScript) })
+  const many = Array.from({ length: copies }, (_, index) => ({ ...mistakes[0], ply: 5 + 2 * index, labels: [] }))
+  await db.saveAnalysis(analysis, game.playedAt, many)
+  db.close()
+}
+
+async function storedDetailsVersion() {
+  const db = await GameStore.open()
+  const version = await db.getSetting(DETAILS_SETTING)
+  db.close()
+  return version
+}
+
+/** Stands in for the Web Locks API and holds every request until `release` is called. */
+function heldLocks() {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const request = vi.fn(async (_name: string, options: { signal?: AbortSignal }, callback: () => Promise<unknown>) => {
+    await gate
+    if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    return callback()
+  })
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { locks: { request } }))
+  return { release, request }
+}
+
+it('says that mistake types are being worked out, and shows no "Other" until they are', async () => {
+  await storeOldMistakes(2)
+  const locks = heldLocks()
+  render(<App createEngine={vi.fn()} classify={() => ['hung-piece']} />)
+
+  const mistakes = within(await screen.findByRole('region', { name: 'Your mistakes' }))
+  expect(mistakes.getByRole('status')).toHaveTextContent(/^Working out mistake types…$/)
+  expect(mistakes.queryByRole('list', { name: 'Mistakes by type, most frequent first' })).not.toBeInTheDocument()
+  expect(mistakes.queryByText('Other')).not.toBeInTheDocument()
+  expect(mistakes.getAllByText('Not worked out yet')).toHaveLength(2)
+
+  locks.release()
+  const types = await mistakes.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  expect(within(types).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Hung piece 2'])
+  expect(mistakes.getByRole('status')).toBeEmptyDOMElement()
+  expect(mistakes.queryByText('Not worked out yet')).not.toBeInTheDocument()
+  expect(mistakes.getAllByText('Hung piece')).toHaveLength(3)
+})
+
+it('shows no status line when no stored mistake waits for its type', async () => {
+  render(<App createEngine={async () => fakeEngine(scholarsMateScript)} />)
+  await uploadPgn(SCHOLARS_MATE_PGN, 'TestUser')
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  await screen.findByText('Analysis finished. 1 game analysed.')
+
+  const mistakes = panel('Your mistakes')
+  await mistakes.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  expect(mistakes.getByRole('status')).toBeEmptyDOMElement()
+})
+
+it('refreshes the screen while mistake types are being worked out', async () => {
+  await storeOldMistakes(60)
+  // Every look at the clock is a second later, so each saved batch may refresh.
+  let clock = 1_800_000_000_000
+  vi.spyOn(Date, 'now').mockImplementation(() => (clock += 1000))
+  const loads = vi.spyOn(GameStore.prototype, 'mistakePatterns')
+  render(<App createEngine={vi.fn()} classify={() => ['hung-piece']} />)
+
+  const types = await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  expect(within(types).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Hung piece 60'])
+  // The first load, one per batch of 25 (three batches) and the last one.
+  expect(loads).toHaveBeenCalledTimes(5)
+})
+
+it('does not refresh more than once a second while mistake types are being worked out', async () => {
+  await storeOldMistakes(60)
+  const loads = vi.spyOn(GameStore.prototype, 'mistakePatterns')
+  render(<App createEngine={vi.fn()} classify={() => ['hung-piece']} />)
+
+  await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  // The whole run takes far less than a second here: the first load and the last.
+  expect(loads).toHaveBeenCalledTimes(2)
+})
+
+it('works out mistake types once under StrictMode', async () => {
+  await storeOldMistakes(3)
+  const classify = vi.fn(classifyMistake)
+  render(
+    <StrictMode>
+      <App createEngine={vi.fn()} classify={classify} />
+    </StrictMode>,
+  )
+
+  const types = await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  expect(within(types).getAllByRole('listitem')).not.toHaveLength(0)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(classify).toHaveBeenCalledTimes(3)
+  expect(await storedDetailsVersion()).toBe(DETAILS_VERSION)
+})
+
+it('stops working out mistake types when the screen is left, without recording completion', async () => {
+  await storeOldMistakes(3)
+  const locks = heldLocks()
+  const classify = vi.fn(classifyMistake)
+  const view = render(<App createEngine={vi.fn()} classify={classify} />)
+  await screen.findByText('Working out mistake types…')
+  await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(1))
+  expect(locks.request.mock.calls[0][1].signal?.aborted).toBe(false)
+
+  view.unmount()
+  expect(locks.request.mock.calls[0][1].signal?.aborted).toBe(true)
+  locks.release()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(classify).not.toHaveBeenCalled()
+  expect(await storedDetailsVersion()).toBeUndefined()
+})
+
+it('shows the types another tab worked out while this one waited', async () => {
+  await storeOldMistakes(2)
+  const locks = heldLocks()
+  render(<App createEngine={vi.fn()} classify={vi.fn()} />)
+  await screen.findByText('Working out mistake types…')
+
+  // The other tab finishes the work, then lets go of the lock.
+  const other = await GameStore.open()
+  const waiting = await other.listMistakes()
+  await other.saveMistakeDetails(
+    waiting.map((expected) => ({ expected, details: { labels: ['missed-pin' as const], phase: 'opening' as const } })),
+  )
+  await other.setSetting(DETAILS_SETTING, DETAILS_VERSION)
+  other.close()
+  locks.release()
+
+  const types = await screen.findByRole('list', { name: 'Mistakes by type, most frequent first' })
+  expect(within(types).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Missed pin 2'])
 })

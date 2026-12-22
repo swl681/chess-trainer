@@ -1,6 +1,8 @@
 import type { GameStore } from '../store'
 import { analyseGame, DEFAULT_DEPTH, UnreadableGameError, type AnalysedGame } from './analyseGame'
-import type { Engine, FlaggedMove, MistakeLabel } from './types'
+import { createYielder } from '../yieldToPage'
+import { mistakeDetailsForMoves, type Classifier } from './mistakeDetails'
+import type { Engine } from './types'
 
 /** How many un-analysed games are read from storage at a time. */
 const BATCH_SIZE = 20
@@ -64,7 +66,7 @@ export interface QueueOptions {
    * Labels each flagged move. Mistakes are stored without labels when it is
    * absent, and a move it throws on is stored without labels too.
    */
-  classify?: (flagged: FlaggedMove) => MistakeLabel[]
+  classify?: Classifier
   /** Engine search depth in plies. Default 10. */
   depth?: number
   /** Stops the run. The game in progress is dropped and analysed again next time. */
@@ -84,6 +86,8 @@ export interface QueueResult {
 /**
  * Analyses every stored game that has no analysis yet, newest first, one at a
  * time, and saves each game's analysis and mistakes as soon as it is done.
+ * Each mistake is stored with its labels, game phase and clock (see
+ * `mistakeDetails`).
  *
  * The run can be stopped with the signal or by closing the page at any time.
  * Only the game in progress is lost, and the next run carries on with the
@@ -123,13 +127,7 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
     engine = undefined
   }
 
-  const labelsFor = (flagged: FlaggedMove): MistakeLabel[] => {
-    try {
-      return classify?.(flagged) ?? []
-    } catch {
-      return []
-    }
-  }
+  const pause = createYielder()
 
   let done = 0
   let skipped = 0
@@ -195,7 +193,10 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
         }
 
         if (result) {
-          const mistakes = result.mistakes.map((flagged) => ({ ...flagged, labels: labelsFor(flagged) }))
+          // Classifying is slow work on the main thread, so the page gets a
+          // turn in between. A game is saved whole or, when stopped here, not at all.
+          const mistakes = await mistakeDetailsForMoves(game, result.mistakes, { classify, pause, signal })
+          if (mistakes === null) break
           await store.saveAnalysis(result.analysis, game.playedAt, mistakes)
         } else {
           await store.saveAnalysis(
