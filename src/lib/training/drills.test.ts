@@ -71,6 +71,29 @@ describe('the fixtures', () => {
   })
 })
 
+describe('the replay of a game', () => {
+  it('gives the builders the same moves as movesFromSan', () => {
+    // Castling, captures, checks, a mate and both colours: the drills built
+    // from the mistakes of `findMistakes` only exist when every position matches.
+    for (const fixture of [scandinavian(), scotch(), scholars(), legals()]) {
+      const played = movesFromSan(fixture.game.moves)
+      for (const drill of all(fixture)) {
+        expect(played[drill.ply].fenBefore).toBe(drill.fen)
+        const san = drill.kind === 'find-better-move' ? drill.playedSan : drill.kind === 'safe-or-blunder' ? drill.candidateSan : null
+        if (san !== null) expect(played[drill.ply].san).toBe(san)
+      }
+    }
+  })
+
+  it('builds nothing, without replaying, when the user has no flagged move', () => {
+    const { game, analysis, mistakes } = scotch('white')
+    // Even a game that cannot be replayed is no problem then.
+    expect(buildDrills({ ...game, moves: 'e4 Qh7' }, analysis, mistakes)).toEqual([])
+    expect(buildDrills({ ...game, moves: 'e4 Qh7', userColor: 'black' }, analysis, mistakes)).toEqual([])
+    expect(buildDrills(game, analysis, [])).toEqual([])
+  })
+})
+
 describe('findBetterMoveDrills', () => {
   it('builds one drill per mistake or blunder of the user that has a different legal best move', () => {
     const { game, mistakes } = scandinavian()

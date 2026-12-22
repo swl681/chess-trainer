@@ -16,7 +16,7 @@ import { forcedMateFor, winChance } from '../analysis/winChance'
 import { MIN_MATERIAL } from '../classify'
 import { PIECE_VALUE, afterPass, matesInOne, seeMove, tryMove, winningCaptures } from '../classify/board'
 import type { StoredGame } from '../game'
-import { movesFromSan, type PlayedMove } from '../position'
+import type { PlayedMove } from '../position'
 import type { LabelledMistake } from '../store'
 import type {
   BoardColor,
@@ -151,12 +151,32 @@ interface GameContext {
   moves: PlayedMove[]
 }
 
-/** The game replayed, or undefined when no drills can be built from it. */
-function contextOf(game: StoredGame): GameContext | undefined {
+/**
+ * The moves of a game with the positions around them, like `movesFromSan`,
+ * but taken from each move as it is made, so the game is gone through once.
+ * Throws when a move is illegal or cannot be read.
+ */
+function replay(moves: string): PlayedMove[] {
+  const chess = new Chess()
+  const sans = moves.split(/\s+/).filter((san) => san !== '')
+  return sans.map((san, ply) => {
+    const move = chess.move(san, { strict: true })
+    return { ply, fenBefore: move.before, fenAfter: move.after, san: move.san, uci: uciOf(move), color: move.color }
+  })
+}
+
+/**
+ * The game replayed, or undefined when no drills can be built from it. Every
+ * drill starts from a flagged move of the user, so a game without one is not
+ * even replayed.
+ */
+function contextOf(game: StoredGame, mistakes: readonly DrillMistake[]): GameContext | undefined {
   if (game.userColor === undefined) return undefined
+  const side = SIDE_OF[game.userColor]
+  if (!mistakes.some((mistake) => mistake.color === side)) return undefined
   let moves: PlayedMove[]
   try {
-    moves = movesFromSan(game.moves)
+    moves = replay(game.moves)
   } catch {
     return undefined
   }
@@ -331,6 +351,8 @@ interface SafeCandidate {
   tier: number
   /** Value of the piece that moved, in pawns. */
   value: number
+  /** Whether the move passes the costly checks on the board. */
+  sound: () => boolean
 }
 
 function hasValue(evaluation: PositionEval | undefined): boolean {
@@ -384,23 +406,34 @@ function safeCandidates(
     for (let step = 1; step <= calmMoves; step++) troubleAhead ||= badPlies.has(move.ply + 2 * step)
     if (troubleAhead) continue
 
+    // What follows is cheap: one position each, one move, one square.
     const before = new Chess(move.fenBefore)
-    // In check, or with one legal move, there was nothing to decide.
-    if (before.inCheck() || before.moves().length === 1) continue
+    // In check there was nothing to decide.
+    if (before.inCheck()) continue
     const made = legalMove(before, move.uci)
     if (!made) continue
-    if (seeMove(before, made) < 0) continue
     const after = new Chess(move.fenAfter)
-    if (after.isGameOver() || matesInOne(after).length > 0) continue
-    // The move must not leave anything else to be won, whether it was
-    // already hanging or not. The square the piece moved to is judged by
-    // `seeMove` above, which counts what the move itself took; a plain
-    // recapture there is a trade.
-    if (winningCaptures(after).some((capture) => capture.square !== made.to)) continue
     const attacked = after.attackers(made.to, opponent).length > 0
     const capture = made.captured !== undefined
     if (!attacked && !capture) continue
-    candidates.push({ move, tier: attacked ? (capture ? 0 : 1) : 2, value: PIECE_VALUE[made.piece] })
+    candidates.push({
+      move,
+      tier: attacked ? (capture ? 0 : 1) : 2,
+      value: PIECE_VALUE[made.piece],
+      // The rest lists every legal move of a position, which costs far more.
+      // It is only asked of the candidates that are about to be taken.
+      sound: () => {
+        // With one legal move there was nothing to decide either.
+        if (before.moves().length === 1) return false
+        if (seeMove(before, made) < 0) return false
+        if (after.isGameOver() || matesInOne(after).length > 0) return false
+        // The move must not leave anything else to be won, whether it was
+        // already hanging or not. The square the piece moved to is judged by
+        // `seeMove` above, which counts what the move itself took; a plain
+        // recapture there is a trade.
+        return !winningCaptures(after).some((threat) => threat.square !== made.to)
+      },
+    })
   }
   return candidates.sort((a, b) => a.tier - b.tier || b.value - a.value || a.move.ply - b.move.ply)
 }
@@ -453,8 +486,9 @@ function safeOrBlunder(
       options.safeMaxLoss ?? SAFE_MAX_LOSS,
       Number.isFinite(calm) ? Math.max(0, Math.floor(calm)) : 0,
     )
-    for (const { move } of candidates) {
+    for (const { move, sound } of candidates) {
       if (safe.length === wanted) break
+      if (!sound()) continue
       const drill: SafeOrBlunderDrill = {
         ...base,
         id: drillId('safe-or-blunder', context.gameId, move.ply),
@@ -493,7 +527,7 @@ function safeOrBlunder(
  * unknown or the moves cannot be replayed.
  */
 export function findBetterMoveDrills(game: StoredGame, mistakes: readonly DrillMistake[]): FindBetterMoveDrill[] {
-  const context = contextOf(game)
+  const context = contextOf(game, mistakes)
   return context ? findBetterMove(context, mistakes) : []
 }
 
@@ -516,7 +550,7 @@ export function findBetterMoveDrills(game: StoredGame, mistakes: readonly DrillM
  * unknown or the moves cannot be replayed.
  */
 export function spotThreatDrills(game: StoredGame, mistakes: readonly DrillMistake[]): SpotThreatDrill[] {
-  const context = contextOf(game)
+  const context = contextOf(game, mistakes)
   return context ? spotThreat(context, mistakes) : []
 }
 
@@ -574,7 +608,7 @@ export function safeOrBlunderDrills(
   mistakes: readonly DrillMistake[],
   options: SafeOrBlunderOptions = {},
 ): SafeOrBlunderDrill[] {
-  const context = contextOf(game)
+  const context = contextOf(game, mistakes)
   return context ? safeOrBlunder(context, analysis, mistakes, options) : []
 }
 
@@ -590,7 +624,7 @@ export function buildDrills(
   analysis: GameAnalysis | undefined,
   mistakes: readonly DrillMistake[],
 ): Drill[] {
-  const context = contextOf(game)
+  const context = contextOf(game, mistakes)
   if (!context) return []
   return [
     ...findBetterMove(context, mistakes),
