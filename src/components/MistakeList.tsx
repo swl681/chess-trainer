@@ -1,3 +1,4 @@
+import { knownLabels, MISTAKE_LABELS } from '../lib/analysis/mistakeDetails'
 import type { GamePhase, MistakeLabel, Severity } from '../lib/analysis/types'
 import { numberedMove, sanFromUci } from '../lib/moveText'
 import type { MistakePatterns, SeverityCounts, StoredMistake } from '../lib/store'
@@ -32,6 +33,9 @@ const LABEL_NAME: Record<MistakeLabel, string> = {
 /** Shown for a mistake that no rule could name. */
 const OTHER = 'Other'
 
+/** Shown instead, while mistakes are still being given their types. */
+const PENDING = 'Not worked out yet'
+
 const PHASES: GamePhase[] = ['opening', 'middlegame', 'endgame']
 
 const PHASE_NAME: Record<GamePhase, string> = {
@@ -46,7 +50,7 @@ const PHASE_NAME: Record<GamePhase, string> = {
  * to work on.
  */
 function labelCounts(patterns: MistakePatterns): { name: string; count: number }[] {
-  const rows = (Object.keys(LABEL_NAME) as MistakeLabel[])
+  const rows = MISTAKE_LABELS
     .map((label) => ({ name: LABEL_NAME[label], count: patterns.labels[label] ?? 0 }))
     // The sort is stable, so equal counts keep the order of the list above.
     .sort((a, b) => b.count - a.count)
@@ -54,8 +58,14 @@ function labelCounts(patterns: MistakePatterns): { name: string; count: number }
   return rows.filter((row) => row.count > 0)
 }
 
-function labelText(labels: MistakeLabel[]): string {
-  return labels.length === 0 ? OTHER : labels.map((label) => LABEL_NAME[label] ?? label).join(', ')
+/**
+ * The kinds of a mistake in words. A label this version of the app does not
+ * know (a newer version stored it) is left out, never shown as it is stored.
+ * With nothing left, the mistake is "Other", or `none` when given.
+ */
+function labelText(labels: readonly string[], none: string = OTHER): string {
+  const known = knownLabels(labels)
+  return known.length === 0 ? none : known.map((label) => LABEL_NAME[label]).join(', ')
 }
 
 function date(playedAt: number): string {
@@ -71,10 +81,16 @@ interface Props {
   patterns: MistakePatterns
   /** How many games have been analysed. */
   analysed: number
+  /**
+   * Mistakes stored by an earlier version are still being given their types
+   * and phases. Until that is done the type summary is not shown, because a
+   * mistake without a type would wrongly count as "Other".
+   */
+  typesPending?: boolean
 }
 
 /** Summarises the stored mistakes by severity and lists the newest ones. */
-export function MistakeList({ mistakes, counts, patterns, analysed }: Props) {
+export function MistakeList({ mistakes, counts, patterns, analysed, typesPending = false }: Props) {
   const total = counts.blunder + counts.mistake + counts.inaccuracy
   const kinds = labelCounts(patterns)
   const phases = PHASES.filter((phase) => patterns.phases[phase] > 0)
@@ -98,25 +114,31 @@ export function MistakeList({ mistakes, counts, patterns, analysed }: Props) {
             ))}
           </ul>
           <h3>What goes wrong most</h3>
-          <div className="patterns">
-            <ol className="tally" aria-label="Mistakes by type, most frequent first">
-              {kinds.map(({ name, count }) => (
-                <li key={name}>
-                  <span>{name}</span> <strong>{count.toLocaleString()}</strong>
-                </li>
-              ))}
-            </ol>
-            {phases.length > 0 && (
-              <ul className="tally" aria-label="Mistakes by game phase">
-                {phases.map((phase) => (
-                  <li key={phase}>
-                    <span>{PHASE_NAME[phase]}</span> <strong>{patterns.phases[phase].toLocaleString()}</strong>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-          <p className="hint">A mistake can be of more than one type.</p>
+          {/* The text never changes while it is shown, so it is announced once. */}
+          <div role="status">{typesPending && <p>Working out mistake types…</p>}</div>
+          {!typesPending && (
+            <>
+              <div className="patterns">
+                <ol role="list" className="tally" aria-label="Mistakes by type, most frequent first">
+                  {kinds.map(({ name, count }) => (
+                    <li key={name}>
+                      <span>{name}</span> <strong>{count.toLocaleString()}</strong>
+                    </li>
+                  ))}
+                </ol>
+                {phases.length > 0 && (
+                  <ul role="list" className="tally" aria-label="Mistakes by game phase">
+                    {phases.map((phase) => (
+                      <li key={phase}>
+                        <span>{PHASE_NAME[phase]}</span> <strong>{patterns.phases[phase].toLocaleString()}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <p className="hint">A mistake can be of more than one type.</p>
+            </>
+          )}
           <h3>Latest mistakes</h3>
           {total > mistakes.length && <p>Showing the latest {mistakes.length}.</p>}
           <div className="table-scroll">
@@ -136,7 +158,7 @@ export function MistakeList({ mistakes, counts, patterns, analysed }: Props) {
                   <tr key={mistake.id}>
                     <td>{date(mistake.playedAt)}</td>
                     <td>{numberedMove(mistake.ply, mistake.san)}</td>
-                    <td>{labelText(mistake.labels)}</td>
+                    <td>{labelText(mistake.labels, typesPending ? PENDING : OTHER)}</td>
                     <td>{mistake.bestMove ? sanFromUci(mistake.fenBefore, mistake.bestMove) : ''}</td>
                     <td className={`severity-${mistake.severity}`}>{SEVERITY_NAME[mistake.severity]}</td>
                     <td>{mistake.phase ? PHASE_NAME[mistake.phase] : ''}</td>

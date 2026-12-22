@@ -3,7 +3,7 @@ import { AnalysisPanel } from './components/AnalysisPanel'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
 import { MISTAKES_SHOWN, MistakeList } from './components/MistakeList'
-import { backfillMistakeDetails } from './lib/analysis/backfill'
+import { backfillMistakeDetails, mistakeDetailsPending } from './lib/analysis/backfill'
 import type { Classifier } from './lib/analysis/mistakeDetails'
 import type { Engine } from './lib/analysis/types'
 import { classifyMistake } from './lib/classify'
@@ -52,6 +52,9 @@ async function load(db: GameStore): Promise<Stored> {
   return { games, total, analysed, failed, mistakes, counts, patterns }
 }
 
+/** While old mistakes are brought up to date, the screen is refreshed at most this often. */
+const BACKFILL_REFRESH_MS = 1000
+
 const startStockfish = () => createStockfishEngine()
 
 interface Props {
@@ -67,6 +70,14 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
   const [blocked, setBlocked] = useState(false)
   /** Number of the newest load from storage. Results of older loads are dropped. */
   const latestLoad = useRef(0)
+  /** Whether stored mistakes are still waiting for their types and phases. */
+  const [typesPending, setTypesPending] = useState(false)
+  const wasPending = useRef(false)
+  // The newest classifier, without restarting work when a parent passes a new function.
+  const classifier = useRef(classify)
+  useEffect(() => {
+    classifier.current = classify
+  }, [classify])
   const [stored, setStored] = useState<Stored>(NOTHING_STORED)
   const { games, total } = stored
   const [username, setUsername] = useState('')
@@ -83,9 +94,15 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
       .then(async (db) => {
         opened = db
         const request = ++latestLoad.current
-        const [saved, found] = await Promise.all([db.getSetting('username'), load(db)])
+        const [saved, found, pending] = await Promise.all([
+          db.getSetting('username'),
+          load(db),
+          mistakeDetailsPending(db),
+        ])
         if (cancelled) return db.close()
         setBlocked(false)
+        wasPending.current = pending
+        setTypesPending(pending)
         setUsername(saved ?? '')
         if (request === latestLoad.current) setStored(found)
         setStore(db)
@@ -102,30 +119,48 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
     }
   }, [])
 
-  const refresh = useCallback(() => {
+  /** Reads everything again from storage. Resolves when the screen has the result. */
+  const refresh = useCallback(async () => {
     if (!store) return
     // Refreshes can overlap (an import ending while the analysis reports a
     // finished game). Only the newest one may update the screen.
     const request = ++latestLoad.current
-    load(store)
-      .then((found) => {
-        if (request === latestLoad.current) setStored(found)
-      })
-      .catch(() => setStoreError(true))
+    try {
+      const found = await load(store)
+      if (request === latestLoad.current) setStored(found)
+    } catch {
+      setStoreError(true)
+    }
   }, [store])
-
   // Mistakes stored by an earlier version of the app have no labels and no
-  // game phase. They are worked out once, here, without the engine.
+  // game phase. They are worked out once, here, without the engine. Leaving
+  // the screen stops the work, and the next visit continues it.
   useEffect(() => {
     if (!store) return
-    backfillMistakeDetails(store, classify)
-      .then((rewritten) => {
-        if (rewritten > 0) refresh()
+    const controller = new AbortController()
+    let refreshed = Date.now()
+    backfillMistakeDetails(store, {
+      classify: (flagged) => classifier.current(flagged),
+      signal: controller.signal,
+      onProgress: () => {
+        if (controller.signal.aborted || Date.now() - refreshed < BACKFILL_REFRESH_MS) return
+        refreshed = Date.now()
+        void refresh()
+      },
+    })
+      .then(async (result) => {
+        if (controller.signal.aborted || !result.completed) return
+        // The summary appears only once the screen has the finished data.
+        // Another tab may have done the work, so this one read old data.
+        if (result.rewritten > 0 || wasPending.current) await refresh()
+        wasPending.current = false
+        if (!controller.signal.aborted) setTypesPending(false)
       })
       .catch(() => {
-        // Nothing is lost: the next visit tries again.
+        // Nothing is lost: the next visit continues.
       })
-  }, [store, classify, refresh])
+    return () => controller.abort()
+  }, [store, refresh])
 
   // The span of games already imported for the typed username decides whether
   // the import fetches only new games.
@@ -184,6 +219,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake }: Prop
             counts={stored.counts}
             patterns={stored.patterns}
             analysed={stored.analysed}
+            typesPending={typesPending}
           />
           <GameList games={games} total={total} />
         </>

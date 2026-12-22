@@ -1,6 +1,7 @@
 import type { GameStore } from '../store'
 import { analyseGame, DEFAULT_DEPTH, UnreadableGameError, type AnalysedGame } from './analyseGame'
-import { mistakeDetails, type Classifier } from './mistakeDetails'
+import { createYielder } from '../yieldToPage'
+import { mistakeDetailsForMoves, type Classifier } from './mistakeDetails'
 import type { Engine } from './types'
 
 /** How many un-analysed games are read from storage at a time. */
@@ -126,6 +127,8 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
     engine = undefined
   }
 
+  const pause = createYielder()
+
   let done = 0
   let skipped = 0
   let total = 0
@@ -190,7 +193,10 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
         }
 
         if (result) {
-          const mistakes = result.mistakes.map((flagged) => ({ ...flagged, ...mistakeDetails(game, flagged, classify) }))
+          // Classifying is slow work on the main thread, so the page gets a
+          // turn in between. A game is saved whole or, when stopped here, not at all.
+          const mistakes = await mistakeDetailsForMoves(game, result.mistakes, { classify, pause, signal })
+          if (mistakes === null) break
           await store.saveAnalysis(result.analysis, game.playedAt, mistakes)
         } else {
           await store.saveAnalysis(

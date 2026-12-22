@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react'
 import { expect, it } from 'vitest'
-import type { MistakePatterns } from '../lib/store'
+import type { MistakePatterns, StoredMistake } from '../lib/store'
 import { MistakeList } from './MistakeList'
 
 const COUNTS = { blunder: 3, mistake: 2, inaccuracy: 1 }
@@ -71,4 +71,79 @@ it('shows no summary when there are no mistakes', () => {
 
   expect(screen.getByText('No mistakes found in the games analysed so far.')).toBeInTheDocument()
   expect(screen.queryByRole('heading', { name: 'What goes wrong most' })).not.toBeInTheDocument()
+})
+
+function stored(ply: number, labels: string[], phase?: StoredMistake['phase']): StoredMistake {
+  const mistake: StoredMistake = {
+    id: `g:${ply}`,
+    gameId: 'g',
+    playedAt: 0,
+    ply,
+    color: ply % 2 === 0 ? 'w' : 'b',
+    san: 'Nf3',
+    uci: 'g1f3',
+    fenBefore: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    fenAfter: 'after',
+    evalBefore: { cp: 0 },
+    evalAfter: { cp: -300 },
+    winChanceLoss: 0.3,
+    severity: 'blunder',
+    missedMate: false,
+    allowedMate: false,
+    labels: labels as StoredMistake['labels'],
+  }
+  if (phase) mistake.phase = phase
+  return mistake
+}
+
+const NO_PATTERNS: MistakePatterns = {
+  labels: { 'hung-piece': 2 },
+  unlabelled: 2,
+  phases: { opening: 4, middlegame: 0, endgame: 0 },
+}
+
+function types(): (string | null)[] {
+  return screen
+    .getAllByRole('row')
+    .slice(1)
+    .map((row) => row.children[2].textContent)
+}
+
+it('never shows a label this version does not know as it is stored', () => {
+  const mistakes = [
+    stored(0, ['missed-zwischenzug'], 'opening'),
+    stored(2, ['missed-zwischenzug', 'hung-piece'], 'opening'),
+    stored(4, [], 'opening'),
+    stored(6, ['hung-piece', 'missed-pin'], 'opening'),
+  ]
+  render(<MistakeList mistakes={mistakes} counts={COUNTS} patterns={NO_PATTERNS} analysed={1} />)
+
+  expect(types()).toEqual(['Other', 'Hung piece', 'Other', 'Hung piece, Missed pin'])
+  expect(screen.queryByText(/zwischenzug/)).not.toBeInTheDocument()
+  expect(tally('Mistakes by type, most frequent first')).toEqual(['Hung piece 2', 'Other 2'])
+})
+
+it('keeps list semantics on the unstyled lists', () => {
+  render(<MistakeList mistakes={[]} counts={COUNTS} patterns={NO_PATTERNS} analysed={1} />)
+  expect(screen.getByRole('list', { name: 'Mistakes by type, most frequent first' })).toHaveAttribute('role', 'list')
+  expect(screen.getByRole('list', { name: 'Mistakes by game phase' })).toHaveAttribute('role', 'list')
+})
+
+it('shows a status line instead of the type summary while types are being worked out', () => {
+  const mistakes = [stored(0, []), stored(2, ['hung-piece'], 'opening')]
+  const view = render(
+    <MistakeList mistakes={mistakes} counts={COUNTS} patterns={NO_PATTERNS} analysed={1} typesPending />,
+  )
+
+  expect(screen.getByRole('status')).toHaveTextContent(/^Working out mistake types…$/)
+  expect(screen.queryByRole('list', { name: 'Mistakes by type, most frequent first' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('list', { name: 'Mistakes by game phase' })).not.toBeInTheDocument()
+  // A mistake without a type is not called "Other" yet.
+  expect(types()).toEqual(['Not worked out yet', 'Hung piece'])
+  expect(screen.queryByText('Other')).not.toBeInTheDocument()
+
+  view.rerender(<MistakeList mistakes={mistakes} counts={COUNTS} patterns={NO_PATTERNS} analysed={1} />)
+  expect(screen.getByRole('status')).toBeEmptyDOMElement()
+  expect(tally('Mistakes by type, most frequent first')).toEqual(['Hung piece 2', 'Other 2'])
+  expect(types()).toEqual(['Other', 'Hung piece'])
 })

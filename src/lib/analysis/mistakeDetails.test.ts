@@ -1,8 +1,8 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { BEFORE_BLUNDER_FEN, BEFORE_MATE_FEN } from '../__fixtures__/engine'
 import { classifyMistake } from '../classify'
-import { mistakeDetails } from './mistakeDetails'
+import { knownLabels, mistakeDetails, mistakeDetailsForMoves, MISTAKE_LABELS } from './mistakeDetails'
 import type { FlaggedMove } from './types'
 
 /** Black's 3... Nf6 in Scholar's Mate, which allows mate on f7. */
@@ -69,5 +69,52 @@ describe('mistakeDetails', () => {
     expect(mistakeDetails({}, nf6())).not.toHaveProperty('clockSeconds')
     expect(mistakeDetails({ clocks: [] }, nf6())).not.toHaveProperty('clockSeconds')
     expect(mistakeDetails({ clocks: [60000, 60000] }, nf6())).not.toHaveProperty('clockSeconds')
+  })
+})
+
+describe('mistakeDetailsForMoves', () => {
+  it('works out every move, giving the page a turn before each', async () => {
+    const pause = vi.fn(async () => {})
+    const moves = [nf6(), nf6({ ply: 7 }), nf6({ ply: 9 })]
+    const result = await mistakeDetailsForMoves({ clocks: [1, 2, 3, 4, 5, 600] }, moves, {
+      classify: () => ['hung-piece'],
+      pause,
+    })
+
+    expect(pause).toHaveBeenCalledTimes(3)
+    expect(result).toEqual([
+      { ...moves[0], labels: ['hung-piece'], phase: 'opening', clockSeconds: 6 },
+      { ...moves[1], labels: ['hung-piece'], phase: 'opening' },
+      { ...moves[2], labels: ['hung-piece'], phase: 'opening' },
+    ])
+  })
+
+  it('returns null when stopped, also during a pause', async () => {
+    const controller = new AbortController()
+    const classify = vi.fn((): ['hung-piece'] => ['hung-piece'])
+    let pauses = 0
+    const pause = async () => {
+      if (++pauses === 2) controller.abort()
+    }
+
+    const result = await mistakeDetailsForMoves({}, [nf6(), nf6({ ply: 7 }), nf6({ ply: 9 })], {
+      classify,
+      pause,
+      signal: controller.signal,
+    })
+    expect(result).toBeNull()
+    expect(classify).toHaveBeenCalledTimes(1)
+  })
+
+  it('gives an empty list for no moves', async () => {
+    expect(await mistakeDetailsForMoves({}, [], { pause: async () => {} })).toEqual([])
+  })
+})
+
+describe('knownLabels', () => {
+  it('keeps the labels this version knows, in order', () => {
+    expect(knownLabels(['missed-zwischenzug', 'missed-pin', 'hung-piece'])).toEqual(['missed-pin', 'hung-piece'])
+    expect(knownLabels([])).toEqual([])
+    expect(MISTAKE_LABELS).toHaveLength(9)
   })
 })

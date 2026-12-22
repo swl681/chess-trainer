@@ -2,6 +2,29 @@ import { gamePhase } from '../classify'
 import type { StoredGame } from '../game'
 import type { FlaggedMove, GamePhase, MistakeLabel } from './types'
 
+/**
+ * Every label this version of the app knows. A stored mistake can carry a
+ * label that is not in this list when a newer version of the app wrote it.
+ */
+export const MISTAKE_LABELS = Object.keys({
+  'hung-piece': true,
+  'missed-capture': true,
+  'missed-threat': true,
+  'missed-mate': true,
+  'allowed-mate': true,
+  'missed-fork': true,
+  'missed-pin': true,
+  'missed-skewer': true,
+  'missed-discovered-attack': true,
+} satisfies Record<MistakeLabel, true>) as MistakeLabel[]
+
+const KNOWN_LABELS: ReadonlySet<string> = new Set(MISTAKE_LABELS)
+
+/** The labels of a stored mistake that this version of the app knows. */
+export function knownLabels(labels: readonly string[]): MistakeLabel[] {
+  return labels.filter((label): label is MistakeLabel => KNOWN_LABELS.has(label))
+}
+
 /** Labels a flagged move. `classifyMistake` in the app, a stand-in in tests. */
 export type Classifier = (flagged: FlaggedMove) => MistakeLabel[]
 
@@ -50,4 +73,26 @@ export function mistakeDetails(
   const clock = game.clocks?.[flagged.ply]
   if (typeof clock === 'number' && Number.isFinite(clock)) details.clockSeconds = clock / 100
   return details
+}
+
+/**
+ * Works out the details of several flagged moves of one game, giving the
+ * page a turn whenever `pause` decides the work has run long enough (see
+ * `createYielder`). Classifying a move takes tens of milliseconds, so doing
+ * a whole game in one go would freeze the page.
+ *
+ * Returns `null` when the signal aborts before the work is finished.
+ */
+export async function mistakeDetailsForMoves<Move extends FlaggedMove>(
+  game: Pick<StoredGame, 'division' | 'clocks'>,
+  moves: Move[],
+  options: { classify?: Classifier; pause: () => Promise<void>; signal?: AbortSignal },
+): Promise<(Move & MistakeDetails)[] | null> {
+  const result: (Move & MistakeDetails)[] = []
+  for (const move of moves) {
+    await options.pause()
+    if (options.signal?.aborted) return null
+    result.push({ ...move, ...mistakeDetails(game, move, options.classify) })
+  }
+  return options.signal?.aborted ? null : result
 }

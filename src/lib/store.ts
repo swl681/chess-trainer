@@ -1,4 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { knownLabels } from './analysis/mistakeDetails'
 import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { StoredGame } from './game'
 
@@ -41,7 +42,10 @@ export type SeverityCounts = Record<Severity, number>
 export interface MistakePatterns {
   /** Mistakes per label. A mistake with several labels counts under each. */
   labels: Partial<Record<MistakeLabel, number>>
-  /** Mistakes without any label. */
+  /**
+   * Mistakes without any label that this version of the app knows: no rule
+   * named them, or only a newer version of the app can.
+   */
   unlabelled: number
   /** Mistakes per game phase. Records without a phase are not counted. */
   phases: Record<GamePhase, number>
@@ -331,9 +335,10 @@ export class GameStore {
     const patterns: MistakePatterns = { labels: {}, unlabelled: 0, phases: { opening: 0, middlegame: 0, endgame: 0 } }
     let cursor = await this.db.transaction('mistakes').store.openCursor()
     while (cursor) {
-      const { labels, phase } = cursor.value
-      if (labels.length === 0) patterns.unlabelled++
-      for (const label of new Set(labels)) patterns.labels[label] = (patterns.labels[label] ?? 0) + 1
+      const { phase } = cursor.value
+      const labels = new Set(knownLabels(cursor.value.labels))
+      if (labels.size === 0) patterns.unlabelled++
+      for (const label of labels) patterns.labels[label] = (patterns.labels[label] ?? 0) + 1
       if (phase !== undefined) patterns.phases[phase]++
       cursor = await cursor.continue()
     }
@@ -357,18 +362,24 @@ export class GameStore {
 
   /**
    * Replaces the labels, phase and clock of stored mistakes, in one
-   * transaction. Everything else on each record is kept. A mistake that is
-   * no longer stored is skipped. Returns the number of records rewritten.
+   * transaction. Everything else on each record is kept.
+   *
+   * `expected` is the record the new details were worked out from. When the
+   * stored record is no longer exactly that one (the game was analysed again
+   * in the meantime, or the mistake is gone), the update is skipped, so
+   * details of an older move never land on a newer record.
+   *
+   * Returns the number of records rewritten.
    */
-  async saveMistakeDetails(updates: { id: string; details: MistakeDetailFields }[]): Promise<number> {
+  async saveMistakeDetails(updates: { expected: StoredMistake; details: MistakeDetailFields }[]): Promise<number> {
     const tx = this.db.transaction('mistakes', 'readwrite')
     // The rejection is reported through the awaits below.
     tx.done.catch(() => {})
     let rewritten = 0
     try {
-      for (const { id, details } of updates) {
-        const current = await tx.store.get(id)
-        if (!current) continue
+      for (const { expected, details } of updates) {
+        const current = await tx.store.get(expected.id)
+        if (!current || JSON.stringify(current) !== JSON.stringify(expected)) continue
         // Start from the record without the old values, so that a clock that
         // no longer applies does not stay behind.
         const { labels: _labels, phase: _phase, clockSeconds: _clock, ...rest } = current
@@ -385,6 +396,10 @@ export class GameStore {
       throw error
     }
     return rewritten
+  }
+
+  async deleteSetting(key: string): Promise<void> {
+    await this.db.delete('settings', key)
   }
 }
 

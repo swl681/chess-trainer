@@ -130,7 +130,9 @@ Done:
   mistake that no rule names counts as "Other".
 - Mistakes stored before labels existed are worked out once on the next
   visit, without the engine. The same happens again whenever the rules get a
-  new version number.
+  new version number. Meanwhile the screen says so and shows no type summary.
+  The work can be interrupted and continues where it stopped, and only one
+  tab does it at a time.
 
 Known limits:
 
@@ -139,8 +141,11 @@ Known limits:
 - Exchanges are counted on one square only. Threats that need more than one
   capture square, or an in-between move, are not seen.
 - Nothing except the mate labels is given when the mover was in check.
-- Classifying takes tens of milliseconds per move, so the one-time update of
-  a large collection of old mistakes takes a while. The page stays usable.
+- Classifying takes tens of milliseconds per move and runs on the main
+  thread, in slices of about 40 ms. The one-time update of a few thousand old
+  mistakes takes a minute or two, longer in a hidden tab.
+- A label stored by a newer version of the app is not shown by an older one.
+  Such a mistake counts as "Other" when it has no label the older one knows.
 - The clock is stored but not shown or counted yet.
 
 ### 5. Trainer

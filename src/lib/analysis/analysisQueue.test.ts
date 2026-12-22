@@ -400,6 +400,23 @@ describe('runAnalysisQueue', () => {
     expect((await store.listGameMistakes('lichess'))[0]).toMatchObject({ phase: 'middlegame', clockSeconds: 54.32 })
   })
 
+  it('saves nothing of a game when stopped while its mistakes are classified', async () => {
+    await store.addGames(GAMES)
+    const controller = new AbortController()
+    let calls = 0
+    // The second game's mistake is being classified when the user stops.
+    const classify = (): MistakeLabel[] => {
+      if (++calls === 2) controller.abort()
+      return ['hung-piece']
+    }
+
+    const result = await runAnalysisQueue({ store, createEngine: factory().createEngine, classify, signal: controller.signal })
+    expect(result).toEqual({ done: 1, skipped: 0, stopped: true })
+    expect(await analysedIds()).toEqual(['new'])
+    expect(await store.getAnalysis('mid')).toBeUndefined()
+    expect(await store.listGameMistakes('mid')).toEqual([])
+  })
+
   it('flags only the user moves when the user colour is known', async () => {
     await store.addGames([
       storedGame({ id: 'white', playedAt: 100, userColor: 'white' }),
