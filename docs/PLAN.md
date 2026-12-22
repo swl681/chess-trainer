@@ -172,7 +172,20 @@ Done:
   repeat only reads each game's analysis time.
 - A session has up to 10 drills, at most 5 of them new, picked from all due
   cards: overdue cards first, then new ones with the three kinds taking turns.
-  Two drills on the same move of the same game never share a session.
+  Two drills on the same move of the same game never share a session, and a
+  session takes at most two drills from one game.
+- Not every flagged move becomes a "find the better move" drill. A blunder
+  does, and a mistake only when it has a label. There is no drill when the
+  game was still clearly won after the move played, unless a mate in one or
+  two was missed, and none for the same best move again within 8 plies of an
+  earlier drill of the game.
+- A move is offered as a safe move only when the user was not in check, had
+  more than one legal move, and made no mistake or blunder on the next two
+  moves.
+- The rules for building drills have a version number
+  (`SYNC_VERSION`). Raising it makes the card sync go through every game
+  again: cards of drills that no longer exist are deleted, the others keep
+  their progress.
 - Find the better move: the user plays a move on the board. The best move, a
   mate and the move from the game are judged at once, any other move by the
   engine (depth 10), which is started the first time it is needed and kept
@@ -198,11 +211,22 @@ Known limits:
 - A game uploaded as PGN without a matching username has no known side and
   gives no drills. Uploading the file again does not change the stored game.
   Importing the same game by Lichess username does.
-- Several mistakes in a row in one game can give drills with the same answer,
-  for example a capture that stayed possible for four moves. Only drills on
-  the same move are kept apart, so such drills can follow each other.
-- In a position that is won anyway, a move that keeps the win but loses the
-  forced mate is judged wrong.
+- The same idea can still come up twice in one game: two drills count as the
+  same answer only when the best move starts and ends on the same squares, so
+  a mate on e5 by a queen that stood elsewhere two moves later is a second
+  drill.
+- A blunder without a label still gives a drill even when the best move is a
+  quiet one. Other good moves are accepted by the engine, but such a drill
+  teaches little about forcing moves.
+- A free capture missed in a position that stayed clearly won gives no drill,
+  because nothing short of a mate in one or two does there.
+- There is no matching rule for positions that were already lost, so "the
+  least bad move" can still be asked for.
+- Next to a missed mate in one or two, a move that keeps no forced mate at
+  all is judged wrong even when it wins easily. The first move of such a mate
+  can be a quiet one.
+- The rule that leaves out an only move as a safe move is not tested on its
+  own: in the test games an only move is always an answer to a check.
 - The message after a wrong move names the best move, so "try again" is
   practice at playing it, not a second guess.
 - Judging a move starts a second engine when an analysis is running at the
