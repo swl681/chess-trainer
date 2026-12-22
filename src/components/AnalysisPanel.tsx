@@ -1,0 +1,159 @@
+import { useEffect, useRef, useState } from 'react'
+import { EngineFailedError, runAnalysisQueue, type QueueProgress, type QueueResult } from '../lib/analysis/analysisQueue'
+import type { Engine, FlaggedMove, MistakeLabel } from '../lib/analysis/types'
+import type { GameStore } from '../lib/store'
+
+/** While analysis runs, the rest of the screen is refreshed at most this often. */
+const REFRESH_MS = 1000
+
+type Status =
+  | { kind: 'idle' }
+  | { kind: 'running'; progress: QueueProgress | null }
+  | { kind: 'done'; result: QueueResult }
+  | { kind: 'error'; message: string }
+
+function games(count: number): string {
+  return `${count.toLocaleString()} ${count === 1 ? 'game' : 'games'}`
+}
+
+function errorMessage(error: unknown): string {
+  const saved = 'The games analysed so far are saved.'
+  if (error instanceof EngineFailedError) {
+    const what = error.phase === 'start' ? 'could not be started' : 'is not working'
+    return `The chess engine ${what}, so the analysis was paused. ${saved} Start again to continue.`
+  }
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') {
+    return "This browser's storage is full, so no more analysis can be saved."
+  }
+  return `The analysis failed. ${saved} Start again to continue.`
+}
+
+/** Where the run is, in words. Shown next to the progress bar, not announced. */
+function describeProgress(progress: QueueProgress | null): string {
+  if (!progress || progress.total === 0) return ''
+  const game = Math.min(progress.done + 1, progress.total)
+  const current = progress.current
+  const position = current && current.positions > 0 ? `, position ${current.position} of ${current.positions}` : ''
+  return `Game ${game.toLocaleString()} of ${progress.total.toLocaleString()}${position}.`
+}
+
+/** Finished games plus the finished share of the game in progress. */
+function progressValue(progress: QueueProgress): number {
+  const current = progress.current
+  const part = current && current.positions > 0 ? current.position / current.positions : 0
+  return Math.min(progress.done + part, progress.total)
+}
+
+interface Props {
+  store: GameStore
+  /** All stored games. */
+  total: number
+  /** Stored games that have an analysis, including the ones that could not be analysed. */
+  analysed: number
+  /** Stored games that could not be analysed. */
+  failed: number
+  /** Starts the engine. */
+  createEngine: () => Promise<Engine>
+  /** Labels each flagged move, when a classifier is available. */
+  classify?: (flagged: FlaggedMove) => MistakeLabel[]
+  /** Called when stored analyses may have changed. */
+  onChange: () => void
+}
+
+/** Runs the analysis of the stored games and shows how far it is. */
+export function AnalysisPanel({ store, total, analysed, failed, createEngine, classify, onChange }: Props) {
+  const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  const abort = useRef<AbortController | null>(null)
+  const running = status.kind === 'running'
+  const waiting = Math.max(0, total - analysed)
+
+  // Leaving the screen stops the run. Finished games are already saved.
+  useEffect(() => () => abort.current?.abort(), [])
+
+  async function start() {
+    const controller = new AbortController()
+    abort.current = controller
+    let refreshed = Date.now()
+    let done = 0
+    setStatus({ kind: 'running', progress: null })
+    try {
+      const result = await runAnalysisQueue({
+        store,
+        createEngine,
+        classify,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setStatus({ kind: 'running', progress })
+          if (progress.done > done && Date.now() - refreshed >= REFRESH_MS) {
+            refreshed = Date.now()
+            onChange()
+          }
+          done = progress.done
+        },
+      })
+      setStatus({ kind: 'done', result })
+    } catch (error) {
+      setStatus({ kind: 'error', message: errorMessage(error) })
+    } finally {
+      abort.current = null
+      onChange()
+    }
+  }
+
+  return (
+    <section className="panel" aria-labelledby="analysis-heading">
+      <h2 id="analysis-heading">Analyse games</h2>
+      <p>
+        {total === 0
+          ? 'No games to analyse yet.'
+          : `${analysed.toLocaleString()} of ${games(total)} analysed${waiting === 0 ? '. Nothing left to do' : ''}.`}
+        {failed > 0 && ` ${games(failed)} could not be analysed and ${failed === 1 ? 'was' : 'were'} skipped.`}
+      </p>
+
+      <div className="actions">
+        <button type="button" disabled={running || waiting === 0} onClick={() => void start()}>
+          Start analysis
+        </button>
+        {running && (
+          <button type="button" className="secondary" onClick={() => abort.current?.abort()}>
+            Stop
+          </button>
+        )}
+      </div>
+
+      {/* The position counter changes many times a second, so it stays out of
+          the live region below. A screen reader gets it from the progress bar. */}
+      {running && status.progress && status.progress.total > 0 && (
+        <>
+          <progress
+            aria-label="Analysis progress"
+            aria-valuetext={describeProgress(status.progress)}
+            max={status.progress.total}
+            value={progressValue(status.progress)}
+          />
+          <p className="progress-text">{describeProgress(status.progress)}</p>
+        </>
+      )}
+      <div role="status" aria-live="polite">
+        {running && <p>Analysing your games…</p>}
+        {status.kind === 'done' && (
+          <p>
+            {status.result.stopped ? 'Analysis stopped. ' : 'Analysis finished. '}
+            {games(status.result.done - status.result.skipped)} analysed.
+            {status.result.stopped && ' Start again to continue.'}
+          </p>
+        )}
+      </div>
+      {status.kind === 'error' && (
+        <p role="alert" className="error">
+          {status.message}
+        </p>
+      )}
+
+      <p className="hint">
+        The analysis runs in this browser. Keep this page open while it works. You can stop at any time and continue
+        later.
+      </p>
+    </section>
+  )
+}

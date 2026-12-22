@@ -1,5 +1,34 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import type { FlaggedMove, GameAnalysis, MistakeLabel, Severity } from './analysis/types'
 import type { StoredGame } from './game'
+
+/**
+ * The stored analysis of one game. A game that could not be analysed (its
+ * moves cannot be replayed, or the engine failed on it twice) is stored with
+ * `error` set and no evaluations, so that it counts as dealt with and is not
+ * tried again.
+ */
+export interface StoredAnalysis extends GameAnalysis {
+  /** Why the game could not be analysed. Absent for a normal analysis. */
+  error?: string
+}
+
+/** A flagged move together with what kind of mistake it was. */
+export interface LabelledMistake extends FlaggedMove {
+  /** Empty when the move has not been classified. */
+  labels: MistakeLabel[]
+}
+
+/** One flagged move of one game, as kept in the browser. */
+export interface StoredMistake extends LabelledMistake {
+  /** `${gameId}:${ply}` */
+  id: string
+  gameId: string
+  /** Start time of the game, in milliseconds since the epoch. 0 when unknown. */
+  playedAt: number
+}
+
+export type SeverityCounts = Record<Severity, number>
 
 interface Schema extends DBSchema {
   games: {
@@ -15,7 +44,32 @@ interface Schema extends DBSchema {
     key: string
     value: string
   }
+  analyses: {
+    key: string
+    value: StoredAnalysis
+    indexes: {
+      /** Only the analyses that failed: records without `error` are not indexed. */
+      error: string
+    }
+  }
+  mistakes: {
+    key: string
+    value: StoredMistake
+    indexes: {
+      /** The mistakes of one game, in move order. */
+      game: [string, number]
+      /** All mistakes in time order: game start, then game, then move. */
+      newest: [number, string, number]
+      severity: string
+    }
+  }
 }
+
+/**
+ * Database version. Version 1 has `games` and `settings`. Version 2 adds
+ * `analyses` and `mistakes`.
+ */
+const DB_VERSION = 2
 
 export interface ImportedRange {
   count: number
@@ -33,13 +87,39 @@ export class GameStore {
     this.db = db
   }
 
-  static async open(name = 'chess-trainer'): Promise<GameStore> {
-    const db = await openDB<Schema>(name, 1, {
-      upgrade(database) {
-        const games = database.createObjectStore('games', { keyPath: 'id' })
-        games.createIndex('playedAt', 'playedAt')
-        games.createIndex('importedFor', ['importedFor', 'playedAt'])
-        database.createObjectStore('settings')
+  /**
+   * Opens the database, creating or upgrading it when needed.
+   *
+   * An upgrade has to wait while another tab still has the old version open.
+   * `onBlocked` is called when that happens, so the screen can ask the user to
+   * close the other tabs. The promise stays pending and resolves normally once
+   * they are closed.
+   */
+  static async open(name = 'chess-trainer', options: { onBlocked?: () => void } = {}): Promise<GameStore> {
+    const db = await openDB<Schema>(name, DB_VERSION, {
+      blocked() {
+        options.onBlocked?.()
+      },
+      upgrade(database, oldVersion) {
+        if (oldVersion < 1) {
+          const games = database.createObjectStore('games', { keyPath: 'id' })
+          games.createIndex('playedAt', 'playedAt')
+          games.createIndex('importedFor', ['importedFor', 'playedAt'])
+          database.createObjectStore('settings')
+        }
+        if (oldVersion < 2) {
+          const analyses = database.createObjectStore('analyses', { keyPath: 'gameId' })
+          analyses.createIndex('error', 'error')
+          const mistakes = database.createObjectStore('mistakes', { keyPath: 'id' })
+          mistakes.createIndex('game', ['gameId', 'ply'])
+          mistakes.createIndex('newest', ['playedAt', 'gameId', 'ply'])
+          mistakes.createIndex('severity', 'severity')
+        }
+      },
+      // A newer version of the app in another tab wants to upgrade the
+      // database. Let it, instead of blocking it for as long as this tab lives.
+      blocking() {
+        db.close()
       },
     })
     return new GameStore(db)
@@ -54,24 +134,33 @@ export class GameStore {
    * is left as it is and counted as a duplicate, with one exception: a copy
    * from the Lichess API replaces a copy of the same game from a PGN upload,
    * because it carries clocks and computer analysis that the PGN copy lacks.
+   * The analysis and the mistakes of the replaced copy are deleted with it,
+   * so the game is analysed again with what the new copy knows: the user's
+   * colour and the Lichess evaluations.
    *
    * The batch is saved as a whole or, on a storage error, not at all.
    */
   async addGames(games: StoredGame[]): Promise<{ added: number; duplicates: number }> {
-    const tx = this.db.transaction('games', 'readwrite')
+    const tx = this.db.transaction(['games', 'analyses', 'mistakes'], 'readwrite')
     // The rejection is reported through the awaits below.
     tx.done.catch(() => {})
+    const stored = tx.objectStore('games')
+    const mistakes = tx.objectStore('mistakes')
     let added = 0
     let duplicates = 0
     const seen = new Set<string>()
     try {
       for (const game of games) {
-        const existing = seen.has(game.id) ? game : await tx.store.get(game.id)
+        const existing = seen.has(game.id) ? game : await stored.get(game.id)
         if (!existing) {
-          await tx.store.add(game)
+          await stored.add(game)
           added++
         } else {
-          if (existing.source === 'pgn' && game.source === 'lichess') await tx.store.put(game)
+          if (existing.source === 'pgn' && game.source === 'lichess') {
+            await stored.put(game)
+            await tx.objectStore('analyses').delete(game.id)
+            for (const key of await mistakes.index('game').getAllKeys(gameRange(game.id))) await mistakes.delete(key)
+          }
           duplicates++
         }
         seen.add(game.id)
@@ -124,4 +213,101 @@ export class GameStore {
   async setSetting(key: string, value: string): Promise<void> {
     await this.db.put('settings', value, key)
   }
+
+  /**
+   * Stores the analysis of a game together with its flagged moves, replacing
+   * any earlier analysis and all earlier mistakes of that game. Everything is
+   * saved in one transaction: as a whole or, on a storage error, not at all.
+   *
+   * @param playedAt Start time of the game, copied onto each mistake so that
+   *   mistakes can be listed newest first.
+   */
+  async saveAnalysis(analysis: StoredAnalysis, playedAt: number, mistakes: LabelledMistake[]): Promise<void> {
+    const gameId = analysis.gameId
+    const tx = this.db.transaction(['analyses', 'mistakes'], 'readwrite')
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
+    const stored = tx.objectStore('mistakes')
+    try {
+      const old = await stored.index('game').getAllKeys(gameRange(gameId))
+      for (const key of old) await stored.delete(key)
+      await tx.objectStore('analyses').put(analysis)
+      for (const mistake of mistakes) {
+        await stored.put({ ...mistake, id: `${gameId}:${mistake.ply}`, gameId, playedAt })
+      }
+      await tx.done
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
+    }
+  }
+
+  getAnalysis(gameId: string): Promise<StoredAnalysis | undefined> {
+    return this.db.get('analyses', gameId)
+  }
+
+  /** Games that have been analysed, including those that could not be read. */
+  countAnalysedGames(): Promise<number> {
+    return this.db.count('analyses')
+  }
+
+  /** Games whose analysis was given up: see `StoredAnalysis.error`. */
+  countFailedAnalyses(): Promise<number> {
+    return this.db.countFromIndex('analyses', 'error')
+  }
+
+  /** Stored games that have no analysis yet, newest first. */
+  async listUnanalysedGames(limit?: number): Promise<StoredGame[]> {
+    const tx = this.db.transaction(['games', 'analyses'])
+    const analysed = new Set(await tx.objectStore('analyses').getAllKeys())
+    const games = tx.objectStore('games')
+    // Only keys are walked, so analysed games are never read from disk.
+    const ids: string[] = []
+    let cursor = await games.index('playedAt').openKeyCursor(null, 'prev')
+    while (cursor && (limit === undefined || ids.length < limit)) {
+      if (!analysed.has(cursor.primaryKey)) ids.push(cursor.primaryKey)
+      cursor = await cursor.continue()
+    }
+    const found = await Promise.all(ids.map((id) => games.get(id)))
+    return found.filter((game) => game !== undefined)
+  }
+
+  /** The flagged moves of one game, in move order. */
+  listGameMistakes(gameId: string): Promise<StoredMistake[]> {
+    return this.db.getAllFromIndex('mistakes', 'game', gameRange(gameId))
+  }
+
+  /**
+   * Flagged moves of all games, newest game first. Within a game the later
+   * moves come first.
+   */
+  async listMistakes(limit?: number): Promise<StoredMistake[]> {
+    const mistakes: StoredMistake[] = []
+    let cursor = await this.db.transaction('mistakes').store.index('newest').openCursor(null, 'prev')
+    while (cursor && (limit === undefined || mistakes.length < limit)) {
+      mistakes.push(cursor.value)
+      cursor = await cursor.continue()
+    }
+    return mistakes
+  }
+
+  /** How many flagged moves are stored, by severity. */
+  async countMistakesBySeverity(): Promise<SeverityCounts> {
+    const index = this.db.transaction('mistakes').store.index('severity')
+    const [inaccuracy, mistake, blunder] = await Promise.all([
+      index.count('inaccuracy'),
+      index.count('mistake'),
+      index.count('blunder'),
+    ])
+    return { inaccuracy, mistake, blunder }
+  }
+}
+
+/** The `game` index keys of one game's mistakes. */
+function gameRange(gameId: string): IDBKeyRange {
+  return IDBKeyRange.bound([gameId, -Infinity], [gameId, Infinity])
 }

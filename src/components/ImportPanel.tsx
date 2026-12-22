@@ -92,11 +92,15 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
   }
 
   async function runPgn(files: FileList | null) {
-    if (!files || files.length === 0) return
+    // Copied now: the caller clears the input, which empties the live list.
+    const chosen = Array.from(files ?? [])
+    if (chosen.length === 0) return
     setStatus({ kind: 'running', summary: null, cancellable: false })
     const total: ImportSummary = { added: 0, duplicates: 0, skipped: 0, failed: 0 }
     try {
-      for (const file of Array.from(files)) {
+      // Remember the name, so the field is filled in on the next visit.
+      if (name) await store.setSetting('username', name)
+      for (const file of chosen) {
         const summary = await importFromPgn(store, await file.text(), name || undefined)
         total.added += summary.added
         total.duplicates += summary.duplicates

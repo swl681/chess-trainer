@@ -69,6 +69,41 @@ Known limits:
 - Done when: tests with known positions confirm that hung pieces and missed
   mates are flagged and quiet good moves are not.
 
+Done:
+
+- "Analyse games" works through the games that have no analysis yet, newest
+  first, one at a time, with Stockfish at depth 10. Each game is saved as soon
+  as it is finished, so stopping or closing the page loses only the game in
+  progress and the next start continues with the rest.
+- A game with a complete Lichess analysis is not searched again. Only its
+  final position is searched when Lichess left it out.
+- Flagged moves are stored one record each (database version 2, stores
+  `analyses` and `mistakes`) and shown under "Your mistakes": counts by
+  severity and the latest 50. Only your own moves are flagged when the app
+  knows which side you played, otherwise both sides' moves.
+- The engine is downloaded only when a game needs it. If it fails it is
+  restarted once for that game. The run stops with a message only when the
+  engine cannot be started or a fresh engine does not work either.
+- A game that is replaced by its Lichess copy on a later import loses its old
+  analysis and is analysed again.
+
+Known limits:
+
+- Evaluation comments in uploaded PGN files are still not read, so uploaded
+  games are always analysed with the engine.
+- When Lichess left out the final position, a depth 10 evaluation is compared
+  with a deeper Lichess one for the last move only, which can flag or clear
+  that move wrongly.
+- A game that cannot be analysed (its moves cannot be replayed, or the engine
+  fails on it twice while a fresh engine still works) is stored as analysed
+  with an error and skipped for good.
+- Stored analyses are not redone when the depth or the thresholds change, and
+  there is no button to analyse a game again yet.
+- Mistakes carry no labels until classification (milestone 4) is plugged in.
+  Games analysed before that keep empty labels until they are analysed again.
+- Analysis runs only while the page is open, and two tabs analysing at the
+  same time would do the same work twice.
+
 ### 4. Classification
 
 Each flagged move gets one or more labels:

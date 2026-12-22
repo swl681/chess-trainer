@@ -7,6 +7,7 @@
   --accent: light-dark(#1d6fd8, #6aa9ff);
   --muted: light-dark(#5b6370, #a3abb8);
   --error: light-dark(#b3261e, #ff8a80);
+  --warning: light-dark(#8a5300, #f2b25c);
 }
 
 body {
@@ -114,4 +115,50 @@ td {
   text-align: left;
   white-space: nowrap;
   border-bottom: 1px solid var(--border);
+}
+
+progress {
+  display: block;
+  width: 100%;
+  margin-top: 0.75rem;
+  accent-color: var(--accent);
+}
+
+.progress-text {
+  margin: 0.25rem 0 0;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  margin: 0 0 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.counts strong {
+  font-size: 1.25rem;
+}
+
+.severity-blunder {
+  color: var(--error);
+}
+
+.severity-mistake {
+  color: var(--warning);
+}
+
+/* Phone width: keep the columns of a table on the screen where they fit. */
+@media (max-width: 30rem) {
+  table {
+    font-size: 0.85rem;
+  }
+
+  th,
+  td {
+    padding-right: 0.5rem;
+  }
 }
