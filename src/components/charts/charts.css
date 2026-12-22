@@ -1,0 +1,460 @@
+/*
+ * Styles of the charts. Colours come from the variables of the app (index.css)
+ * and from the chart variables below. Charts are drawn for the surface of a
+ * panel. One blue carries amounts; a stronger step of the same blue marks a
+ * part of an amount; text keeps the colours of text.
+ */
+:root {
+  /* The surface the charts sit on, used for the gaps and rings between marks. */
+  --chart-surface: var(--surface);
+  /* Bars, lines and dots. At least 3:1 against the surface in both schemes. */
+  --chart-mark: #2a80e2;
+  /* The marked part of a bar. At least 3:1 against the mark and the surface. */
+  --chart-mark-strong: light-dark(#0b2f66, #e0eefe);
+  /* A second series that is there for comparison. */
+  --chart-compare: var(--muted);
+  --chart-grid: var(--border);
+  --chart-better: light-dark(#17692b, #7fd992);
+  --chart-worse: var(--error);
+}
+
+/*
+ * A chart takes the width it is given: all of a block, an even share of a
+ * flex row, the track of a grid. It can shrink below its content.
+ */
+.chart {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+/* On the bare page instead of a panel. */
+.chart.chart-on-page {
+  --chart-surface: Canvas;
+}
+
+/*
+ * The layouts below follow the room the chart has, not the window. A
+ * container has no width of its own, so it is given one for a parent that
+ * shrinks to fit its content.
+ */
+.chart-body {
+  container-type: inline-size;
+  contain-intrinsic-inline-size: 15rem;
+}
+
+.chart + .chart {
+  margin-top: 1.25rem;
+}
+
+.chart .chart-title {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+}
+
+.chart-empty {
+  margin: 0;
+  color: var(--muted);
+}
+
+.chart-note {
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* Read out by a screen reader, takes no room on the screen. */
+.chart-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* BarList: a name and a value on one line, the bar below them. */
+.chart-bar-rows {
+  display: grid;
+  gap: 0.625rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chart-bar-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'label value'
+    'bar bar'
+    'note note';
+  gap: 0.125rem 0.75rem;
+  align-items: baseline;
+}
+
+.chart-bar-label {
+  grid-area: label;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chart-bar-value {
+  grid-area: value;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.chart-bar-share {
+  display: inline-block;
+  min-width: 2.75em;
+  margin-left: 0.375rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.chart-bar-track {
+  grid-area: bar;
+  display: flex;
+  gap: 2px;
+  height: 0.75rem;
+  align-self: center;
+}
+
+.chart-bar-fill {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  transition: width 0.3s ease;
+}
+
+.chart-bar-part {
+  /* A part above zero stays visible however small its share is. */
+  min-width: 2px;
+  background: var(--chart-mark);
+  transition: flex-grow 0.3s ease;
+}
+
+/* Square at the baseline, rounded at the end that shows the value. */
+.chart-bar-part:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.chart-bar-part.strong {
+  background: var(--chart-mark-strong);
+}
+
+.chart-bar-note {
+  grid-area: note;
+  min-width: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.chart-key {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  margin-right: 0.375rem;
+  border-radius: 2px;
+  background: var(--chart-mark-strong);
+}
+
+/* Room to spare: the name, the bar and the value side by side. */
+@container (min-width: 34rem) {
+  .chart-bar-row {
+    grid-template-columns: minmax(0, 12rem) minmax(0, 1fr) auto;
+    grid-template-areas:
+      'label bar value'
+      'note note note';
+  }
+
+  .chart-bar-value {
+    min-width: 5.5em;
+  }
+}
+
+/* TrendChart */
+.chart-trend-plot {
+  max-width: 40rem;
+}
+
+.chart-trend-plot svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+
+.chart-trend-plot text {
+  font-size: 12px;
+  fill: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-trend-plot text.chart-point-value {
+  fill: currentColor;
+  font-weight: 600;
+  /* A halo in the colour of the surface keeps the number clear of the line. */
+  paint-order: stroke;
+  stroke: var(--chart-surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.chart-grid-line {
+  stroke: var(--chart-grid);
+  stroke-width: 1;
+}
+
+.chart-line {
+  fill: none;
+  stroke: var(--chart-mark);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart-line.partial {
+  stroke-dasharray: 2 5;
+}
+
+.chart-line.compare {
+  stroke: var(--chart-compare);
+  stroke-dasharray: 6 4;
+  stroke-linecap: butt;
+}
+
+.chart-dot {
+  fill: var(--chart-mark);
+  stroke: var(--chart-surface);
+  stroke-width: 2;
+}
+
+/* An incomplete group: a ring instead of a dot. */
+.chart-dot.partial {
+  fill: var(--chart-surface);
+  stroke: var(--chart-mark);
+}
+
+.chart-dot.compare {
+  fill: var(--chart-compare);
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0 0 0.25rem;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85rem;
+}
+
+.chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.chart-legend svg {
+  flex: none;
+}
+
+.chart-y-label {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.chart-numbers-toggle {
+  margin-top: 0.5rem;
+}
+
+.chart-numbers {
+  margin-top: 0.5rem;
+  overflow-x: auto;
+}
+
+.chart th,
+.chart td {
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+/* StatTiles: two columns on a phone, more where there is room. */
+.chart-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin: 0;
+}
+
+@container (min-width: 34rem) {
+  .chart-tiles {
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  }
+}
+
+.chart-tile {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.chart-tile dt {
+  font-size: 0.85rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.chart-tile dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.chart-tile-value {
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.chart-tile-caption {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.chart-tile-direction {
+  font-size: 0.85rem;
+}
+
+.chart-tile-direction svg {
+  margin-right: 0.25rem;
+  vertical-align: -1px;
+}
+
+.chart-tile-direction.better {
+  color: var(--chart-better);
+}
+
+.chart-tile-direction.worse {
+  color: var(--chart-worse);
+}
+
+/* SegmentBar: each part has its own fill, in the order of the list below. */
+.chart-segments-bar {
+  display: flex;
+  gap: 2px;
+  height: 1.25rem;
+}
+
+.chart-segment {
+  min-width: 6px;
+  border-radius: 3px;
+  transition: flex-grow 0.3s ease;
+}
+
+.chart-fill-0 {
+  background: var(--chart-mark-strong);
+}
+
+.chart-fill-1 {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--chart-mark-strong) 0 2px,
+    var(--chart-mark) 2px 6px
+  );
+}
+
+.chart-fill-2 {
+  background: var(--chart-mark);
+}
+
+.chart-fill-3 {
+  box-shadow: inset 0 0 0 2px var(--chart-mark);
+  background: repeating-linear-gradient(
+    135deg,
+    var(--chart-mark) 0 2px,
+    var(--chart-surface) 2px 6px
+  );
+}
+
+.chart-fill-4 {
+  box-shadow: inset 0 0 0 2px var(--chart-mark);
+  background: var(--chart-surface);
+}
+
+.chart-segment-list {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chart-segment-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  align-items: baseline;
+}
+
+.chart-swatch {
+  width: 1rem;
+  height: 0.75rem;
+  border-radius: 2px;
+  align-self: center;
+}
+
+.chart-segment-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chart-segment-value {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chart-segment-share {
+  display: inline-block;
+  min-width: 3em;
+  margin-left: 0.375rem;
+  text-align: right;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chart-bar-fill,
+  .chart-bar-part,
+  .chart-segment {
+    transition: none;
+  }
+}
+
+/* Forced colours remove backgrounds, so the marks are drawn in system colours. */
+@media (forced-colors: active) {
+  :root {
+    --chart-surface: Canvas;
+    --chart-mark: CanvasText;
+    --chart-mark-strong: Highlight;
+    --chart-compare: GrayText;
+    --chart-grid: GrayText;
+    --chart-better: CanvasText;
+    --chart-worse: CanvasText;
+  }
+
+  .chart-bar-part,
+  .chart-key,
+  .chart-segment,
+  .chart-swatch {
+    forced-color-adjust: none;
+  }
+}
