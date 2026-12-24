@@ -49,8 +49,10 @@ export interface StoredGame {
 export interface ImportSummary {
   /** Games stored for the first time. */
   added: number
-  /** Games that were already stored. */
+  /** Games that were already stored and stay as they are. */
   duplicates: number
+  /** Stored games that got more data from Lichess. Absent when there are none. */
+  updated?: number
   /** Games left out: variants, custom start positions, or no moves. */
   skipped: number
   /** Games that could not be read. */
@@ -60,11 +62,20 @@ export interface ImportSummary {
   /** Uploaded games for which the side of the user is not known. Absent when there are none. */
   sideUnknown?: number
   /**
-   * Set when games between two imported spans of time are still missing (see
-   * `ImportGap`): `more` when the import reached its limit first, `failed`
-   * when they could not be downloaded. The next import goes on with them.
+   * Set when something from the time already imported is still to be fetched:
+   * games between two imported spans of time (see `ImportGap`), games that
+   * ended since, or a new Lichess analysis. `more` when the import reached
+   * its limit first, `failed` when the download failed. The next import goes
+   * on with it.
    */
   gapLeft?: 'more' | 'failed'
+  /** Games still being played. They are fetched once they are over. Absent when there are none. */
+  ongoing?: number
+  /**
+   * Set by an import that went back in time: `start` when it reached the
+   * first game of the player, `more` when it stopped before that.
+   */
+  older?: 'start' | 'more'
 }
 
 export const emptySummary = (): ImportSummary => ({ added: 0, duplicates: 0, skipped: 0, failed: 0 })
@@ -72,6 +83,11 @@ export const emptySummary = (): ImportSummary => ({ added: 0, duplicates: 0, ski
 /** Whether two move lists are the same moves. Check and mate signs do not count. */
 export function sameMoves(a: string, b: string): boolean {
   return a === b || a.replace(/[+#]/g, '') === b.replace(/[+#]/g, '')
+}
+
+/** Whether a game carries a Lichess computer analysis. */
+export function hasEvals(game: StoredGame): boolean {
+  return game.evals !== undefined && game.evals.length > 0
 }
 
 /**

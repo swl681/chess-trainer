@@ -3,8 +3,9 @@ import { DETAILS_SETTING, DETAILS_VERSION, PROGRESS_SETTING } from './analysis/b
 import { ANALYSIS_RULES } from './analysis/rules'
 import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { Backup, BackupRecords } from './backup'
-import { gameOwner, sameMoves, type Color, type StoredGame } from './game'
+import { gameOwner, hasEvals, sameMoves, type Color, type StoredGame } from './game'
 import { tidyGaps, withoutSpan, type ImportGap } from './importGaps'
+import { mergeStates, stateFromSpan, tidyStates, type ImportState } from './importState'
 import type { ReviewCard } from './training/types'
 
 /**
@@ -155,6 +156,9 @@ export const BACKUP_SETTING = 'lastBackup'
 /** The setting that holds the import gaps as JSON, see `ImportGap`. */
 const GAPS_SETTING = 'importGaps'
 
+/** The setting that holds what the imports have covered as JSON, see `ImportState`. */
+const STATES_SETTING = 'importStates'
+
 /** What is stored for one player, see `GameStore.listOwners`. */
 export interface GameOwner {
   /** The lowercased name. Null for the uploaded games without a known side. */
@@ -192,7 +196,10 @@ export interface RestoreResult {
 /** What `GameStore.addGames` did with a batch. */
 export interface AddResult {
   added: number
+  /** See `ImportSummary.duplicates`. */
   duplicates: number
+  /** See `ImportSummary.updated`. */
+  updated?: number
   /** See `ImportSummary.sidesSet`. */
   sidesSet?: number
   /** See `ImportSummary.sideUnknown`. */
@@ -200,10 +207,11 @@ export interface AddResult {
 }
 
 export interface ImportedRange {
+  /** Games stored for the player. Can be 0 when everything seen so far was left out. */
   count: number
-  /** Start time of the newest stored game, in milliseconds. */
+  /** Start time of the newest game seen, in milliseconds. */
   newest: number
-  /** Start time of the oldest stored game, in milliseconds. */
+  /** Start time of the oldest game seen, in milliseconds. */
   oldest: number
 }
 
@@ -267,7 +275,7 @@ export class GameStore {
 
   /**
    * Stores the games that are not stored yet. A game that is already stored
-   * is left as it is and counted as a duplicate, with two exceptions:
+   * is left as it is and counted as a duplicate, with three exceptions:
    *
    * - A copy from the Lichess API replaces a copy of the same game from a PGN
    *   upload, because it carries clocks and computer analysis that the PGN
@@ -276,10 +284,17 @@ export class GameStore {
    *   marked as due, so that the next one uses what the new copy knows and
    *   `saveAnalysis` tidies up. Otherwise all three are deleted, because they
    *   say nothing about the new copy.
+   * - A stored Lichess copy without computer analysis gets the one of a new
+   *   copy with the same moves. That happens when the analysis was asked for
+   *   on Lichess after the game was imported. Everything made from the game
+   *   stays, and its analysis is marked as due. The other way round nothing
+   *   changes: a copy with an analysis is never replaced.
    * - A stored game without a known side gets the side of the new copy, when
    *   that one has it. This is how a PGN file that was uploaded without the
    *   user's name is put right by uploading it again. The analysis is marked
    *   as due, because it covers the moves of both players.
+   *
+   * Games changed by the first two are counted as updated, not as duplicates.
    *
    * The batch is saved as a whole or, on a storage error, not at all.
    */
@@ -296,6 +311,7 @@ export class GameStore {
       if (analysis) await analyses.put(dueAgain(analysis))
     }
     const result: AddResult = { added: 0, duplicates: 0 }
+    let updated = 0
     const sidesSet = new Set<string>()
     const sideUnknown = new Set<string>()
     try {
@@ -306,7 +322,9 @@ export class GameStore {
           await stored.add(game)
           result.added++
         } else {
+          let changed = false
           if (existing.source === 'pgn' && game.source === 'lichess') {
+            changed = true
             current = game
             await stored.put(game)
             if (existing.userColor === game.userColor && sameMoves(existing.moves, game.moves)) {
@@ -316,13 +334,19 @@ export class GameStore {
               for (const key of await mistakes.index('game').getAllKeys(gameRange(game.id))) await mistakes.delete(key)
               for (const key of await cards.index('game').getAllKeys(gameRange(game.id))) await cards.delete(key)
             }
+          } else if (gainsEvals(existing, game)) {
+            changed = true
+            current = withEvals(existing, game)
+            await stored.put(current)
+            await markAsDue(game.id)
           } else if (!existing.userColor && game.userColor) {
             current = { ...existing, userColor: game.userColor }
             await stored.put(current)
             await markAsDue(game.id)
             sidesSet.add(game.id)
           }
-          result.duplicates++
+          if (changed) updated++
+          else result.duplicates++
         }
         if (game.source === 'pgn' && !current.userColor) sideUnknown.add(game.id)
         else sideUnknown.delete(game.id)
@@ -336,6 +360,7 @@ export class GameStore {
       }
       throw error
     }
+    if (updated > 0) result.updated = updated
     if (sidesSet.size > 0) result.sidesSet = sidesSet.size
     if (sideUnknown.size > 0) result.sideUnknown = sideUnknown.size
     return result
@@ -370,8 +395,15 @@ export class GameStore {
     return this.db.count('games')
   }
 
-  /** The time span of the games already imported for a Lichess username. */
+  /** The time that the imports for a Lichess username have covered. Null before the first one. */
   async importedRange(username: string): Promise<ImportedRange | null> {
+    const state = (await this.listImportStates()).find((entry) => entry.user === username.toLowerCase())
+    const range = await this.storedRange(username)
+    return state ? { count: range?.count ?? 0, oldest: state.from, newest: state.to } : range
+  }
+
+  /** The time span of the games stored for a Lichess username. */
+  private async storedRange(username: string): Promise<ImportedRange | null> {
     const user = username.toLowerCase()
     const span = IDBKeyRange.bound([user, -Infinity], [user, Infinity])
     const index = this.db.transaction('games').store.index('importedFor')
@@ -382,6 +414,50 @@ export class GameStore {
     ])
     if (!first || !last) return null
     return { count, oldest: first.key[1], newest: last.key[1] }
+  }
+
+  private async listImportStates(): Promise<ImportState[]> {
+    return parseStates(await this.getSetting(STATES_SETTING))
+  }
+
+  /**
+   * What the imports for a Lichess username have covered. Null before the
+   * first one. For games imported before this was kept, it is worked out from
+   * the games themselves.
+   */
+  async importState(username: string): Promise<ImportState | null> {
+    const user = username.toLowerCase()
+    const saved = (await this.listImportStates()).find((entry) => entry.user === user)
+    if (saved) return saved
+    const range = await this.storedRange(user)
+    return range && stateFromSpan(user, range)
+  }
+
+  /** Remembers what the imports for a player have covered. */
+  async saveImportState(state: ImportState): Promise<void> {
+    const tx = this.db.transaction('settings', 'readwrite')
+    const others = parseStates(await tx.store.get(STATES_SETTING)).filter((entry) => entry.user !== state.user)
+    await tx.store.put(JSON.stringify(tidyStates([...others, state])), STATES_SETTING)
+    await tx.done
+  }
+
+  /**
+   * The time between the oldest and the newest game without a Lichess
+   * analysis that is stored for a username and began between `since` and
+   * `until`. Null when there is no such game.
+   */
+  async spanWithoutEvals(username: string, since: number, until: number): Promise<{ since: number; until: number } | null> {
+    if (since > until) return null
+    const user = username.toLowerCase()
+    const range = IDBKeyRange.bound([user, since], [user, until])
+    let span = null as { since: number; until: number } | null
+    let cursor = await this.db.transaction('games').store.index('importedFor').openCursor(range)
+    while (cursor) {
+      const { playedAt } = cursor.value
+      if (!hasEvals(cursor.value)) span = { since: span?.since ?? playedAt, until: playedAt }
+      cursor = await cursor.continue()
+    }
+    return span
   }
 
   getSetting(key: string): Promise<string | undefined> {
@@ -830,10 +906,14 @@ export class GameStore {
    * most games comes first, the uploads without a known side come last.
    */
   async listOwners(): Promise<GameOwner[]> {
-    const tx = this.db.transaction(['games', 'cards'])
-    const [games, cards] = await Promise.all([tx.objectStore('games').getAll(), tx.objectStore('cards').getAll()])
+    const tx = this.db.transaction(['games', 'cards', 'settings'])
+    const [games, cards, states] = await Promise.all([
+      tx.objectStore('games').getAll(),
+      tx.objectStore('cards').getAll(),
+      tx.objectStore('settings').get(STATES_SETTING),
+    ])
     await tx.done
-    const spans = importedSpans(games)
+    const spans = importedSpans(games, parseStates(states))
     const owners = new Map<string | null, GameOwner>()
     const ownerOfGame = new Map<string, GameOwner>()
     for (const game of games) {
@@ -861,7 +941,8 @@ export class GameStore {
   /**
    * Deletes all games of one player with their analyses, mistakes and review
    * cards, in one transaction: everything or, on a storage error, nothing.
-   * The saved username is cleared when it is the name of that player.
+   * The saved username is cleared when it is the name of that player, and
+   * what the imports for that player have covered is forgotten.
    *
    * One kind of game stays: a Lichess game against another player whose games
    * are stored too, when it lies in the time that player's imports cover (see
@@ -886,7 +967,8 @@ export class GameStore {
     const result: RemoveResult = { removed: 0, handedOver: 0 }
     try {
       const games = await tx.objectStore('games').getAll()
-      const spans = importedSpans(games)
+      const states = parseStates(await settings.get(STATES_SETTING))
+      const spans = importedSpans(games, states)
       for (const game of games) {
         if ((gameOwner(game)?.key ?? null) !== key) continue
         const next = heir(game, spans)
@@ -906,6 +988,9 @@ export class GameStore {
       if (key !== null) {
         const username = await settings.get(USERNAME_SETTING)
         if (username?.trim().toLowerCase() === key) await settings.delete(USERNAME_SETTING)
+        if (states.some((state) => state.user === key)) {
+          await settings.put(JSON.stringify(states.filter((state) => state.user !== key)), STATES_SETTING)
+        }
         const gaps = parseGaps(await settings.get(GAPS_SETTING))
         if (gaps.length > 0) await settings.put(JSON.stringify(gaps.filter((gap) => gap.user !== key)), GAPS_SETTING)
       }
@@ -940,7 +1025,7 @@ export class GameStore {
   async readBackupRecords(): Promise<BackupRecords> {
     const tx = this.db.transaction(['games', 'analyses', 'mistakes', 'cards', 'settings'])
     const settings = tx.objectStore('settings')
-    const [games, analyses, mistakes, cards, username, detailsVersion, gaps] = await Promise.all([
+    const [games, analyses, mistakes, cards, username, detailsVersion, gaps, states] = await Promise.all([
       tx.objectStore('games').getAll(),
       tx.objectStore('analyses').getAll(),
       tx.objectStore('mistakes').getAll(),
@@ -948,9 +1033,16 @@ export class GameStore {
       settings.get(USERNAME_SETTING),
       settings.get(DETAILS_SETTING),
       settings.get(GAPS_SETTING),
+      settings.get(STATES_SETTING),
     ])
     await tx.done
-    return { games, analyses, mistakes, cards, settings: { username, detailsVersion, importGaps: parseGaps(gaps) } }
+    return {
+      games,
+      analyses,
+      mistakes,
+      cards,
+      settings: { username, detailsVersion, importGaps: parseGaps(gaps), importStates: parseStates(states) },
+    }
   }
 
   /**
@@ -965,8 +1057,9 @@ export class GameStore {
    * - A game on both sides with other moves, or for which the user's side is
    *   known on both and differs, stays exactly as it is on the device.
    * - Any other game on both sides is the same game. The stored copy stays,
-   *   except that a Lichess copy replaces a PGN copy and a known side fills
-   *   in an unknown one, as in `addGames`.
+   *   except that a Lichess copy replaces a PGN copy, a Lichess analysis is
+   *   added to a copy without one, and a known side fills in an unknown one,
+   *   as in `addGames`.
    * - Its analysis, with the mistakes, stays as well. The one from the
    *   backup is used when the device has none that is usable (none at all, a
    *   failed one, or one made without knowing the side). It is also used when
@@ -976,11 +1069,13 @@ export class GameStore {
    *   one reviewed later, then the stored one. A card from the backup
    *   is left out when the analysis that is kept says something else about its
    *   move (the rule of `saveAnalysis`).
-   * - A kept analysis is marked as due when the copy of the game changed.
+   * - A kept analysis is marked as due when the copy of the game changed, and
+   *   one from the backup when it was made from another copy than the kept one.
    * - The username is taken only when none is saved. The time of the last
    *   backup is taken only when the device had no games.
    * - Import gaps are kept from both sides, and a new one is noted when the
-   *   Lichess games of a player on the two sides do not overlap in time.
+   *   imports for a player on the two sides do not overlap in time. What
+   *   they covered is joined (see `mergeStates`).
    *
    * When the mistake labels in the backup were not made with the current
    * rules, all stored mistakes are marked to be labelled again, which
@@ -1001,17 +1096,32 @@ export class GameStore {
     try {
       const wasEmpty = (await games.count()) === 0
       const gaps = [...parseGaps(await settings.get(GAPS_SETTING)), ...(backup.settings.importGaps ?? [])]
-      for (const [user, theirs] of importedSpans(backup.games.map((entry) => entry.game))) {
+      const states = new Map(parseStates(await settings.get(STATES_SETTING)).map((state) => [state.user, state]))
+      const theirStates = backup.settings.importStates ?? []
+      const theirSpans = importedSpans(
+        backup.games.map((entry) => entry.game),
+        theirStates,
+      )
+      for (const [user, theirs] of theirSpans) {
+        const theirState = theirStates.find((state) => state.user === user)
         const span = IDBKeyRange.bound([user, -Infinity], [user, Infinity])
         const oldest = await games.index('importedFor').openKeyCursor(span, 'next')
         const newest = await games.index('importedFor').openKeyCursor(span, 'prev')
-        if (!oldest || !newest) continue
-        const mine = { oldest: oldest.key[1], newest: newest.key[1] }
+        const myState =
+          states.get(user) ??
+          (oldest && newest ? stateFromSpan(user, { oldest: oldest.key[1], newest: newest.key[1] }) : undefined)
+        if (!myState) {
+          if (theirState) states.set(user, theirState)
+          continue
+        }
+        states.set(user, mergeStates(myState, theirState ?? stateFromSpan(user, theirs)))
+        const mine = { oldest: myState.from, newest: myState.to }
         const [first, second] = mine.oldest <= theirs.oldest ? [mine, theirs] : [theirs, mine]
         if (first.newest + 1 < second.oldest) gaps.push({ user, since: first.newest + 1, until: second.oldest - 1 })
       }
       const tidied = tidyGaps(gaps)
       if (tidied.length > 0) await settings.put(JSON.stringify(tidied), GAPS_SETTING)
+      if (states.size > 0) await settings.put(JSON.stringify(tidyStates([...states.values()])), STATES_SETTING)
 
       for (const theirs of backup.games) {
         const id = theirs.game.id
@@ -1029,9 +1139,10 @@ export class GameStore {
         }
 
         const takeCopy = !stored || (stored.source === 'pgn' && theirs.game.source === 'lichess')
-        const game: StoredGame = { ...(takeCopy ? theirs.game : stored) }
+        const takeEvals = !takeCopy && gainsEvals(stored, theirs.game)
+        const game: StoredGame = takeCopy ? { ...theirs.game } : takeEvals ? withEvals(stored, theirs.game) : { ...stored }
         if (side) game.userColor = side
-        const copyChanged = !stored || takeCopy || stored.userColor !== side
+        const copyChanged = !stored || takeCopy || takeEvals || stored.userColor !== side
         if (copyChanged) await games.put(game)
 
         const oldAnalysis = await analyses.get(id)
@@ -1054,7 +1165,8 @@ export class GameStore {
           labelsTaken ||= theirs.mistakes.length > 0
           for (const mistake of oldMistakes) await mistakes.delete(mistake.id)
           for (const mistake of theirs.mistakes) await mistakes.put({ ...mistake, playedAt: game.playedAt })
-          await analyses.put(game.source === theirs.game.source ? theirs.analysis : dueAgain(theirs.analysis))
+          const sameCopy = game.source === theirs.game.source && hasEvals(game) === hasEvals(theirs.game)
+          await analyses.put(sameCopy ? theirs.analysis : dueAgain(theirs.analysis))
         } else if (oldAnalysis && copyChanged) {
           await analyses.put(dueAgain(oldAnalysis))
         }
@@ -1102,6 +1214,24 @@ function dueAgain(analysis: StoredAnalysis): StoredAnalysis {
   return rest
 }
 
+/** Whether a stored Lichess copy of a game lacks the computer analysis that a new copy of it has. */
+function gainsEvals(stored: StoredGame, copy: StoredGame): boolean {
+  return (
+    stored.source === 'lichess' &&
+    copy.source === 'lichess' &&
+    !hasEvals(stored) &&
+    hasEvals(copy) &&
+    sameMoves(stored.moves, copy.moves)
+  )
+}
+
+/** The stored copy with the computer analysis of the new one. Everything else on it stays. */
+function withEvals(stored: StoredGame, copy: StoredGame): StoredGame {
+  const game: StoredGame = { ...stored, evals: copy.evals }
+  if (!game.division && copy.division) game.division = copy.division
+  return game
+}
+
 /** Whether an analysis of one copy of a game holds for the other copy. */
 function sameForAnalysis(a: StoredGame, b: StoredGame): boolean {
   return (
@@ -1138,6 +1268,15 @@ function parseGaps(saved: string | undefined): ImportGap[] {
   }
 }
 
+function parseStates(saved: string | undefined): ImportState[] {
+  try {
+    const states = JSON.parse(saved ?? '[]') as unknown
+    return Array.isArray(states) ? tidyStates(states) : []
+  } catch {
+    return []
+  }
+}
+
 interface Span {
   oldest: number
   newest: number
@@ -1161,8 +1300,11 @@ function heir(game: StoredGame, spans: ReadonlyMap<string, Span>): { key: string
   return null
 }
 
-/** The time between the oldest and the newest game imported for each Lichess username. */
-function importedSpans(games: StoredGame[]): Map<string, Span> {
+/**
+ * The time that the imports for each Lichess username have covered: what was
+ * remembered about it, otherwise from the oldest to the newest stored game.
+ */
+function importedSpans(games: StoredGame[], states: readonly ImportState[]): Map<string, Span> {
   const spans = new Map<string, Span>()
   for (const game of games) {
     if (game.importedFor === undefined) continue
@@ -1174,5 +1316,6 @@ function importedSpans(games: StoredGame[]): Map<string, Span> {
       span.newest = Math.max(span.newest, game.playedAt)
     }
   }
+  for (const { user, from, to } of states) spans.set(user, { oldest: from, newest: to })
   return spans
 }

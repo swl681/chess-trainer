@@ -324,6 +324,84 @@ describe('a backup merged into other data', () => {
     await third.removeOwner('testuser')
     expect(await third.listImportGaps('testuser')).toEqual([])
   })
+
+  describe('and what the imports have covered', () => {
+    const state = (from: number, to: number, ...ids: string[]) => ({
+      user: 'testuser',
+      from,
+      to,
+      ongoing: ids.map((id, i) => ({ id, createdAt: to - i })),
+    })
+    const at = (id: string, playedAt: number): StoredGame => ({ ...scandinavian(id).game, playedAt, importedFor: 'testuser' })
+
+    it('comes along into an empty browser', async () => {
+      await store.saveImportState(state(1000, 2000, 'slowgame'))
+      await merge()
+      expect(await other.importState('testuser')).toEqual(state(1000, 2000, 'slowgame'))
+    })
+
+    it('is joined, with the unfinished games of both sides and the time in between as a gap', async () => {
+      await store.saveImportState(state(5000, 6000, 'slowgame', 'bothgame'))
+      await other.saveImportState(state(1000, 2000, 'minegame'))
+      await merge()
+      await merge()
+      const joined = await other.importState('testuser')
+      expect(joined).toMatchObject({ from: 1000, to: 6000 })
+      expect(joined?.ongoing.map((game) => game.id)).toEqual(['slowgame', 'bothgame', 'minegame'])
+      expect(await other.listImportGaps('testuser')).toEqual([{ user: 'testuser', since: 2001, until: 4999 }])
+    })
+
+    it('counts for the gap, not the games: variants seen on either side are no gap', async () => {
+      await store.addGames([at('newgame1', 5000)])
+      await store.saveImportState(state(1500, 5000))
+      await other.addGames([at('oldgame1', 1000)])
+      await other.saveImportState(state(1000, 2000))
+      await merge()
+      expect(await other.listImportGaps('testuser')).toEqual([])
+    })
+
+    it('has the time of a backup from an earlier version looked through again', async () => {
+      await store.addGames([at('newgame1', 5000), at('newgame2', 6000)])
+      await other.saveImportState(state(1000, 7000))
+      const file = JSON.parse(await backupOf(store))
+      delete file.settings.importStates
+      await other.restore(parseBackup(JSON.stringify(file)))
+      expect(await other.importState('testuser')).toEqual({ ...state(1000, 7000), recheckFrom: 5000 })
+    })
+  })
+
+  it('takes a Lichess analysis that only the backup has, and keeps the cards', async () => {
+    await fill(store)
+    await fill(other)
+    const copy = { ...scandinavian().game, evals: SCANDINAVIAN.analysis.evals.slice(1).map(({ cp }) => ({ cp })) }
+    await store.addGames([copy])
+    const before = await other.listCards()
+    await merge()
+    expect(await other.getGame(copy.id)).toEqual(copy)
+    expect(await other.countOutdatedAnalyses()).toBe(1)
+    expect(await other.listCards()).toEqual(before)
+
+    // The other way round nothing is taken away.
+    await store.restore(parseBackup(await backupOf(await otherWithout(copy))))
+    expect(await store.getGame(copy.id)).toEqual(copy)
+  })
+
+  /** A device with an analysed copy of a game that has no Lichess analysis. */
+  async function otherWithout(copy: StoredGame): Promise<GameStore> {
+    const device = await otherDevice()
+    const { evals: _evals, ...game } = copy
+    await device.addGames([game])
+    await device.saveAnalysis(scandinavian().analysis, game.playedAt, scandinavian().mistakes)
+    return device
+  }
+
+  it('has a game analysed again when the analysis in the backup is from a copy without the Lichess one', async () => {
+    const copy = { ...scandinavian().game, evals: SCANDINAVIAN.analysis.evals.slice(1).map(({ cp }) => ({ cp })) }
+    await other.addGames([copy])
+    await other.restore(parseBackup(await backupOf(await otherWithout(copy))))
+    expect(await other.getGame(copy.id)).toEqual(copy)
+    expect(await other.countOutdatedAnalyses()).toBe(1)
+  })
 })
 
 describe('parseBackup on files that are not right', () => {
@@ -382,6 +460,12 @@ describe('parseBackup on files that are not right', () => {
     ['a gap before 1970', (file) => (file.settings.importGaps = [{ user: 'me', since: -1, until: 5 }])],
     ['a gap that ends first', (file) => (file.settings.importGaps = [{ user: 'me', since: 6, until: 5 }])],
     ['a gap in the far future', (file) => (file.settings.importGaps = [{ user: 'me', since: 6, until: 2e14 }])],
+    ['an import state that ends first', (file) => (file.settings.importStates = [{ user: 'me', from: 6, to: 5, ongoing: [] }])],
+    ['an import state without a list', (file) => (file.settings.importStates = [{ user: 'me', from: 5, to: 6 }])],
+    [
+      'an unfinished game with a strange id',
+      (file) => (file.settings.importStates = [{ user: 'me', from: 5, to: 6, ongoing: [{ id: 'a,b/../c', createdAt: 5 }] }]),
+    ],
     ['too many gaps', (file) => (file.settings.importGaps = Array(101).fill({ user: 'me', since: 5, until: 5 }))],
   ]
   it.each(damage)('refuses %s', async (_what, change) => {

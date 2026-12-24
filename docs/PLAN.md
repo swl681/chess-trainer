@@ -48,11 +48,53 @@ build pass and the change has been reviewed.
   the time windows, interrupted imports and API errors (unknown user, rate
   limit, offline), and a manual import of a real account shows the game list.
 
+Done since:
+
+- What the imports have covered is remembered per player (setting
+  `importStates`, `src/lib/importState.ts`): the time from the oldest to the
+  newest game seen, and the games in it that were still being played. The
+  stored games alone cannot say this, because variants leave nothing behind
+  and a game between two stored players is stored for one of them.
+- Every import first asks Lichess for the ongoing games of the player
+  (`ongoing=true&finished=false`). One that is over by a later import is
+  fetched by its id, however long it took. No window is downloaded twice for
+  this. Games imported before this was kept get one look through all
+  correspondence games since the oldest stored one.
+- Going back in time (a first import, "Load older games") continues past
+  variants and games stored for another player until the chosen number was
+  added or an empty answer says that the history begins there. It looks
+  through at most 2,000 games more than chosen (about 90 seconds), can be
+  cancelled, and goes on from the oldest game seen.
+- A Lichess analysis that was asked for after the import is taken over: the
+  stored copy gets the evaluations, keeps its mistakes and review cards, and
+  is due to be analysed again. A copy with evaluations is never replaced.
+  An import looks for them among the games of the last 30 days before the
+  newest game seen (`analysed=true`, at most 200 games, about 10 seconds), and
+  not at all when each of those games has an analysis. "Check for Lichess
+  analysis" does it for all stored games.
+- The result says how many games were added, updated and skipped, how many
+  are still in progress and whether older games remain.
+- An ordinary import makes 3 requests, 4 when a remembered game has ended.
+  Simulated for 10 weeks with one correspondence game a week: 30 new games a
+  week with 20 percent analysed cost 63 games sent instead of 30 (about 1.5
+  seconds more), 400 new games with 30 percent analysed cost 590 instead of
+  400 (about 8 seconds more).
+- Seen on the real server and not in the API documentation: `until` leaves
+  out a game that began at that very moment, and with `analysed` or
+  `perfType` the time window is not exact at its edges. Requests with those
+  filters therefore ask from a day earlier and without `until`.
+
 Known limits:
 
-- A game that was still in progress during an import, and that started before
-  a newer stored game, is not picked up later. In practice this affects
-  correspondence games only.
+- A Lichess analysis of a game older than 30 days, or beyond the 200 newest
+  analysed games of that time, is found only with "Check for Lichess
+  analysis". That downloads the analysed games again from the oldest stored
+  one without an analysis, and starts over when it is cancelled.
+- The one look for correspondence games from earlier versions starts over too
+  when it is interrupted.
+- A game that was in progress when it was missed by an earlier version and is
+  not a correspondence game is not found again. That needs a newer game to
+  have ended first.
 - Clock and evaluation comments inside uploaded PGN files are not read yet.
   Games imported by username carry both.
 
@@ -370,8 +412,8 @@ Done:
   training session, at most once a month (`src/lib/keepData.ts`).
 - A backup is one JSON file with a format version (`src/lib/backup.ts`):
   games, analyses, mistakes, cards, the username, the version of the mistake
-  labels and the import gaps. On a phone it goes to the share sheet, elsewhere
-  it is downloaded.
+  labels, the import gaps and what the imports have covered. On a phone it
+  goes to the share sheet, elsewhere it is downloaded.
 - A restored file is untrusted: every record is checked field by field and
   copied before anything is written, and one bad record refuses the file. The
   same checks run when a backup is made, so every file made can be restored.
@@ -380,14 +422,18 @@ Done:
   more reviews is kept, then the later review. It waits for a card sync, and
   is not offered during an import, a training session or while mistake types
   are worked out.
-- When the Lichess games of the two sides do not overlap in time, the span
+- What the imports have covered is joined, with the unfinished games of both
+  sides. A backup without it, from an earlier version, has the time of its
+  games looked through again for correspondence games.
+- When the imports of the two sides do not overlap in time, the span
   between them is remembered (setting `importGaps`, `src/lib/importGaps.ts`).
   An import fetches the new games first and then works on the gaps, as far as
   the chosen number of games allows. Each saved batch shortens a gap. One that
   cannot be fetched does not fail the import and is kept for the next one,
   unless Lichess calls the request invalid (HTTP 400).
 - Removing a player deletes the games, analyses, mistakes and cards in one
-  transaction and clears the saved username when it is theirs. A Lichess game
+  transaction, forgets what their imports have covered and clears the saved
+  username when it is theirs. A Lichess game
   against another stored player, within the time that player's imports cover,
   is handed over to that player instead: it is the only copy, and no import
   would fetch it again. It loses its analysis and waits for a new one.

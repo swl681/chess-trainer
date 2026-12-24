@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { buildBackup, parseBackup } from './lib/backup'
-import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
+import { lichessGame, lichessServer } from './lib/__fixtures__/lichess'
 import { toStoredGame } from './lib/lichess'
 import { ASKED_SETTING } from './lib/keepData'
 import { BACKUP_SETTING, GameStore } from './lib/store'
@@ -347,13 +347,13 @@ it('says calmly that a gap could not be fetched, after importing the new games',
     const later = toStoredGame(lichessGame({ id: 'after001', createdAt: 5000 }), 'TestUser')!
     await store.restore({ exportedAt: 1, settings: {}, games: [{ game: later, mistakes: [], cards: [] }] })
   })
-  const newer = ndjsonFetch([lichessGame({ id: 'newest01', createdAt: 9000 })])
+  const newer = lichessServer([lichessGame({ id: 'newest01', createdAt: 9000 })])
   vi.stubGlobal('fetch', async (url: string) => (url.includes('until=') ? new Response('', { status: 429 }) : newer(url)))
   render(<App createEngine={vi.fn()} />)
   fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })
   fireEvent.click(await screen.findByRole('button', { name: 'Import new games' }))
   expect(
-    await screen.findByText('Added 1 game. Some games in between could not be fetched now. The next import tries again.'),
+    await screen.findByText('Added 1 game. Some earlier games could not be checked now. The next import tries again.'),
   ).toBeInTheDocument()
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
@@ -395,16 +395,16 @@ it('asks the browser to keep the data after an import, once', async () => {
     'navigator',
     Object.assign(Object.create(navigator), { storage: { persist, persisted: async () => false } }),
   )
-  vi.stubGlobal('fetch', ndjsonFetch([lichessGame()]))
+  vi.stubGlobal('fetch', lichessServer([lichessGame()]))
   render(<App createEngine={vi.fn()} />)
   fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })
   expect(persist).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Import from Lichess' }))
-  await screen.findByText('Added 1 game.')
+  await screen.findByText('Added 1 game. You have reached the start of your Lichess history.')
   await vi.waitFor(() => expect(persist).toHaveBeenCalledTimes(1))
 
   fireEvent.click(await screen.findByRole('button', { name: 'Import new games' }))
-  await screen.findByText('Added 0 games. 1 game already imported.')
+  await screen.findByText('No new games.')
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(persist).toHaveBeenCalledTimes(1)
   expect(await withStore((store) => store.getSetting(ASKED_SETTING))).toBeDefined()

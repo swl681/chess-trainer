@@ -9,7 +9,7 @@ import { analyseGame } from './lib/analysis/analyseGame'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { classifyMistake } from './lib/classify'
 import { ageAnalyses, fakeEngine, hangingEngine, scholarsMateScript, storedGame } from './lib/__fixtures__/engine'
-import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
+import { lichessGame, lichessServer } from './lib/__fixtures__/lichess'
 import { GameStore } from './lib/store'
 
 beforeEach(() => {
@@ -36,14 +36,14 @@ it('imports games from Lichess and lists them', async () => {
   const calls: string[] = []
   vi.stubGlobal(
     'fetch',
-    ndjsonFetch([lichessGame(), lichessGame({ id: 'second22', createdAt: 1_700_000_100_000, winner: 'black' })], calls),
+    lichessServer([lichessGame(), lichessGame({ id: 'second22', createdAt: 1_700_000_100_000, winner: 'black' })], calls),
   )
   render(<App />)
   await importAs('TestUser')
 
-  expect(await screen.findByText('Added 2 games.')).toBeInTheDocument()
-  expect(calls[0]).toContain('/api/games/user/TestUser?')
-  expect(new URL(calls[0]).searchParams.get('max')).toBe('500')
+  expect(await screen.findByText('Added 2 games. You have reached the start of your Lichess history.')).toBeInTheDocument()
+  expect(calls[1]).toContain('/api/games/user/TestUser?')
+  expect(new URL(calls[1]).searchParams.get('max')).toBe('500')
 
   const rows = within(await screen.findByRole('table')).getAllByRole('row').slice(1)
   expect(rows).toHaveLength(2)
@@ -51,11 +51,51 @@ it('imports games from Lichess and lists them', async () => {
   expect(rows[0]).toHaveTextContent('Loss')
   expect(rows[1]).toHaveTextContent('Win')
 
-  // A second import asks only for games newer than the ones stored.
+  // A second import asks only for games newer than the ones stored, and says nothing of those it has.
+  calls.length = 0
   expect(await screen.findByRole('button', { name: 'Import new games' })).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Import new games' }))
-  expect(await screen.findByText('Added 0 games. 2 games already imported.')).toBeInTheDocument()
+  expect(await screen.findByText('No new games.')).toBeInTheDocument()
   expect(new URL(calls[1]).searchParams.get('since')).toBe('1700000100001')
+})
+
+it('says what an import did and what remains', async () => {
+  const at = (id: string, createdAt: number, more = {}) => lichessGame({ id, createdAt: 1_700_000_000_000 + createdAt, ...more })
+  const account = [
+    at('game0001', 1),
+    at('slowgame', 2, { status: 'started' }),
+    ...Array.from({ length: 120 }, (_, i) => at(`v${1000000 + i}`, 10 + i, { variant: 'chess960' })),
+    ...Array.from({ length: 99 }, (_, i) => at(`g${1000000 + i}`, 1000 + i)),
+  ]
+  vi.stubGlobal('fetch', lichessServer(account))
+  render(<App />)
+  fireEvent.change(await screen.findByLabelText('How many'), { target: { value: '100' } })
+  await importAs('TestUser')
+  expect(
+    await screen.findByText(
+      'Added 100 games. 120 games skipped (variants or no moves). 1 game still in progress: it is added once finished. There may be older games: use "Load older games" to get them.',
+    ),
+  ).toBeInTheDocument()
+
+  account[1].status = 'mate'
+  account[0].analysis = [{ eval: 1 }]
+  fireEvent.click(await screen.findByRole('button', { name: 'Import new games' }))
+  expect(await screen.findByText('Added 1 game. Updated 1 stored game with more data from Lichess.')).toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('button', { name: 'Check for Lichess analysis' }))
+  expect(await screen.findByText('No new Lichess analysis found.')).toBeInTheDocument()
+})
+
+it('offers older games after an import that found only variants, and points to them', async () => {
+  const account = Array.from({ length: 2101 }, (_, i) =>
+    lichessGame({ id: `v${1000000 + i}`, createdAt: 1_700_000_000_000 + i, variant: i === 0 ? 'standard' : 'chess960' }),
+  )
+  vi.stubGlobal('fetch', lichessServer(account))
+  render(<App />)
+  fireEvent.change(await screen.findByLabelText('How many'), { target: { value: '100' } })
+  await importAs('TestUser')
+  expect(await screen.findByText(/^Added 0 games\. 2,100 games skipped .* There may be older games/, {}, { timeout: 5000 })).toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('button', { name: 'Load older games' }))
+  expect(await screen.findByText('Added 1 game. You have reached the start of your Lichess history.')).toBeInTheDocument()
 })
 
 it('shows a message for an unknown user', async () => {
