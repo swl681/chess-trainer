@@ -6,6 +6,7 @@ import App from './App'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { buildBackup, parseBackup } from './lib/backup'
 import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
+import { toStoredGame } from './lib/lichess'
 import { ASKED_SETTING } from './lib/keepData'
 import { BACKUP_SETTING, GameStore } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
@@ -318,6 +319,43 @@ it('removes the games of a wrong username after a question', async () => {
   expect(screen.getByText('No games yet. Import some to get started.')).toBeInTheDocument()
   expect(await withStore((store) => store.listKeys())).toMatchObject({ games: [], analysed: [], mistakes: [], cards: [] })
   expect(await withStore((store) => store.getSetting('username'))).toBeUndefined()
+})
+
+it('says which games stay with the other player when one player is removed', async () => {
+  const players = { white: { user: { name: 'Foe', id: 'foe' } }, black: { user: { name: 'Me', id: 'me' } } }
+  await withStore(async (store) => {
+    const save = (name: string, id: string, createdAt: number) =>
+      store.addGames([toStoredGame(lichessGame({ id, createdAt, players }), name)!])
+    await save('Foe', 'shared01', 200)
+    await save('Foe', 'foesown1', 900)
+    await save('Me', 'myown001', 100)
+    await save('Me', 'myown002', 300)
+  })
+  render(<App createEngine={vi.fn()} />)
+  fireEvent.click(await (await data()).findByRole('button', { name: 'Remove Foe' }))
+  expect(screen.getByText(/^Remove 2 games of Foe\?/)).toHaveTextContent(
+    'goes too. 1 game against another player stored here will stay as a game of that player, to be analysed again. This cannot be undone.',
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Remove 1 game' }))
+  expect(await screen.findByText('1 game removed. 1 game kept for the other player.')).toBeInTheDocument()
+  expect(await (await data()).findByText('Me: 3 games')).toBeInTheDocument()
+})
+
+it('says calmly that a gap could not be fetched, after importing the new games', async () => {
+  await withStore(async (store) => {
+    await store.addGames([toStoredGame(lichessGame({ id: 'before01', createdAt: 1000 }), 'TestUser')!])
+    const later = toStoredGame(lichessGame({ id: 'after001', createdAt: 5000 }), 'TestUser')!
+    await store.restore({ exportedAt: 1, settings: {}, games: [{ game: later, mistakes: [], cards: [] }] })
+  })
+  const newer = ndjsonFetch([lichessGame({ id: 'newest01', createdAt: 9000 })])
+  vi.stubGlobal('fetch', async (url: string) => (url.includes('until=') ? new Response('', { status: 429 }) : newer(url)))
+  render(<App createEngine={vi.fn()} />)
+  fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Import new games' }))
+  expect(
+    await screen.findByText('Added 1 game. Some games in between could not be fetched now. The next import tries again.'),
+  ).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
 it('says nothing about drills when there are none', async () => {

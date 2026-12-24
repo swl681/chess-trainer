@@ -24,7 +24,8 @@
 import { knownLabels } from './analysis/mistakeDetails'
 import type { MoveEval, PlayerInfo, StoredGame } from './game'
 import type { PositionEval } from './analysis/types'
-import type { ImportGap, LabelledMistake, StoredAnalysis, StoredMistake } from './store'
+import { LATEST_GAP_TIME, MAX_GAPS, type ImportGap } from './importGaps'
+import type { LabelledMistake, StoredAnalysis, StoredMistake } from './store'
 import type { ReviewCard } from './training/types'
 
 /** Marks a file as a backup of this app. */
@@ -270,12 +271,17 @@ const reviewCard = object<ReviewCard & { playedAt?: number }>({
   playedAt: optional(gameTime),
 })
 
-const importGap = object<ImportGap>({ user: text(30, /^[a-z0-9][a-z0-9_-]+$/), since: gameTime, until: gameTime })
+const gapTime = integer(0, LATEST_GAP_TIME)
+const gapFields = object<ImportGap>({ user: text(30, /^[a-z0-9][a-z0-9_-]+$/), since: gapTime, until: gapTime })
+const importGap: Read<ImportGap> = (value) => {
+  const gap = gapFields(value)
+  return gap.since <= gap.until ? gap : refuse('gap')
+}
 
 const backupSettings = object<BackupSettings>({
   username: optional(text(10_000)),
   detailsVersion: optional(text(100)),
-  importGaps: optional(list(importGap, 10_000)),
+  importGaps: optional(list(importGap, MAX_GAPS)),
 })
 
 /** Checks an analysis with its mistakes against the game they belong to. */

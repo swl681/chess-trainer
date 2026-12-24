@@ -1175,14 +1175,14 @@ describe('GameStore owners', () => {
 
   it('lists whose games are stored, uploads without a side last', async () => {
     expect(await store.listOwners()).toEqual([
-      { key: 'wrong', name: 'Wrong', games: 3, drills: 2, practised: 1 },
-      { key: 'right', name: 'Right', games: 1, drills: 1, practised: 1 },
-      { key: null, name: '', games: 1, drills: 0, practised: 0 },
+      { key: 'wrong', name: 'Wrong', games: 3, drills: 2, practised: 1, shared: 0 },
+      { key: 'right', name: 'Right', games: 1, drills: 1, practised: 1, shared: 0 },
+      { key: null, name: '', games: 1, drills: 0, practised: 0, shared: 0 },
     ])
   })
 
   it('removes the games of one player with everything that belongs to them', async () => {
-    expect(await store.removeOwner('wrong')).toBe(3)
+    expect(await store.removeOwner('wrong')).toEqual({ removed: 3, handedOver: 0 })
     expect(await store.listKeys()).toEqual({
       games: ['l1', 'u1'],
       analysed: ['l1', 'u1'],
@@ -1199,9 +1199,44 @@ describe('GameStore owners', () => {
   })
 
   it('removes the uploads without a known side and keeps the saved username', async () => {
-    expect(await store.removeOwner(null)).toBe(1)
+    expect(await store.removeOwner(null)).toEqual({ removed: 1, handedOver: 0 })
     expect((await store.listKeys()).games).toEqual(['l1', 'w1', 'w2', 'w3'])
     expect(await store.getSetting('username')).toBe('wrong')
+  })
+
+  it('hands a game over to the other player when no import would bring it back', async () => {
+    const between = (id: string, playedAt: number): StoredGame => ({
+      ...game(id, playedAt, 'foe'),
+      white: { name: 'Foe' },
+      black: { name: 'Me' },
+      userColor: 'white',
+      evals: [{ cp: 1 }],
+    })
+    const mine = (id: string, playedAt: number): StoredGame => ({
+      ...game(id, playedAt, 'me'),
+      white: { name: 'Me' },
+      userColor: 'white',
+    })
+    await store.addGames([
+      between('older', 500),
+      between('inside', 2000),
+      between('newer', 3500),
+      { ...between('other', 2000), black: { name: 'Third' } },
+    ])
+    await store.saveAnalysis(analysis('inside'), 2000, [mistake(0), mistake(2)])
+    await store.putCards([card('inside', 0)])
+    await store.addGames([mine('m1', 1000), between('inside', 2000), mine('m2', 3000)])
+    expect((await store.listOwners()).find((owner) => owner.key === 'foe')).toMatchObject({ games: 4, shared: 1 })
+
+    expect(await store.removeOwner('foe')).toEqual({ removed: 3, handedOver: 1 })
+
+    expect(await store.getGame('inside')).toEqual({ ...between('inside', 2000), importedFor: 'me', userColor: 'black' })
+    expect(await store.listGameMistakes('inside')).toEqual([])
+    expect((await store.listCards()).filter((c) => c.gameId === 'inside')).toEqual([])
+    expect((await store.listUnanalysedGames()).map((g) => g.id)).toContain('inside')
+    // The other two games against Me are outside the time covered, where the next import asks for them.
+    expect(await store.importedRange('me')).toEqual({ count: 3, oldest: 1000, newest: 3000 })
+    for (const id of ['older', 'newer', 'other']) expect(await store.getGame(id)).toBeUndefined()
   })
 
   it('removes nothing when a part of it fails', async () => {

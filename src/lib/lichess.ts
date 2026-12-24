@@ -14,11 +14,14 @@ export type LichessErrorKind = 'invalid-username' | 'not-found' | 'rate-limited'
 
 export class LichessError extends Error {
   readonly kind: LichessErrorKind
+  /** The HTTP status of the answer, for the kind `server`. */
+  readonly status?: number
 
-  constructor(kind: LichessErrorKind, message: string) {
+  constructor(kind: LichessErrorKind, message: string, status?: number) {
     super(message)
     this.name = 'LichessError'
     this.kind = kind
+    this.status = status
   }
 }
 
@@ -101,7 +104,7 @@ export async function* fetchLichessGames(
     throw new LichessError('rate-limited', 'Lichess is limiting requests. Wait a minute and try again.')
   }
   if (!response.ok || !response.body) {
-    throw new LichessError('server', `Lichess returned an error (HTTP ${response.status}).`)
+    throw new LichessError('server', `Lichess returned an error (HTTP ${response.status}).`, response.status)
   }
 
   try {
