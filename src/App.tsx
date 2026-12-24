@@ -117,6 +117,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   const { games, total } = stored
   const [username, setUsername] = useState('')
   const [view, setView] = useState<View>(() => viewFromHash(window.location.hash))
+  /** `wanted`: an analysis has ended and the drills of its last games are still being made. */
   const [sync, setSync] = useState<SyncState & { wanted: boolean }>({
     running: false,
     result: null,
@@ -132,8 +133,8 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
       return same ? old : progress
     })
   }, [])
-  /** How many drills could be practised now, and the card sync after which they were counted. */
-  const [ready, setReady] = useState({ count: 0, version: -1 })
+  /** How many drills could be practised now. */
+  const [ready, setReady] = useState(0)
   const drillsReady = useRef(0)
   /** Counts up when a session is asked for from another screen. */
   const [startRequest, setStartRequest] = useState(0)
@@ -249,11 +250,11 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         return
       }
       setSync((state) => ({
+        ...state,
         running,
         result: result?.completed ? result : state.result,
         version: state.version + 1,
         failed,
-        wanted: false,
       }))
     }
     syncCards(store, { signal: controller.signal, onStart }).then(
@@ -295,10 +296,15 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         const now = Date.now()
         const count = cards.filter((card) => isDue(card, now)).length
         drillsReady.current = count
-        setReady({ count, version: sync.version })
+        setReady(count)
       })
       .catch(() => {
         // The Train screen says so when the drills cannot be read.
+      })
+      .finally(() => {
+        // A sync that began before the last game was finished does not count.
+        if (cancelled || syncsRunning.current > 0) return
+        setSync((state) => (state.wanted ? { ...state, wanted: false } : state))
       })
     return () => {
       cancelled = true
@@ -496,7 +502,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             classify={classify}
             onChange={refresh}
             onDone={analysisEnded}
-            ready={sync.wanted || ready.version !== sync.version ? null : ready.count}
+            ready={sync.wanted ? null : ready}
             inSession={inSession}
             onTrain={startTraining}
             onRunning={reportAnalysing}

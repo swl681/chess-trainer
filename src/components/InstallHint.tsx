@@ -22,8 +22,8 @@ export function InstallHint({ store }: { store: GameStore }) {
   return (
     <div className="notice">
       <p className="hint">
-        To use this like an app, tap Share, then Add to Home Screen. As far as we know the app there keeps its own data,
-        separate from Safari, so save a backup first and restore it there.
+        To use this like an app, tap Share, then Add to Home Screen. As far as we know its data there is separate
+        from Safari, so save a backup first.
       </p>
       <button
         type="button"
