@@ -1,4 +1,4 @@
-import type { LichessGame } from '../lichess'
+import { isOngoing, type LichessGame } from '../lichess'
 
 /** A Lichess game export with the given fields overridden. */
 export function lichessGame(overrides: Partial<LichessGame> = {}): LichessGame {
@@ -30,31 +30,73 @@ export function ndjsonFetch(games: LichessGame[], calls: string[] = []): typeof 
   }
 }
 
+/** The speeds that Lichess calls by the name of the variant when it is not standard chess. */
+function perfType(game: LichessGame): string {
+  return game.variant === 'standard' || game.variant === 'fromPosition' ? game.speed : game.variant
+}
+
+/** Minutes after its start that a quick game has its last move here. */
+const QUICK_GAME_MS = 10 * 60 * 1000
+
+/** The time of a game in the search of Lichess, see `lichessServer`. */
+function searchTime(game: LichessGame): number {
+  return (game as { lastMoveAt?: number }).lastMoveAt ?? game.createdAt + QUICK_GAME_MS
+}
+
 /**
- * A fetch stand-in that behaves like the Lichess export: it applies `since`,
- * `until`, `sort` and `max` to the account's games and sends newest first
- * unless asked otherwise.
+ * A fetch stand-in that behaves like the Lichess export, as its API
+ * documentation describes it. For the games of a user it applies `since`,
+ * `until`, `sort`, `max`, `ongoing`, `finished`, `analysed` and `perfType`,
+ * and sends newest first unless asked otherwise. As on the real server,
+ * a game that began exactly at `since` is sent and one at `until` is not. For a list of ids it sends
+ * the games it knows, ongoing ones included.
  *
- * @param breakAfter End the download with a network error after this many games.
+ * Requests with `analysed` or `perfType` are answered from a search on the
+ * real server, whose time window is not exact at its edges. Here such a
+ * window goes by the last move of a game and leaves out its first minute.
+ *
+ * @param account The games, read again for every request, so that a test can change them.
+ * @param calls Receives the address of every request.
+ * @param breakAfter End a download with a network error after this many games, when there are more.
  */
 export function lichessServer(account: LichessGame[], calls: string[] = [], breakAfter?: number): typeof fetch {
-  return async (input) => {
+  return async (input, init) => {
     calls.push(String(input))
-    const params = new URL(String(input)).searchParams
-    const since = Number(params.get('since') ?? -Infinity)
-    const until = Number(params.get('until') ?? Infinity)
+    const url = new URL(String(input))
+    const params = url.searchParams
+    let games: LichessGame[]
+    if (url.pathname === '/api/games/export/_ids') {
+      const ids = String(init?.body).split(',')
+      if (init?.method !== 'POST' || ids.length > 300) return new Response('', { status: 400 })
+      games = account.filter((game) => ids.includes(game.id))
+    } else {
+      const since = Number(params.get('since') ?? -Infinity)
+      const until = Number(params.get('until') ?? Infinity)
+      const analysed = params.get('analysed')
+      const perfs = params.get('perfType')?.split(',')
+      const filtered = analysed !== null || perfs !== undefined
+      games = account.filter(
+        (game) =>
+          (filtered
+            ? game.createdAt >= since + 60_000 && searchTime(game) < until
+            : game.createdAt >= since && game.createdAt < until) &&
+          (isOngoing(game) ? params.get('ongoing') === 'true' : params.get('finished') !== 'false') &&
+          (analysed === null || (analysed === 'true') === (game.analysis !== undefined)) &&
+          (perfs === undefined || perfs.includes(perfType(game))),
+      )
+    }
     const ascending = params.get('sort') === 'dateAsc'
-    const games = account
-      .filter((game) => game.createdAt >= since && game.createdAt <= until)
+    games = games
       .sort((a, b) => (ascending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt))
       .slice(0, Number(params.get('max') ?? Infinity))
 
-    const sent = breakAfter === undefined ? games : games.slice(0, breakAfter)
+    const breaks = breakAfter !== undefined && games.length > breakAfter
+    const sent = breaks ? games.slice(0, breakAfter) : games
     const body = new TextEncoder().encode(sent.map((game) => JSON.stringify(game) + '\n').join(''))
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(body)
-        if (breakAfter === undefined) controller.close()
+        if (!breaks) controller.close()
       },
       pull(controller) {
         controller.error(new TypeError('connection lost'))

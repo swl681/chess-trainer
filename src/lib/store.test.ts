@@ -116,7 +116,7 @@ describe('GameStore', () => {
     const lichessCopy: StoredGame = { ...game('a', 100, 'testuser'), clocks: [100, 90] }
 
     await store.addGames([pgnCopy])
-    expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 1 })
+    expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 0, updated: 1 })
     expect((await store.listGames())[0]).toEqual(lichessCopy)
 
     expect(await store.addGames([pgnCopy])).toMatchObject({ added: 0, duplicates: 1 })
@@ -374,7 +374,7 @@ describe('GameStore analyses', () => {
 
     // The same game arrives from Lichess with the user's colour and evaluations.
     const lichessCopy: StoredGame = { ...game('p', 400, 'testuser'), userColor: 'white', evals: [{ cp: 10 }, { cp: 20 }] }
-    expect(await store.addGames([lichessCopy, game('a', 100)])).toEqual({ added: 0, duplicates: 2 })
+    expect(await store.addGames([lichessCopy, game('a', 100)])).toEqual({ added: 0, duplicates: 1, updated: 1 })
 
     expect(await store.getAnalysis('p')).toBeUndefined()
     expect(await store.listGameMistakes('p')).toEqual([])
@@ -1020,7 +1020,8 @@ describe('GameStore cards and their source', () => {
     const lichessCopy: StoredGame = { ...game('p', 400, 'testuser'), userColor: 'white' }
     expect(await store.addGames([lichessCopy, game('a', 100), game('c', 300)])).toEqual({
       added: 1,
-      duplicates: 2,
+      duplicates: 1,
+      updated: 1,
     })
 
     // A duplicate that replaced nothing keeps its cards, and so does a game that was not in the batch.
@@ -1047,7 +1048,7 @@ describe('GameStore cards and their source', () => {
 
     // Only the mate sign differs, which is not another move.
     const lichessCopy: StoredGame = { ...pgnCopy, source: 'lichess', importedFor: 'testuser', moves: 'e4 e5 Qh5 Ke7 Qxe5#' }
-    expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 1 })
+    expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 0, updated: 1 })
 
     expect(await store.listCards()).toEqual([card('p', 2), card('p', 4)])
     expect((await store.listGameMistakes('p')).map((m) => m.ply)).toEqual([2, 4])
@@ -1255,4 +1256,88 @@ describe('GameStore owners', () => {
     expect(await store.listKeys()).toEqual(before)
     expect(await store.getSetting('username')).toBe('wrong')
   })
+})
+
+describe('GameStore.addGames with a Lichess copy that has an analysis', () => {
+  const plain: StoredGame = { ...game('a', 100, 'me'), userColor: 'white' }
+  const evals = [{ cp: 10 }, { cp: 20 }]
+  const division = { middle: 1 }
+
+  beforeEach(async () => {
+    await store.addGames([plain])
+    await store.saveAnalysis(analysis('a'), 100, [mistake(0)])
+    await store.putCards([card('a', 0)])
+  })
+
+  it('takes the analysis, keeps the rest and marks the game as due', async () => {
+    // Fetched for the other player, so the copy is of the other side.
+    const copy: StoredGame = { ...plain, importedFor: 'foe', userColor: 'black', evals, division }
+    expect(await store.addGames([copy])).toEqual({ added: 0, duplicates: 0, updated: 1 })
+    expect(await store.getGame('a')).toEqual({ ...plain, evals, division })
+    expect(await store.getAnalysis('a')).toEqual(analysis('a'))
+    expect(await store.listGameMistakes('a')).toHaveLength(1)
+    expect(await store.listCards()).toEqual([card('a', 0)])
+  })
+
+  it.each<[string, Partial<StoredGame>]>([
+    ['without evaluations', { clocks: [1, 2] }],
+    ['with an empty list of them', { evals: [] }],
+    ['with other moves', { moves: 'd4 d5', evals }],
+    ['from a PGN file', { source: 'pgn', evals }],
+  ])('changes nothing for a copy %s', async (_what, change) => {
+    expect(await store.addGames([{ ...plain, ...change }])).toEqual({ added: 0, duplicates: 1 })
+    expect(await store.getGame('a')).toEqual(plain)
+    expect(await store.countOutdatedAnalyses()).toBe(0)
+  })
+
+  it('never replaces an analysis with none or with another one', async () => {
+    await store.addGames([{ ...plain, evals }])
+    await store.saveAnalysis(analysis('a'), 100, [mistake(0)])
+    expect(await store.addGames([plain, { ...plain, evals: [{ cp: 99 }] }])).toEqual({ added: 0, duplicates: 2 })
+    expect(await store.getGame('a')).toEqual({ ...plain, evals })
+    expect(await store.countOutdatedAnalyses()).toBe(0)
+  })
+})
+
+describe('GameStore and what the imports have covered', () => {
+  it('knows it from the games when nothing was saved, and from the saved state otherwise', async () => {
+    expect(await store.importState('Me')).toBeNull()
+    await store.addGames([game('a', 100, 'me'), game('b', 300, 'me')])
+    expect(await store.importState('Me')).toEqual({
+      user: 'me',
+      from: 100,
+      to: 300,
+      ongoing: [],
+      recheckFrom: 100,
+    })
+    const state = { user: 'me', from: 50, to: 900, ongoing: [{ id: 'slowgame', createdAt: 60 }] }
+    await store.saveImportState(state)
+    expect(await store.importState('Me')).toEqual(state)
+    expect(await store.importedRange('Me')).toEqual({ count: 2, oldest: 50, newest: 900 })
+  })
+
+  it('forgets it with the games of the player, and keeps that of the others', async () => {
+    await store.addGames([game('a', 100, 'me'), game('b', 100, 'foe')])
+    await store.saveImportState({ user: 'me', from: 50, to: 900, ongoing: [] })
+    await store.saveImportState({ user: 'foe', from: 50, to: 900, ongoing: [] })
+    await store.removeOwner('me')
+    expect(await store.importState('me')).toBeNull()
+    expect(await store.importState('foe')).toMatchObject({ from: 50, to: 900 })
+  })
+
+  it('hands a game over when the other player has covered its time, even with no game stored for them', async () => {
+    const shared: StoredGame = { ...game('a', 100, 'foe'), white: { name: 'Foe' }, black: { name: 'Me' }, userColor: 'white' }
+    await store.addGames([shared])
+    await store.saveImportState({ user: 'me', from: 50, to: 900, ongoing: [] })
+    expect(await store.removeOwner('foe')).toEqual({ removed: 0, handedOver: 1 })
+    expect(await store.getGame('a')).toMatchObject({ importedFor: 'me', userColor: 'black' })
+  })
+
+  it.each(['not json', '{}', '[null, 5, {"user":"me"}, {"user":"me","from":5,"to":1,"ongoing":[]}]'])(
+    'ignores a damaged setting: %s',
+    async (value) => {
+      await store.setSetting('importStates', value)
+      expect(await store.importState('me')).toBeNull()
+    },
+  )
 })

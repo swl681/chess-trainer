@@ -1,22 +1,66 @@
 import { emptySummary, type ImportSummary, type StoredGame } from './game'
 import type { ImportGap } from './importGaps'
-import { fetchLichessGames, LichessError, toStoredGame, type FetchGamesOptions } from './lichess'
+import { joinOngoing, type ImportState, type OngoingGame } from './importState'
+import {
+  fetchLichessGames,
+  fetchLichessGamesById,
+  isOngoing,
+  isStandard,
+  LichessError,
+  MAX_IDS,
+  toStoredGame,
+  type FetchGamesOptions,
+} from './lichess'
 import { gameFromPgn, splitPgn } from './pgnFile'
 import type { GameStore } from './store'
 
+/** Games are saved, and progress is reported, after every so many received. */
 const BATCH_SIZE = 50
+
+/**
+ * When going back in time, how many games more than asked for one import looks
+ * through to find usable ones. At the 20 to 25 games a second that Lichess
+ * sends, this is about a minute and a half.
+ */
+export const MAX_EXTRA_LOOKED = 2000
+
+/** The most games asked for at once to replace a few that could not be used. */
+const MAX_REFILL = 300
+
+/**
+ * How far before the newest game seen an import looks for games that got a
+ * Lichess analysis since. People ask for one soon after the game, and a month
+ * still catches the games of someone who imports every few weeks.
+ */
+export const ANALYSIS_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000
+
+/** The most analysed games an import looks at again, the newest first: 10 seconds at the speed of Lichess. */
+export const ANALYSIS_LOOKBACK_MAX = 200
+
+/**
+ * How much earlier than needed a request with a filter (`analysed` or
+ * `perfType`) starts. Lichess answers those from its search, where the time
+ * of a game is not exactly its start: seen on the real server, games close to
+ * the edges of the window were left out, and `until` left out games that
+ * began before it.
+ */
+const FILTER_MARGIN_MS = 24 * 60 * 60 * 1000
+
+/** The earliest `since` that Lichess accepts. */
+const EARLIEST = 1_356_998_400_070
 
 export interface LichessImportOptions {
   store: GameStore
   username: string
   /**
-   * `latest` fetches games newer than the ones already stored, or the most
+   * `latest` fetches games newer than the ones already seen, or the most
    * recent games on a first import. `older` fetches games from before the
-   * oldest stored one.
+   * oldest one seen. `analysis` fetches no new games: it looks for a Lichess
+   * analysis of all stored games that have none.
    */
-  mode: 'latest' | 'older'
+  mode: 'latest' | 'older' | 'analysis'
   /**
-   * Most games to fetch on a first import or when loading older games.
+   * How many games to add on a first import or when loading older games.
    * Catching up fetches all new games. What they leave of this number is
    * used for the gaps, see `ImportGap`.
    */
@@ -27,15 +71,25 @@ export interface LichessImportOptions {
 }
 
 /**
- * Imports a user's games from Lichess into the store. Games are saved in
- * batches, so an interrupted import keeps what it has downloaded so far.
+ * Imports a user's games from Lichess into the store, one request at a time.
+ * Games are saved in batches, so an interrupted import keeps what it has
+ * downloaded so far, and what was covered is saved with every batch (see
+ * `ImportState`), so the next import goes on from there.
  *
- * Restoring a backup can leave a gap between the games from the two sides.
- * A `latest` import works on the gaps once the new games are in, the newest
- * gap first. Each saved batch shortens the gap, so the next import goes on
- * from there. A gap that cannot be downloaded never fails the import: it is
- * reported in `gapLeft` and kept for the next one, or dropped when Lichess
- * calls the request itself invalid.
+ * Every import first asks which games are still being played. They are
+ * remembered, so that they are fetched by id once they are over, however long
+ * that takes and however many newer games are stored by then.
+ *
+ * Going back in time, variants and games that are stored already do not count
+ * towards `max`. The import goes on until it has added that many, has reached
+ * the first game of the player or has looked through `MAX_EXTRA_LOOKED` more.
+ *
+ * After the new games, a `latest` import sees to what is left to do in the
+ * time already covered: games that ended since, gaps left by a restored
+ * backup (the newest first), correspondence games missed by earlier versions
+ * of the app, and games of the last month that got a Lichess analysis since.
+ * A failure there never fails the import: it is reported in `gapLeft`, and the
+ * next import tries again.
  */
 export async function importFromLichess({
   store,
@@ -47,97 +101,244 @@ export async function importFromLichess({
   fetchImpl,
 }: LichessImportOptions): Promise<ImportSummary> {
   const name = username.trim()
-  const range = await store.importedRange(name)
+  const user = name.toLowerCase()
+  const summary = emptySummary()
+  let state = await store.importState(name)
 
-  // Each window is fetched in the order that keeps the stored games one
-  // unbroken span of time when a download stops part way: newest first when
-  // going back in time, oldest first when catching up. The next import can
-  // then continue from the edge of what is stored without leaving a gap.
-  const window: FetchGamesOptions = {}
-  if (mode === 'older' && range) {
-    window.until = range.oldest - 1
-    window.max = max
-  } else if (range) {
-    window.since = range.newest + 1
-    window.sort = 'dateAsc'
-  } else {
-    window.max = max
+  if (mode === 'analysis') {
+    await refreshAnalysis(-Infinity, Infinity)
+    return summary
   }
 
-  const summary = emptySummary()
+  const startedAt = Date.now()
+  const playing: OngoingGame[] = []
+  for await (const game of fetchLichessGames(name, { only: 'ongoing', signal, fetchImpl })) {
+    if (isOngoing(game) && isStandard(game)) playing.push({ id: game.id, createdAt: game.createdAt })
+  }
+  if (playing.length > 0) summary.ongoing = playing.length
+  /** Everything to fetch once it is over, also from outside the time covered so far. */
+  let unfinished = joinOngoing(state?.ongoing ?? [], playing)
 
-  /** Downloads one window and returns how many games Lichess sent. */
-  const download = async (options: FetchGamesOptions, onSaved?: (through: number) => Promise<void>) => {
+  if (!state || mode === 'older') {
+    await goBack(max ?? Infinity)
+    return summary
+  }
+
+  const { from, to: before } = state
+  await cover({ from, to: before })
+  // Oldest first, so that a download that stops part way leaves no gap.
+  const received = await download({ since: before + 1, sort: 'dateAsc' }, (_, last) =>
+    cover({ from, to: Math.max(before, settled(last)) }),
+  )
+
+  try {
+    await fetchEnded()
+    await fillGaps((max ?? Infinity) - received)
+    await recheck()
+    await refreshAnalysis(before - ANALYSIS_LOOKBACK_MS, before, ANALYSIS_LOOKBACK_MAX)
+  } catch (error) {
+    if (!(error instanceof LichessError)) throw error
+    summary.gapLeft = 'failed'
+  }
+  return summary
+
+  /**
+   * How far the time is covered when a game that began at `time` was seen. A
+   * game that began during this import can have been passed over while it was
+   * played, without being in the list of ongoing games. So the time after the
+   * start of the import counts as open, unless the clock here is behind.
+   */
+  function settled(time: number): number {
+    return time > startedAt && time <= Date.now() ? startedAt : time
+  }
+
+  /** Saves a change of what is covered, with the unfinished games in that time. */
+  async function cover(change: Partial<ImportState> & Pick<ImportState, 'from' | 'to'>): Promise<void> {
+    if (change.from > change.to) return
+    const ongoing = unfinished.filter((game) => game.createdAt >= change.from && game.createdAt <= change.to)
+    state = { ...state, user, ...change, ongoing }
+    await store.saveImportState(state)
+  }
+
+  /** Saves a batch. Games known to be stored already are only counted when `quiet` is not set. */
+  async function save(batch: StoredGame[], quiet: boolean): Promise<void> {
+    if (batch.length === 0) return
+    const { added, duplicates, updated } = await store.addGames(batch)
+    summary.added += added
+    if (!quiet) summary.duplicates += duplicates
+    if (updated) summary.updated = (summary.updated ?? 0) + updated
+  }
+
+  /**
+   * Downloads one window and returns how many games Lichess sent for it.
+   * With a filter, a wider window is asked for (see `FILTER_MARGIN_MS`), and
+   * the games outside the one given are left out here.
+   *
+   * @param onSaved Called after each saved batch with the start of the first
+   *   and the last game received so far.
+   * @param quiet Do not count games that are stored already or left out.
+   */
+  async function download(
+    options: FetchGamesOptions,
+    onSaved?: (first: number, last: number) => Promise<void>,
+    quiet = false,
+  ): Promise<number> {
+    const { since = -Infinity, until = Infinity } = options
+    const asked = { ...options, signal, fetchImpl }
+    if (options.analysed !== undefined || options.perfType !== undefined) {
+      asked.since = Math.min(since, Math.max(EARLIEST, since - FILTER_MARGIN_MS))
+      asked.until = undefined
+    }
     let batch: StoredGame[] = []
-    let received = 0
-    let through: number | undefined
-    const save = async () => {
-      if (batch.length > 0) {
-        const { added, duplicates } = await store.addGames(batch)
-        summary.added += added
-        summary.duplicates += duplicates
-        batch = []
-        onProgress?.({ ...summary })
-      }
-      if (through !== undefined) await onSaved?.(through)
+    let count = 0
+    let unsaved = 0
+    let first: number | undefined
+    let last: number | undefined
+    const flush = async () => {
+      await save(batch, quiet)
+      batch = []
+      unsaved = 0
+      if (first !== undefined && last !== undefined) await onSaved?.(first, last)
+      onProgress?.({ ...summary })
     }
     try {
-      for await (const raw of fetchLichessGames(name, { ...options, signal, fetchImpl })) {
-        received++
-        through = raw.createdAt
+      for await (const raw of fetchLichessGames(name, asked)) {
+        // An answer outside the window says nothing about how far it is done.
+        if (raw.createdAt < since || raw.createdAt > until) continue
+        count++
+        unsaved++
+        first ??= raw.createdAt
+        last = raw.createdAt
+        if (isOngoing(raw)) continue
+        const game = toStoredGame(raw, name)
+        if (game) batch.push(game)
+        else if (!quiet) summary.skipped++
+        if (unsaved >= BATCH_SIZE) await flush()
+      }
+    } finally {
+      if (unsaved > 0) await flush()
+    }
+    return count
+  }
+
+  /** Goes back in time from the oldest game seen until `wanted` games were added. */
+  async function goBack(wanted: number): Promise<void> {
+    const mostLooked = wanted + MAX_EXTRA_LOOKED
+    let until = state ? state.from - 1 : undefined
+    let looked = 0
+    let useless = 0
+    for (;;) {
+      const gained = summary.added + (summary.updated ?? 0)
+      if (gained >= wanted || looked >= mostLooked) {
+        summary.older = 'more'
+        return
+      }
+      const options: FetchGamesOptions = { until }
+      if (Number.isFinite(wanted)) {
+        // The first request asks for just the games wanted. Those that
+        // replace the ones left out ask for at least 30 at a time, and for
+        // more after pages without any use.
+        const refill = looked === 0 ? 0 : Math.min(MAX_REFILL, 30 * 2 ** useless)
+        options.max = Math.min(Math.max(wanted - gained, refill), mostLooked - looked)
+      }
+      const received = await download(options, async (first, last) => {
+        until = last - 1
+        await cover({ from: last, to: state?.to ?? settled(first) })
+      })
+      // Only an empty answer is taken as the end, not a short one.
+      if (received === 0) {
+        summary.older = 'start'
+        return
+      }
+      looked += received
+      useless = summary.added + (summary.updated ?? 0) > gained ? 0 : useless + 1
+    }
+  }
+
+  /** Fetches the remembered games that are no longer being played. */
+  async function fetchEnded(): Promise<void> {
+    const still = new Set(playing.map((game) => game.id))
+    const ended = (state?.ongoing ?? []).filter((game) => !still.has(game.id)).map((game) => game.id)
+    for (let start = 0; start < ended.length; start += MAX_IDS) {
+      const ids = ended.slice(start, start + MAX_IDS)
+      const batch: StoredGame[] = []
+      const done = new Set(ids)
+      for await (const raw of fetchLichessGamesById(ids, { signal, fetchImpl })) {
+        if (isOngoing(raw)) {
+          done.delete(raw.id)
+          continue
+        }
         const game = toStoredGame(raw, name)
         if (game) batch.push(game)
         else summary.skipped++
-        if (batch.length >= BATCH_SIZE) await save()
       }
-    } finally {
-      await save()
+      await save(batch, true)
+      // A game that Lichess left out was aborted and no longer exists.
+      unfinished = unfinished.filter((game) => !done.has(game.id))
+      if (state) await cover({ from: state.from, to: state.to })
+      onProgress?.({ ...summary })
     }
-    return received
   }
 
-  let left = max ?? Infinity
-  left -= await download(window)
-  if (mode !== 'latest') return summary
-
-  const gaps = await store.listImportGaps(name)
-  for (const gap of gaps.reverse()) {
-    if (left <= 0) {
-      summary.gapLeft = 'more'
-      break
-    }
-    try {
-      const received = await downloadGap(gap, left)
-      if (received >= left) {
-        // Lichess stopped at the limit, so there can be more in this gap.
-        if ((await store.listImportGaps(name)).length > 0) summary.gapLeft = 'more'
-        break
+  /** Works on the gaps, the newest first, until `left` games were received. */
+  async function fillGaps(left: number): Promise<void> {
+    const gaps = await store.listImportGaps(name)
+    for (const gap of gaps.reverse()) {
+      if (left <= 0) {
+        summary.gapLeft = 'more'
+        return
       }
-      left -= received
+      try {
+        const received = await downloadGap(gap, left)
+        if (received >= left) {
+          // Lichess stopped at the limit, so there can be more in this gap.
+          if ((await store.listImportGaps(name)).length > 0) summary.gapLeft = 'more'
+          return
+        }
+        left -= received
+      } catch (error) {
+        // Asking again for what Lichess calls invalid would give the same answer.
+        if (!isInvalidRequest(error)) throw error
+      }
       await store.closeImportGap(gap)
-    } catch (error) {
-      if (!(error instanceof LichessError)) throw error
-      if (error.status === 400) {
-        // Asking again would give the same answer.
-        await store.closeImportGap(gap)
-        continue
-      }
-      summary.gapLeft = 'failed'
-      break
     }
   }
-  return summary
 
   /** Fetches a gap from its oldest game on, and shortens it with every saved batch. */
   function downloadGap(gap: ImportGap, limit: number): Promise<number> {
     const options: FetchGamesOptions = { since: gap.since, until: gap.until, sort: 'dateAsc' }
     if (Number.isFinite(limit)) options.max = limit
-    return download(options, async (through) => {
-      // An answer outside the gap says nothing about how far it is filled.
-      if (through < gap.since || through > gap.until) return
-      await store.closeImportGap({ ...gap, until: through })
-    })
+    return download(options, (_, last) => store.closeImportGap({ ...gap, until: last }))
   }
+
+  /**
+   * Looks for the correspondence games that earlier versions of the app
+   * missed. It is done once, in one go: what the filtered answer has covered
+   * is only certain at its end.
+   */
+  async function recheck(): Promise<void> {
+    if (state?.recheckFrom === undefined) return
+    const { from, to, recheckFrom } = state
+    try {
+      await download({ since: recheckFrom, perfType: 'correspondence' }, undefined, true)
+    } catch (error) {
+      if (!isInvalidRequest(error)) throw error
+    }
+    await cover({ from, to, recheckFrom: undefined })
+  }
+
+  /** Fetches the games of a time again that Lichess has analysed, when some are stored without that. */
+  async function refreshAnalysis(since: number, until: number, limit?: number): Promise<void> {
+    const span = await store.spanWithoutEvals(name, since, until)
+    if (!span) return
+    const options: FetchGamesOptions = { ...span, analysed: true }
+    if (limit !== undefined) options.max = limit
+    await download(options, undefined, true)
+  }
+}
+
+function isInvalidRequest(error: unknown): boolean {
+  return error instanceof LichessError && error.status === 400
 }
 
 /**

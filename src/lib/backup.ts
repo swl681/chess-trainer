@@ -25,6 +25,7 @@ import { knownLabels } from './analysis/mistakeDetails'
 import type { MoveEval, PlayerInfo, StoredGame } from './game'
 import type { PositionEval } from './analysis/types'
 import { LATEST_GAP_TIME, MAX_GAPS, type ImportGap } from './importGaps'
+import { MAX_ONGOING, MAX_STATES, type ImportState, type OngoingGame } from './importState'
 import type { LabelledMistake, StoredAnalysis, StoredMistake } from './store'
 import type { ReviewCard } from './training/types'
 
@@ -50,6 +51,8 @@ export interface BackupSettings {
   detailsVersion?: string
   /** Spans of time whose games were not downloaded yet, see `ImportGap`. */
   importGaps?: ImportGap[]
+  /** What the imports have covered for each player. Absent in backups made before this was kept. */
+  importStates?: ImportState[]
 }
 
 /** The checked content of a backup. */
@@ -278,10 +281,23 @@ const importGap: Read<ImportGap> = (value) => {
   return gap.since <= gap.until ? gap : refuse('gap')
 }
 
+const importState: Read<ImportState> = (value) => {
+  const state = object<ImportState>({
+    user: text(30, /^[a-z0-9][a-z0-9_-]+$/),
+    from: gapTime,
+    to: gapTime,
+    ongoing: list(object<OngoingGame>({ id: text(8, /^[A-Za-z0-9]{8}$/), createdAt: gapTime }), MAX_ONGOING),
+    recheckFrom: optional(gapTime),
+  })(value)
+  if (state.from > state.to) refuse('import state')
+  return state
+}
+
 const backupSettings = object<BackupSettings>({
   username: optional(text(10_000)),
   detailsVersion: optional(text(100)),
   importGaps: optional(list(importGap, MAX_GAPS)),
+  importStates: optional(list(importState, MAX_STATES)),
 })
 
 /** Checks an analysis with its mistakes against the game they belong to. */

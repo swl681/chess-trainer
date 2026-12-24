@@ -57,6 +57,12 @@ export interface FetchGamesOptions {
   until?: number
   /** Stop after this many games. */
   max?: number
+  /** `ongoing` asks for the games still being played, and only those. Finished games otherwise. */
+  only?: 'ongoing'
+  /** Only games with a computer analysis on Lichess. */
+  analysed?: boolean
+  /** Only games of this Lichess category, for example `correspondence`. */
+  perfType?: string
   /** Order of the games. Lichess sends the newest first unless asked otherwise. */
   sort?: 'dateAsc' | 'dateDesc'
   signal?: AbortSignal
@@ -69,36 +75,58 @@ export interface FetchGamesOptions {
  */
 export async function* fetchLichessGames(
   username: string,
-  { since, until, max, sort, signal, fetchImpl = fetch }: FetchGamesOptions = {},
+  { since, until, max, only, analysed, perfType, sort, signal, fetchImpl = fetch }: FetchGamesOptions = {},
 ): AsyncGenerator<LichessGame> {
   if (!isValidUsername(username)) {
     throw new LichessError('invalid-username', 'That is not a valid Lichess username.')
   }
 
-  const params = new URLSearchParams({
-    clocks: 'true',
-    evals: 'true',
-    opening: 'true',
-    division: 'true',
-  })
+  const params = new URLSearchParams(only === 'ongoing' ? { ongoing: 'true', finished: 'false' } : DETAILS)
   if (since !== undefined) params.set('since', String(since))
-  if (until !== undefined) params.set('until', String(until))
+  // Lichess takes `until` as the first moment that is no longer wanted.
+  if (until !== undefined) params.set('until', String(until + 1))
   if (max !== undefined) params.set('max', String(max))
+  if (analysed !== undefined) params.set('analysed', String(analysed))
+  if (perfType !== undefined) params.set('perfType', perfType)
   if (sort !== undefined) params.set('sort', sort)
 
+  yield* request(`/api/games/user/${encodeURIComponent(username)}?${params}`, username, { signal }, fetchImpl)
+}
+
+/** The most games that Lichess sends for one list of ids. */
+export const MAX_IDS = 300
+
+/**
+ * Streams the games with the given ids, at most `MAX_IDS`. Lichess leaves out
+ * ids it does not know, and sends games that are still being played too.
+ */
+export async function* fetchLichessGamesById(
+  ids: readonly string[],
+  { signal, fetchImpl = fetch }: Pick<FetchGamesOptions, 'signal' | 'fetchImpl'> = {},
+): AsyncGenerator<LichessGame> {
+  const init = { method: 'POST', body: ids.join(','), signal }
+  yield* request(`/api/games/export/_ids?${new URLSearchParams(DETAILS)}`, 'these ids', init, fetchImpl)
+}
+
+/** What the app wants to know about a finished game beyond its moves. */
+const DETAILS = { clocks: 'true', evals: 'true', opening: 'true', division: 'true' }
+
+async function* request(
+  path: string,
+  whose: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch,
+): AsyncGenerator<LichessGame> {
   let response: Response
   try {
-    response = await fetchImpl(`${API_BASE}/api/games/user/${encodeURIComponent(username)}?${params}`, {
-      headers: { Accept: 'application/x-ndjson' },
-      signal,
-    })
+    response = await fetchImpl(`${API_BASE}${path}`, { ...init, headers: { Accept: 'application/x-ndjson' } })
   } catch (error) {
     if (isAbort(error)) throw error
     throw new LichessError('network', 'Could not reach Lichess. Check your connection and try again.')
   }
 
   if (response.status === 404) {
-    throw new LichessError('not-found', `Lichess did not find games for ${username}. Check the spelling of the username.`)
+    throw new LichessError('not-found', `Lichess did not find games for ${whose}. Check the spelling of the username.`)
   }
   if (response.status === 429) {
     throw new LichessError('rate-limited', 'Lichess is limiting requests. Wait a minute and try again.')
@@ -119,6 +147,16 @@ function isAbort(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
 }
 
+/** Whether a game is still being played. */
+export function isOngoing(game: LichessGame): boolean {
+  return game.status === 'created' || game.status === 'started'
+}
+
+/** Whether the trainer can use this kind of game: standard chess from the normal starting position. */
+export function isStandard(game: LichessGame): boolean {
+  return game.variant === 'standard' && !game.initialFen
+}
+
 const UNFINISHED = new Set(['created', 'started', 'aborted', 'noStart', 'unknownFinish'])
 
 function playerInfo(player: LichessPlayer): PlayerInfo {
@@ -137,7 +175,7 @@ function result(game: LichessGame): GameResult {
  * cannot use: variants, custom start positions and games without moves.
  */
 export function toStoredGame(game: LichessGame, username: string): StoredGame | null {
-  if (game.variant !== 'standard' || game.initialFen || !game.moves) return null
+  if (!isStandard(game) || !game.moves) return null
 
   const user = username.toLowerCase()
   const userColor: Color | undefined =

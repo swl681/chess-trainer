@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import type { ImportSummary } from '../lib/game'
+import { emptySummary, type ImportSummary } from '../lib/game'
 import { importFromLichess, importFromPgn } from '../lib/importer'
 import { isValidUsername, LichessError } from '../lib/lichess'
 import { USERNAME_SETTING, type GameStore, type ImportedRange } from '../lib/store'
@@ -11,6 +11,8 @@ const LIMITS = [
   { value: 'all', label: 'All games' },
 ]
 
+type Mode = 'latest' | 'older' | 'analysis'
+
 type Status =
   | { kind: 'idle' }
   | { kind: 'running'; summary: ImportSummary | null; cancellable: boolean }
@@ -18,6 +20,8 @@ type Status =
       kind: 'done'
       summary: ImportSummary
       cancelled: boolean
+      /** What was asked of Lichess. Absent for an upload. */
+      mode?: Mode
       /** The name typed for an upload. Absent for a download from Lichess. */
       uploadedAs?: string
     }
@@ -27,17 +31,41 @@ function plural(count: number, noun: string): string {
   return `${count.toLocaleString()} ${noun}${count === 1 ? '' : 's'}`
 }
 
-function describe(summary: ImportSummary): string {
-  const parts = [`Added ${plural(summary.added, 'game')}.`]
+/** What an import did and what is left to do. */
+function describe(summary: ImportSummary, mode?: Mode): string {
+  const parts: string[] = []
+  if (mode === 'analysis') {
+    if (!summary.updated) parts.push('No new Lichess analysis found.')
+  } else if (mode === 'latest' && summary.added === 0 && !summary.older) {
+    parts.push('No new games.')
+  } else {
+    parts.push(`Added ${plural(summary.added, 'game')}.`)
+  }
+  if (summary.updated) parts.push(`Updated ${plural(summary.updated, 'stored game')} with more data from Lichess.`)
   if (summary.duplicates) parts.push(`${plural(summary.duplicates, 'game')} already imported.`)
   if (summary.sidesSet) parts.push(`Your side is now known in ${plural(summary.sidesSet, 'game')}.`)
   if (summary.skipped) parts.push(`${plural(summary.skipped, 'game')} skipped (variants or no moves).`)
   if (summary.failed) parts.push(`${plural(summary.failed, 'game')} could not be read.`)
-  if (summary.gapLeft === 'more') parts.push('Some games in between are still missing. Import again to get more of them.')
-  if (summary.gapLeft === 'failed') {
-    parts.push('Some games in between could not be fetched now. The next import tries again.')
+  if (summary.ongoing) {
+    const one = summary.ongoing === 1
+    parts.push(`${plural(summary.ongoing, 'game')} still in progress: ${one ? 'it is' : 'they are'} added once finished.`)
   }
+  if (summary.gapLeft === 'more') parts.push('Some earlier games are still to be checked. Import again to go on.')
+  if (summary.gapLeft === 'failed') {
+    parts.push('Some earlier games could not be checked now. The next import tries again.')
+  }
+  if (summary.older === 'more') parts.push('There may be older games: use "Load older games" to get them.')
+  if (summary.older === 'start') parts.push('You have reached the start of your Lichess history.')
   return parts.join(' ')
+}
+
+/** What a running import has done so far. */
+function describeProgress(summary: ImportSummary): string {
+  const parts = [`${plural(summary.added, 'game')} so far`]
+  if (summary.updated) parts.push(`${summary.updated.toLocaleString()} updated`)
+  if (summary.duplicates) parts.push(`${summary.duplicates.toLocaleString()} already imported`)
+  if (summary.skipped) parts.push(`${summary.skipped.toLocaleString()} skipped`)
+  return `Importing… ${parts.join(', ')}.`
 }
 
 /** Says that the side is not known in some uploaded games, and how to put it right. */
@@ -63,7 +91,7 @@ interface Props {
   store: GameStore
   username: string
   onUsernameChange: (username: string) => void
-  /** Games already imported for the current username, if any. */
+  /** The time already imported for the current username, if any. */
   range: ImportedRange | null
   /** Called when an import ends and stored games may have changed. */
   onChange: () => void
@@ -80,7 +108,7 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
 
   useEffect(() => onRunning?.(running), [running, onRunning])
 
-  async function runLichess(mode: 'latest' | 'older') {
+  async function runLichess(mode: Mode) {
     if (!isValidUsername(name)) {
       setStatus({ kind: 'error', message: 'Enter your Lichess username.', summary: null })
       return
@@ -102,10 +130,10 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
           setStatus({ kind: 'running', summary: progress, cancellable: true })
         },
       })
-      setStatus({ kind: 'done', summary, cancelled: false })
+      setStatus({ kind: 'done', summary, cancelled: false, mode })
     } catch (error) {
       if (controller.signal.aborted) {
-        setStatus({ kind: 'done', summary: latest ?? { added: 0, duplicates: 0, skipped: 0, failed: 0 }, cancelled: true })
+        setStatus({ kind: 'done', summary: latest ?? emptySummary(), cancelled: true, mode })
       } else {
         setStatus({ kind: 'error', message: errorMessage(error), summary: latest })
       }
@@ -120,7 +148,7 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
     const chosen = Array.from(files ?? [])
     if (chosen.length === 0) return
     setStatus({ kind: 'running', summary: null, cancellable: false })
-    const total: ImportSummary = { added: 0, duplicates: 0, skipped: 0, failed: 0 }
+    const total = emptySummary()
     try {
       // Remember the name, so the field is filled in on the next visit.
       if (name) await store.setSetting(USERNAME_SETTING, name)
@@ -183,6 +211,11 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
               Load older games
             </button>
           )}
+          {range && range.count > 0 && (
+            <button type="button" className="secondary" disabled={running} onClick={() => void runLichess('analysis')}>
+              Check for Lichess analysis
+            </button>
+          )}
           {status.kind === 'running' && status.cancellable && (
             <button type="button" className="secondary" onClick={() => abort.current?.abort()}>
               Cancel
@@ -212,12 +245,12 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
 
       <div role="status" aria-live="polite">
         {status.kind === 'running' && (
-          <p>{status.summary ? `Importing… ${plural(status.summary.added, 'game')} so far.` : 'Importing…'}</p>
+          <p>{status.summary ? describeProgress(status.summary) : 'Importing…'}</p>
         )}
         {status.kind === 'done' && (
           <p>
             {status.cancelled && 'Import cancelled. '}
-            {describe(status.summary)}
+            {describe(status.summary, status.cancelled ? undefined : status.mode)}
           </p>
         )}
         {status.kind === 'done' && status.uploadedAs !== undefined && Boolean(status.summary.sideUnknown) && (

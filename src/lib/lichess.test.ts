@@ -45,7 +45,8 @@ describe('fetchLichessGames', () => {
       opening: 'true',
       division: 'true',
       since: '5',
-      until: '9',
+      // Lichess leaves out a game that began at `until` itself.
+      until: '10',
       max: '100',
     })
   })
