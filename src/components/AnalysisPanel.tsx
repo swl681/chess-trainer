@@ -67,6 +67,12 @@ interface Props {
   onChange: () => void
   /** Called when a run has ended, however it ended. */
   onDone?: () => void
+  /** How many drills could be practised now. Null while they are being counted or made. */
+  ready: number | null
+  /** Whether a drill session is open, so that training is continued and not started. */
+  inSession: boolean
+  /** Called when the user wants to train. */
+  onTrain: () => void
   /** Called with how far a run is each time a game is finished, and with null when the run ends. */
   onRunning?: (progress: { done: number; total: number } | null) => void
 }
@@ -83,12 +89,20 @@ export function AnalysisPanel({
   onChange,
   onDone,
   onRunning,
+  ready,
+  inSession,
+  onTrain,
 }: Props) {
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   /** The engine is being downloaded and started, and nothing else can go on meanwhile. */
   const [loadingEngine, setLoadingEngine] = useState(false)
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
+  const ended = status.kind === 'done' || status.kind === 'error'
+  // A count that is under way during a run does not take the last one off the screen.
+  const [drills, setDrills] = useState(ready)
+  if (ready !== null && ready !== drills) setDrills(ready)
+  const known = running ? drills : ready
   const waiting = Math.max(0, total - analysed) + outdated
 
   // Leaving the screen stops the run. Finished games are already saved.
@@ -184,11 +198,25 @@ export function AnalysisPanel({
             {status.result.stopped && ' Start again to continue.'}
           </p>
         )}
+        {ended && known === null && <p>Preparing your drills...</p>}
+        {ended && known === 0 && <p>No drill is ready to practise right now. The Train screen says what you can do.</p>}
+        {ended && known !== null && known > 0 && <p>Your drills are ready.</p>}
+        {running && known !== null && known > 0 && (
+          <p>You can start training already. The analysis goes on meanwhile.</p>
+        )}
       </div>
       {status.kind === 'error' && (
         <p role="alert" className="error">
           {status.message}
         </p>
+      )}
+
+      {(running || ended) && known !== null && known > 0 && (
+        <div className="actions">
+          <button type="button" onClick={onTrain}>
+            {inSession ? 'Continue training' : 'Start training'}
+          </button>
+        </div>
       )}
 
       <p className="hint">

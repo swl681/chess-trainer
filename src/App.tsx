@@ -24,6 +24,7 @@ import {
   type StoredMistake,
 } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
+import { isDue } from './lib/training/scheduler'
 import { viewFromHash, type View } from './lib/view'
 
 /** Everything the screen shows that comes from storage. */
@@ -63,6 +64,9 @@ async function load(db: GameStore): Promise<Stored> {
 
 /** While old mistakes are brought up to date, the screen is refreshed at most this often. */
 const BACKFILL_REFRESH_MS = 1000
+
+/** While an analysis runs and there are drills already, new ones are looked for at most this often. */
+const RUNNING_SYNC_MS = 15_000
 
 /** The heading that takes the focus when a view is opened. */
 const VIEW_HEADING: Record<View, string> = {
@@ -111,7 +115,13 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   const { games, total } = stored
   const [username, setUsername] = useState('')
   const [view, setView] = useState<View>(() => viewFromHash(window.location.hash))
-  const [sync, setSync] = useState<SyncState>({ running: false, result: null, version: 0, failed: false })
+  const [sync, setSync] = useState<SyncState & { wanted: boolean }>({
+    running: false,
+    result: null,
+    version: 0,
+    failed: false,
+    wanted: false,
+  })
   /** How far a running analysis is, for the Train screen. Null when none runs. */
   const [analysing, setAnalysing] = useState<{ done: number; total: number } | null>(null)
   const reportAnalysing = useCallback((progress: { done: number; total: number } | null) => {
@@ -120,6 +130,11 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
       return same ? old : progress
     })
   }, [])
+  /** How many drills could be practised now, and the card sync after which they were counted. */
+  const [ready, setReady] = useState({ count: 0, version: -1 })
+  const drillsReady = useRef(0)
+  /** Counts up when a session is asked for from another screen. */
+  const [startRequest, setStartRequest] = useState(0)
   /** Whether a drill session is open on the Train screen. */
   const [inSession, setInSession] = useState(false)
   // While the user is at a drill, nothing else should keep the page busy.
@@ -147,6 +162,10 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
     setView(next)
     if (viewFromHash(window.location.hash) !== next) window.location.hash = next
   }, [])
+  const startTraining = useCallback(() => {
+    setStartRequest((count) => count + 1)
+    showView('train')
+  }, [showView])
   const [range, setRange] = useState<ImportedRange | null>(null)
 
   useEffect(() => {
@@ -232,6 +251,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         result: result?.completed ? result : state.result,
         version: state.version + 1,
         failed,
+        wanted: false,
       }))
     }
     syncCards(store, { signal: controller.signal, onStart }).then(
@@ -262,6 +282,43 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   useEffect(() => {
     if (view === 'train') syncNow()
   }, [view, syncNow])
+
+  useEffect(() => {
+    if (!store) return
+    let cancelled = false
+    store
+      .listCards()
+      .then((cards) => {
+        if (cancelled) return
+        const now = Date.now()
+        const count = cards.filter((card) => isDue(card, now)).length
+        drillsReady.current = count
+        setReady({ count, version: sync.version })
+      })
+      .catch(() => {
+        // The Train screen says so when the drills cannot be read.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [store, sync.version, inSession])
+
+  // Training can begin while the analysis goes on: games that are finished
+  // give their drills at once until there are some, and now and then after that.
+  const lastRunningSync = useRef(0)
+  const gamesDone = analysing?.done ?? 0
+  useEffect(() => {
+    if (gamesDone === 0) return
+    if (drillsReady.current > 0 && Date.now() - lastRunningSync.current < RUNNING_SYNC_MS) return
+    lastRunningSync.current = Date.now()
+    syncNow()
+  }, [gamesDone, syncNow])
+
+  const analysisEnded = useCallback(() => {
+    // Until that run has ended the drills of the last games are still missing.
+    setSync((state) => ({ ...state, wanted: true }))
+    syncNow()
+  }, [syncNow])
 
   // Mistakes stored by an earlier version of the app have no labels and no
   // game phase. They are worked out once, here, without the engine. Leaving
@@ -407,6 +464,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             analysing={analysing}
             sync={sync}
             answerGuardMs={answerGuardMs}
+            startRequest={startRequest}
             onRetrySync={syncNow}
             onSessionChange={setInSession}
             onShowGames={() => showView('games')}
@@ -433,7 +491,10 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             createEngine={createEngine}
             classify={classify}
             onChange={refresh}
-            onDone={syncNow}
+            onDone={analysisEnded}
+            ready={sync.wanted || ready.version !== sync.version ? null : ready.count}
+            inSession={inSession}
+            onTrain={startTraining}
             onRunning={reportAnalysing}
           />
           <DataPanel

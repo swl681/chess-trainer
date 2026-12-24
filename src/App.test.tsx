@@ -298,7 +298,7 @@ it('keeps the position counter moving outside the live region', async () => {
 
   release()
   expect(await analysis.findByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
-  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysis finished\. 1 game analysed\.$/)
+  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysis finished\. 1 game analysed\./)
 })
 
 it('remembers the username typed for a PGN upload', async () => {

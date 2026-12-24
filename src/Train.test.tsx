@@ -5,7 +5,7 @@ import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import RealApp from './App'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
-import { fakeEngine, scholarsMateScript } from './lib/__fixtures__/engine'
+import { fakeEngine, scholarsMateScript, storedGame } from './lib/__fixtures__/engine'
 import { EngineDownloadError } from './lib/engine/download'
 import { GameStore } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
@@ -552,7 +552,7 @@ it('keeps the analysis running while Train is shown, and makes the cards when it
   fireEvent.click(screen.getByRole('link', { name: 'Train' }))
   expect(
     await (await train()).findByText(
-      'Your games are being analysed... 0 of 1 game done. Drills appear here when the analysis has finished.',
+      'Your games are being analysed... 0 of 1 game done. Drills appear here as soon as a finished game gives some.',
     ),
   ).toBeInTheDocument()
   expect(screen.queryByText(/^Your games are not analysed yet\./)).not.toBeInTheDocument()
@@ -570,6 +570,62 @@ it('keeps the analysis running while Train is shown, and makes the cards when it
   expect(analysis.getByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
   expect(analysis.getByText('1 of 1 game analysed. Nothing left to do.')).toBeInTheDocument()
   expect(engine.disposed).toBe(true)
+})
+
+it('leads from a finished analysis straight into a session', async () => {
+  render(<TestApp createEngine={async () => fakeEngine(scholarsMateScript)} />)
+  fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })
+  const file = new File([SCHOLARS_MATE_PGN], 'games.pgn', { type: 'application/x-chess-pgn' })
+  fireEvent.change(screen.getByLabelText('Or upload PGN files'), { target: { files: [file] } })
+  await screen.findByText('0 of 1 game analysed.')
+  const analysis = within(screen.getByRole('region', { name: 'Analyse games' }))
+  expect(analysis.queryByRole('button', { name: 'Start training' })).not.toBeInTheDocument()
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+
+  fireEvent.click(await analysis.findByRole('button', { name: 'Start training' }))
+  expect(await screen.findByText(/^Drill 1 of \d+$/)).toBeInTheDocument()
+  expect(window.location.hash).toBe('#train')
+
+  // Back on Games the same place leads back into the session, which is still at its drill.
+  fireEvent.click(screen.getByRole('link', { name: 'Games' }))
+  fireEvent.click(analysis.getByRole('button', { name: 'Continue training' }))
+  expect(await screen.findByText(/^Drill 1 of \d+$/)).toBeInTheDocument()
+})
+
+it('says so when the finished analysis gave no drill to practise', async () => {
+  const engine = fakeEngine()
+  render(<TestApp createEngine={async () => engine} />)
+  fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })
+  const file = new File(['[White "TestUser"]\n[Black "B"]\n\n1. e4 e5 1-0'], 'games.pgn')
+  fireEvent.change(screen.getByLabelText('Or upload PGN files'), { target: { files: [file] } })
+  await screen.findByText('0 of 1 game analysed.')
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  expect(await screen.findByText(/^No drill is ready to practise right now\./)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Start training' })).not.toBeInTheDocument()
+})
+
+it('offers training during the analysis once a finished game gave drills', async () => {
+  await withStore((store) => store.addGames([scandinavian().game, storedGame({ id: 'second22', playedAt: 1 })]))
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  // The first game is the newer one and has everything; the engine stays busy with the second.
+  const { analysis: known } = scandinavian()
+  const engine = fakeEngine(async (_fen, call) => {
+    if (call <= known.evals.length) return known.evals[call - 1]
+    await gate
+    return { cp: 0 }
+  })
+  render(<TestApp createEngine={async () => engine} />)
+  const analysis = within(await screen.findByRole('region', { name: 'Analyse games' }))
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+
+  const start = await analysis.findByRole('button', { name: 'Start training' })
+  expect(analysis.getByText('You can start training already. The analysis goes on meanwhile.')).toBeInTheDocument()
+  expect(analysis.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+  fireEvent.click(start)
+  expect(await screen.findByText(/^Drill 1 of \d+$/)).toBeInTheDocument()
+  expect(engine.disposed).toBe(false)
+  release()
 })
 
 it('starts a new engine after the engine broke down on a move', async () => {

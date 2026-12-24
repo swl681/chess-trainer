@@ -199,6 +199,10 @@ Done:
   game through again and a repeat reads only the keys of the stored records. A game
   whose drills cannot be built is counted and left alone, and a run that
   fails is reported on the Train screen with a button to try again.
+- A run of the analysis leads on to the training: when it ends, and during the
+  run as soon as finished games gave drills, "Start training" on the Games
+  screen opens a session. For this the card sync also runs during an analysis,
+  after every game until there is a drill and then at most every 15 seconds.
 - A session has up to 10 drills: reviews first, the most overdue in front,
   then at most 5 new ones. Three places are kept for new drills even when
   more reviews are due, two from 30 due reviews on and one from 60 on. Places

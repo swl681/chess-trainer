@@ -45,6 +45,8 @@ interface Props {
   sync: SyncState
   /** How long a new drill ignores answers, in milliseconds. */
   answerGuardMs?: number
+  /** Counts up when the user asks for a session on another screen. An open session just goes on. */
+  startRequest?: number
   /** Called when the user asks for the card sync to be tried again. */
   onRetrySync: () => void
   /** Called when a drill session starts and when it ends. */
@@ -92,6 +94,7 @@ export function TrainView({
   analysing,
   sync,
   answerGuardMs,
+  startRequest = 0,
   onRetrySync,
   onSessionChange,
   onShowGames,
@@ -193,6 +196,13 @@ export function TrainView({
       setPhase({ kind: 'overview' })
     }
   }
+
+  const seenRequest = useRef(startRequest)
+  useEffect(() => {
+    if (seenRequest.current === startRequest) return
+    seenRequest.current = startRequest
+    if (phase.kind === 'overview' || phase.kind === 'summary') queueMicrotask(() => void start())
+  })
 
   function finish() {
     disposeEngine()
@@ -386,7 +396,7 @@ function NothingToTrain({ total, analysed, analysing, sync, onShowGames }: Nothi
       <p role="status">
         Your games are being analysed...
         {analysing.total > 0 && ` ${analysing.done.toLocaleString()} of ${count(analysing.total, 'game', 'games')} done.`}{' '}
-        Drills appear here when the analysis has finished.
+        Drills appear here as soon as a finished game gives some.
       </p>
     )
   } else if (analysed === 0) {
