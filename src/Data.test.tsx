@@ -325,7 +325,7 @@ it('says which games stay with the other player when one player is removed', asy
   const players = { white: { user: { name: 'Foe', id: 'foe' } }, black: { user: { name: 'Me', id: 'me' } } }
   await withStore(async (store) => {
     const save = (name: string, id: string, createdAt: number) =>
-      store.addGames([toStoredGame(lichessGame({ id, createdAt, players }), name)!])
+      store.addGames([toStoredGame(lichessGame({ id, createdAt: 1_700_000_000_000 + createdAt, players }), name)!])
     await save('Foe', 'shared01', 200)
     await save('Foe', 'foesown1', 900)
     await save('Me', 'myown001', 100)
@@ -343,11 +343,11 @@ it('says which games stay with the other player when one player is removed', asy
 
 it('says calmly that a gap could not be fetched, after importing the new games', async () => {
   await withStore(async (store) => {
-    await store.addGames([toStoredGame(lichessGame({ id: 'before01', createdAt: 1000 }), 'TestUser')!])
-    const later = toStoredGame(lichessGame({ id: 'after001', createdAt: 5000 }), 'TestUser')!
+    await store.addGames([toStoredGame(lichessGame({ id: 'before01', createdAt: 1_700_000_001000 }), 'TestUser')!])
+    const later = toStoredGame(lichessGame({ id: 'after001', createdAt: 1_700_000_005000 }), 'TestUser')!
     await store.restore({ exportedAt: 1, settings: {}, games: [{ game: later, mistakes: [], cards: [] }] })
   })
-  const newer = lichessServer([lichessGame({ id: 'newest01', createdAt: 9000 })])
+  const newer = lichessServer([lichessGame({ id: 'newest01', createdAt: 1_700_000_009000 })])
   vi.stubGlobal('fetch', async (url: string) => (url.includes('until=') ? new Response('', { status: 429 }) : newer(url)))
   render(<App createEngine={vi.fn()} />)
   fireEvent.change(await screen.findByLabelText('Lichess username'), { target: { value: 'TestUser' } })

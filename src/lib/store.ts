@@ -1,11 +1,12 @@
-import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { openDB, type DBSchema, type IDBPDatabase, type IDBPObjectStore, type StoreNames } from 'idb'
 import { DETAILS_SETTING, DETAILS_VERSION, PROGRESS_SETTING } from './analysis/backfill'
 import { ANALYSIS_RULES } from './analysis/rules'
 import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { Backup, BackupRecords } from './backup'
 import { gameOwner, hasEvals, sameMoves, type Color, type StoredGame } from './game'
 import { tidyGaps, withoutSpan, type ImportGap } from './importGaps'
-import { mergeStates, stateFromSpan, tidyStates, type ImportState } from './importState'
+import { mergeStates, settleState, tidyStates, withGame, type ImportState, type StoredSpan } from './importState'
+import { EARLIEST_GAME } from './lichess'
 import type { ReviewCard } from './training/types'
 
 /**
@@ -287,7 +288,7 @@ export class GameStore {
    * - A stored Lichess copy without computer analysis gets the one of a new
    *   copy with the same moves. That happens when the analysis was asked for
    *   on Lichess after the game was imported. Everything made from the game
-   *   stays, and its analysis is marked as due. The other way round nothing
+   *   stays until it is analysed again, which it is marked as due for. The other way round nothing
    *   changes: a copy with an analysis is never replaced.
    * - A stored game without a known side gets the side of the new copy, when
    *   that one has it. This is how a PGN file that was uploaded without the
@@ -397,40 +398,26 @@ export class GameStore {
 
   /** The time that the imports for a Lichess username have covered. Null before the first one. */
   async importedRange(username: string): Promise<ImportedRange | null> {
-    const state = (await this.listImportStates()).find((entry) => entry.user === username.toLowerCase())
-    const range = await this.storedRange(username)
-    return state ? { count: range?.count ?? 0, oldest: state.from, newest: state.to } : range
-  }
-
-  /** The time span of the games stored for a Lichess username. */
-  private async storedRange(username: string): Promise<ImportedRange | null> {
     const user = username.toLowerCase()
-    const span = IDBKeyRange.bound([user, -Infinity], [user, Infinity])
-    const index = this.db.transaction('games').store.index('importedFor')
-    const [count, first, last] = await Promise.all([
-      index.count(span),
-      index.openKeyCursor(span, 'next'),
-      index.openKeyCursor(span, 'prev'),
+    const [state, count] = await Promise.all([
+      this.importState(user),
+      this.db.countFromIndex('games', 'importedFor', ownerRange(user)),
     ])
-    if (!first || !last) return null
-    return { count, oldest: first.key[1], newest: last.key[1] }
-  }
-
-  private async listImportStates(): Promise<ImportState[]> {
-    return parseStates(await this.getSetting(STATES_SETTING))
+    return state && { count, oldest: state.from, newest: state.to }
   }
 
   /**
    * What the imports for a Lichess username have covered. Null before the
-   * first one. For games imported before this was kept, it is worked out from
-   * the games themselves.
+   * first one. For games imported before this was kept, and where what was
+   * kept cannot be true, it is worked out from the games (see `settleState`).
    */
   async importState(username: string): Promise<ImportState | null> {
     const user = username.toLowerCase()
-    const saved = (await this.listImportStates()).find((entry) => entry.user === user)
-    if (saved) return saved
-    const range = await this.storedRange(user)
-    return range && stateFromSpan(user, range)
+    const tx = this.db.transaction(['games', 'settings'])
+    const saved = parseStates(await tx.objectStore('settings').get(STATES_SETTING)).find((entry) => entry.user === user)
+    const state = settleState(user, saved, await storedSpan(tx.objectStore('games'), user, Date.now()), Date.now())
+    await tx.done
+    return state
   }
 
   /** Remembers what the imports for a player have covered. */
@@ -913,7 +900,7 @@ export class GameStore {
       tx.objectStore('settings').get(STATES_SETTING),
     ])
     await tx.done
-    const spans = importedSpans(games, parseStates(states))
+    const covered = coveredStates(games, parseStates(states), Date.now())
     const owners = new Map<string | null, GameOwner>()
     const ownerOfGame = new Map<string, GameOwner>()
     for (const game of games) {
@@ -926,7 +913,7 @@ export class GameStore {
       // The spelling of the player is better than the lowercased key.
       if (owner.name === key) owner.name = name
       owner.games++
-      if (heir(game, spans)) owner.shared++
+      if (heir(game, covered)) owner.shared++
       ownerOfGame.set(game.id, owner)
     }
     for (const card of cards) {
@@ -968,10 +955,10 @@ export class GameStore {
     try {
       const games = await tx.objectStore('games').getAll()
       const states = parseStates(await settings.get(STATES_SETTING))
-      const spans = importedSpans(games, states)
+      const covered = coveredStates(games, states, Date.now())
       for (const game of games) {
         if ((gameOwner(game)?.key ?? null) !== key) continue
-        const next = heir(game, spans)
+        const next = heir(game, covered)
         if (next) {
           await tx.objectStore('games').put({ ...game, importedFor: next.key, userColor: next.side })
           result.handedOver++
@@ -1097,27 +1084,21 @@ export class GameStore {
       const wasEmpty = (await games.count()) === 0
       const gaps = [...parseGaps(await settings.get(GAPS_SETTING)), ...(backup.settings.importGaps ?? [])]
       const states = new Map(parseStates(await settings.get(STATES_SETTING)).map((state) => [state.user, state]))
-      const theirStates = backup.settings.importStates ?? []
-      const theirSpans = importedSpans(
+      const now = Date.now()
+      const theirStates = coveredStates(
         backup.games.map((entry) => entry.game),
-        theirStates,
+        backup.settings.importStates ?? [],
+        now,
       )
-      for (const [user, theirs] of theirSpans) {
-        const theirState = theirStates.find((state) => state.user === user)
-        const span = IDBKeyRange.bound([user, -Infinity], [user, Infinity])
-        const oldest = await games.index('importedFor').openKeyCursor(span, 'next')
-        const newest = await games.index('importedFor').openKeyCursor(span, 'prev')
-        const myState =
-          states.get(user) ??
-          (oldest && newest ? stateFromSpan(user, { oldest: oldest.key[1], newest: newest.key[1] }) : undefined)
+      for (const [user, theirState] of theirStates) {
+        const myState = settleState(user, states.get(user), await storedSpan(games, user, now), now)
         if (!myState) {
-          if (theirState) states.set(user, theirState)
+          states.set(user, theirState)
           continue
         }
-        states.set(user, mergeStates(myState, theirState ?? stateFromSpan(user, theirs)))
-        const mine = { oldest: myState.from, newest: myState.to }
-        const [first, second] = mine.oldest <= theirs.oldest ? [mine, theirs] : [theirs, mine]
-        if (first.newest + 1 < second.oldest) gaps.push({ user, since: first.newest + 1, until: second.oldest - 1 })
+        states.set(user, mergeStates(myState, theirState))
+        const [first, second] = myState.from <= theirState.from ? [myState, theirState] : [theirState, myState]
+        if (first.to + 1 < second.from) gaps.push({ user, since: first.to + 1, until: second.from - 1 })
       }
       const tidied = tidyGaps(gaps)
       if (tidied.length > 0) await settings.put(JSON.stringify(tidied), GAPS_SETTING)
@@ -1277,11 +1258,6 @@ function parseStates(saved: string | undefined): ImportState[] {
   }
 }
 
-interface Span {
-  oldest: number
-  newest: number
-}
-
 /**
  * The other player of a Lichess game when that player's own games are stored
  * too and the game lies in the time they cover, so that no import would ask
@@ -1289,33 +1265,48 @@ interface Span {
  * is handed over instead. A game outside that time is not: it would stretch
  * the time that counts as covered, and the games in between would be missed.
  */
-function heir(game: StoredGame, spans: ReadonlyMap<string, Span>): { key: string; side: Color; name: string } | null {
+function heir(game: StoredGame, covered: ReadonlyMap<string, ImportState>): { key: string; side: Color; name: string } | null {
   if (game.importedFor === undefined) return null
   for (const side of ['white', 'black'] as const) {
     const { name } = game[side]
     const key = name.toLowerCase()
-    const span = key === game.importedFor ? undefined : spans.get(key)
-    if (span && span.oldest <= game.playedAt && game.playedAt <= span.newest) return { key, side, name }
+    const state = key === game.importedFor ? undefined : covered.get(key)
+    if (state && state.from <= game.playedAt && game.playedAt <= state.to) return { key, side, name }
   }
   return null
 }
 
-/**
- * The time that the imports for each Lichess username have covered: what was
- * remembered about it, otherwise from the oldest to the newest stored game.
- */
-function importedSpans(games: StoredGame[], states: readonly ImportState[]): Map<string, Span> {
-  const spans = new Map<string, Span>()
+/** What the imports for each Lichess username have covered, see `settleState`. */
+function coveredStates(games: StoredGame[], saved: readonly ImportState[], now: number): Map<string, ImportState> {
+  const spans = new Map<string, StoredSpan>()
   for (const game of games) {
     if (game.importedFor === undefined) continue
-    const span = spans.get(game.importedFor)
-    if (!span) {
-      spans.set(game.importedFor, { oldest: game.playedAt, newest: game.playedAt })
-    } else {
-      span.oldest = Math.min(span.oldest, game.playedAt)
-      span.newest = Math.max(span.newest, game.playedAt)
-    }
+    spans.set(game.importedFor, withGame(spans.get(game.importedFor) ?? {}, game, now))
   }
-  for (const { user, from, to } of states) spans.set(user, { oldest: from, newest: to })
-  return spans
+  const byUser = new Map(saved.map((state) => [state.user, state]))
+  const covered = new Map<string, ImportState>()
+  for (const user of new Set([...spans.keys(), ...byUser.keys()])) {
+    const state = settleState(user, byUser.get(user), spans.get(user) ?? {}, now)
+    if (state) covered.set(user, state)
+  }
+  return covered
+}
+
+/** The `importedFor` index keys of one player's games. */
+function ownerRange(user: string): IDBKeyRange {
+  return IDBKeyRange.bound([user, -Infinity], [user, Infinity])
+}
+
+/** The same as `withGame` over all games of a player, reading only the few at both ends. */
+async function storedSpan(
+  games: IDBPObjectStore<Schema, StoreNames<Schema>[], 'games', 'readonly' | 'readwrite'>,
+  user: string,
+  now: number,
+): Promise<StoredSpan> {
+  const possible = IDBKeyRange.bound([user, EARLIEST_GAME], [user, now])
+  const index = games.index('importedFor')
+  const newest = await index.openKeyCursor(possible, 'prev')
+  let cursor = await index.openCursor(possible)
+  while (cursor?.value.speed === 'correspondence') cursor = await cursor.continue()
+  return { oldest: cursor?.value.playedAt, newest: newest?.key[1] }
 }

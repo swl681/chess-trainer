@@ -3,6 +3,12 @@ import { parseNdjson } from './ndjson'
 
 const API_BASE = 'https://lichess.org'
 
+/**
+ * The earliest moment that Lichess accepts in a request, and the beginning of
+ * its history. It answers an earlier one with an error.
+ */
+export const EARLIEST_GAME = 1_356_998_400_070
+
 /** Lichess usernames: 2 to 30 letters, digits, underscores or hyphens. */
 const USERNAME = /^[A-Za-z0-9][A-Za-z0-9_-]{1,29}$/
 
@@ -82,9 +88,9 @@ export async function* fetchLichessGames(
   }
 
   const params = new URLSearchParams(only === 'ongoing' ? { ongoing: 'true', finished: 'false' } : DETAILS)
-  if (since !== undefined) params.set('since', String(since))
+  if (since !== undefined) params.set('since', String(Math.max(since, EARLIEST_GAME)))
   // Lichess takes `until` as the first moment that is no longer wanted.
-  if (until !== undefined) params.set('until', String(until + 1))
+  if (until !== undefined) params.set('until', String(Math.max(until + 1, EARLIEST_GAME)))
   if (max !== undefined) params.set('max', String(max))
   if (analysed !== undefined) params.set('analysed', String(analysed))
   if (perfType !== undefined) params.set('perfType', perfType)

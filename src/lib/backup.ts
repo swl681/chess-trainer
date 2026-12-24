@@ -286,7 +286,7 @@ const importState: Read<ImportState> = (value) => {
     user: text(30, /^[a-z0-9][a-z0-9_-]+$/),
     from: gapTime,
     to: gapTime,
-    ongoing: list(object<OngoingGame>({ id: text(8, /^[A-Za-z0-9]{8}$/), createdAt: gapTime }), MAX_ONGOING),
+    ongoing: list(object<OngoingGame>({ id: text(8, /^[A-Za-z0-9]{8}$/), createdAt: gapTime, missed: optional(flag) }), MAX_ONGOING),
     recheckFrom: optional(gapTime),
   })(value)
   if (state.from > state.to) refuse('import state')

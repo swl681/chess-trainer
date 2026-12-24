@@ -52,13 +52,17 @@ Done since:
 
 - What the imports have covered is remembered per player (setting
   `importStates`, `src/lib/importState.ts`): the time from the oldest to the
-  newest game seen, and the games in it that were still being played. The
-  stored games alone cannot say this, because variants leave nothing behind
-  and a game between two stored players is stored for one of them.
+  newest game seen, and the games that were still being played. The stored
+  games alone cannot say this, because variants leave nothing behind
+  and a game between two stored players is stored for one of them. A saved
+  time that cannot be true (before Lichess began, or in the future) is
+  replaced by that of the stored games, on a restore and whenever it is read.
 - Every import first asks Lichess for the ongoing games of the player
   (`ongoing=true&finished=false`). One that is over by a later import is
-  fetched by its id, however long it took. No window is downloaded twice for
-  this. Games imported before this was kept get one look through all
+  fetched by its id, however long it took and also when it began before the
+  time covered, which stays as it is. One that ended without being played is
+  not stored. One that Lichess leaves out of its answer is forgotten when that
+  happens in two imports. No window is downloaded twice for this. Games imported before this was kept get one look through all
   correspondence games since the oldest stored one.
 - Going back in time (a first import, "Load older games") continues past
   variants and games stored for another player until the chosen number was
@@ -66,8 +70,11 @@ Done since:
   through at most 2,000 games more than chosen (about 90 seconds), can be
   cancelled, and goes on from the oldest game seen.
 - A Lichess analysis that was asked for after the import is taken over: the
-  stored copy gets the evaluations, keeps its mistakes and review cards, and
-  is due to be analysed again. A copy with evaluations is never replaced.
+  stored copy gets the evaluations and is due to be analysed again. Until
+  then its mistakes and review cards stay as they are. After that the usual
+  rule holds: a card keeps its progress while its question holds and is
+  deleted, also when it was practised, once the new evaluations say
+  otherwise. The import says so when it updated games. A copy with evaluations is never replaced.
   An import looks for them among the games of the last 30 days before the
   newest game seen (`analysed=true`, at most 200 games, about 10 seconds), and
   not at all when each of those games has an analysis. "Check for Lichess
@@ -82,7 +89,9 @@ Done since:
 - Seen on the real server and not in the API documentation: `until` leaves
   out a game that began at that very moment, and with `analysed` or
   `perfType` the time window is not exact at its edges. Requests with those
-  filters therefore ask from a day earlier and without `until`.
+  filters therefore ask from a day earlier and without `until`. No request
+  asks for a time before 1356998400070, which Lichess refuses. Reaching it
+  is the start of the history.
 
 Known limits:
 
@@ -90,6 +99,9 @@ Known limits:
   analysed games of that time, is found only with "Check for Lichess
   analysis". That downloads the analysed games again from the oldest stored
   one without an analysis, and starts over when it is cancelled.
+- When two games of a player begin in the same millisecond and a download
+  ends between them, the second one is not found. A player cannot start two
+  games at once, so this was left as it is.
 - The one look for correspondence games from earlier versions starts over too
   when it is interrupted.
 - A game that was in progress when it was missed by an earlier version and is

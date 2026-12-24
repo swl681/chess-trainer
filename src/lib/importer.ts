@@ -2,6 +2,7 @@ import { emptySummary, type ImportSummary, type StoredGame } from './game'
 import type { ImportGap } from './importGaps'
 import { joinOngoing, type ImportState, type OngoingGame } from './importState'
 import {
+  EARLIEST_GAME,
   fetchLichessGames,
   fetchLichessGamesById,
   isOngoing,
@@ -46,9 +47,6 @@ export const ANALYSIS_LOOKBACK_MAX = 200
  */
 const FILTER_MARGIN_MS = 24 * 60 * 60 * 1000
 
-/** The earliest `since` that Lichess accepts. */
-const EARLIEST = 1_356_998_400_070
-
 export interface LichessImportOptions {
   store: GameStore
   username: string
@@ -78,7 +76,8 @@ export interface LichessImportOptions {
  *
  * Every import first asks which games are still being played. They are
  * remembered, so that they are fetched by id once they are over, however long
- * that takes and however many newer games are stored by then.
+ * that takes and however many newer games are stored by then. That holds for
+ * those from before the time covered too, which stays as it is.
  *
  * Going back in time, variants and games that are stored already do not count
  * towards `max`. The import goes on until it has added that many, has reached
@@ -116,7 +115,7 @@ export async function importFromLichess({
     if (isOngoing(game) && isStandard(game)) playing.push({ id: game.id, createdAt: game.createdAt })
   }
   if (playing.length > 0) summary.ongoing = playing.length
-  /** Everything to fetch once it is over, also from outside the time covered so far. */
+  /** Everything to fetch once it is over. What began after the time covered is found by the next import. */
   let unfinished = joinOngoing(state?.ongoing ?? [], playing)
 
   if (!state || mode === 'older') {
@@ -152,10 +151,10 @@ export async function importFromLichess({
     return time > startedAt && time <= Date.now() ? startedAt : time
   }
 
-  /** Saves a change of what is covered, with the unfinished games in that time. */
+  /** Saves a change of what is covered, with the unfinished games to remember. */
   async function cover(change: Partial<ImportState> & Pick<ImportState, 'from' | 'to'>): Promise<void> {
     if (change.from > change.to) return
-    const ongoing = unfinished.filter((game) => game.createdAt >= change.from && game.createdAt <= change.to)
+    const ongoing = unfinished.filter((game) => game.createdAt <= change.to)
     state = { ...state, user, ...change, ongoing }
     await store.saveImportState(state)
   }
@@ -184,9 +183,10 @@ export async function importFromLichess({
     quiet = false,
   ): Promise<number> {
     const { since = -Infinity, until = Infinity } = options
+    if (until < EARLIEST_GAME) return 0
     const asked = { ...options, signal, fetchImpl }
     if (options.analysed !== undefined || options.perfType !== undefined) {
-      asked.since = Math.min(since, Math.max(EARLIEST, since - FILTER_MARGIN_MS))
+      asked.since = since - FILTER_MARGIN_MS
       asked.until = undefined
     }
     let batch: StoredGame[] = []
@@ -245,7 +245,8 @@ export async function importFromLichess({
         until = last - 1
         await cover({ from: last, to: state?.to ?? settled(first) })
       })
-      // Only an empty answer is taken as the end, not a short one.
+      // Only an empty answer is taken as the end, not a short one. There is
+      // none before the time when Lichess began, so that is not asked for.
       if (received === 0) {
         summary.older = 'start'
         return
@@ -262,19 +263,23 @@ export async function importFromLichess({
     for (let start = 0; start < ended.length; start += MAX_IDS) {
       const ids = ended.slice(start, start + MAX_IDS)
       const batch: StoredGame[] = []
-      const done = new Set(ids)
+      const missing = new Set(ids)
+      const done = new Set<string>()
       for await (const raw of fetchLichessGamesById(ids, { signal, fetchImpl })) {
-        if (isOngoing(raw)) {
-          done.delete(raw.id)
-          continue
-        }
+        missing.delete(raw.id)
+        if (isOngoing(raw)) continue
+        done.add(raw.id)
+        if (raw.status === 'aborted' || raw.status === 'noStart') continue
         const game = toStoredGame(raw, name)
         if (game) batch.push(game)
         else summary.skipped++
       }
       await save(batch, true)
-      // A game that Lichess left out was aborted and no longer exists.
-      unfinished = unfinished.filter((game) => !done.has(game.id))
+      // A game that Lichess leaves out was most likely aborted and deleted. An
+      // answer can also be cut short, so it is asked for once more.
+      unfinished = unfinished
+        .filter((game) => !done.has(game.id) && !(missing.has(game.id) && game.missed))
+        .map((game) => (missing.has(game.id) ? { ...game, missed: true } : game))
       if (state) await cover({ from: state.from, to: state.to })
       onProgress?.({ ...summary })
     }
