@@ -245,9 +245,10 @@ Done:
   whose drills cannot be built is counted and left alone, and a run that
   fails is reported on the Train screen with a button to try again.
 - A run of the analysis leads on to the training: when it ends, and during the
-  run as soon as finished games gave drills, "Start training" on the Games
-  screen opens a session. For this the card sync also runs during an analysis,
-  after every game until there is a drill and then at most every 15 seconds.
+  run as soon as a session would have at least 5 drills, "Start training" on the
+  Games screen opens a session. For this the card sync also runs during an
+  analysis, after every game until there are that many and then at most every 15
+  seconds.
 - A session has up to 10 drills: reviews first, the most overdue in front,
   then at most 5 new ones. Three places are kept for new drills even when
   more reviews are due, two from 30 due reviews on and one from 60 on. Places
@@ -500,18 +501,22 @@ Done, installing and offline use:
   filled 5 seconds after a start or when the engine is first used (only then if
   the browser asks to save data). Every file is checked against its hash. If one
   is missing or of another build the install fails, nothing of it stays, and
-  the worker before it goes on. The next visit tries again.
+  the worker before it goes on. The next visit tries again. A file that got lost
+  is fetched again by itself, and a failure there never costs what is kept.
 - What it answers: a page load goes to the network, past the browser's cache,
   because GitHub Pages lets files be kept for 10 minutes. After 3 seconds, or
   when that fails, the kept page is used. The page from the network is never
   put into the cache, so a kept page always has the kept files of its own
-  build. Files of the app come from the cache first. Other origins, lichess.org
+  build. Files of the app come from the cache first. An error or a web page in
+  place of such a file is asked for once more past the browser's cache, which
+  could hold it for 10 minutes after the server is well again. Other origins, lichess.org
   above all, and other folders are not touched.
 - Updates: with a connection every start shows the newest build at once, and
   its worker takes over without a question. An app that stays open looks for a
   new build at most once an hour when it comes to the front. Then "A new
-  version is ready" with a Reload button appears, but not during a drill, and
-  nothing is ever reloaded unasked. The files of earlier builds are deleted
+  version is ready" with a Reload button appears, but not while a training
+  session is open, and it says so when a reload would stop an import or an
+  analysis. Nothing is ever reloaded unasked. The files of earlier builds are deleted
   when no other window is open that may need them.
 - On an iPhone or iPad one line on the Games screen says how to add the app to
   the home screen, until it is closed. It also says to save a backup first,

@@ -43,25 +43,34 @@ async function download(path, hash) {
   return response
 }
 
-/** Keeps the whole app or nothing. A failure ends the install, and the worker before this one stays. */
-async function keepShell() {
-  try {
-    const files = await Promise.all(
-      Object.entries(shell).map(async ([path, hash]) => [path, await download(path, hash)]),
-    )
-    const cache = await caches.open(SHELL_CACHE)
-    await Promise.all(files.map(([path, response]) => cache.put(absolute(path), response)))
-  } catch (error) {
-    await caches.delete(SHELL_CACHE).catch(() => {})
-    throw error
-  }
+/**
+ * Downloads the files of the app that are not kept yet. Usually that is all of
+ * them, but the browser can take something away, and a build can come back
+ * after another one. Nothing that is kept is ever touched: it was checked when
+ * it came, and it may be all there is without a connection.
+ */
+async function fillShell() {
+  const files = await Promise.all(
+    Object.entries(shell).map(async ([path, hash]) =>
+      (await kept(path, SHELL_CACHE)) ? null : [path, await download(path, hash)],
+    ),
+  )
+  const cache = await caches.open(SHELL_CACHE)
+  await Promise.all(files.map((file) => file && cache.put(absolute(file[0]), file[1])))
 }
 
-/** Fills the cache again when the browser, or a clean-up at a bad moment, took something from it. */
-async function repairShell() {
-  const cache = await caches.open(SHELL_CACHE)
-  const found = await Promise.all(Object.keys(shell).map((path) => cache.match(absolute(path))))
-  if (found.includes(undefined)) await keepShell()
+/**
+ * Keeps the whole app. A failure ends the install, and the worker before this
+ * one stays. Then the cache goes too, but only when this install made it.
+ */
+async function install() {
+  const existed = await caches.has(SHELL_CACHE)
+  try {
+    await fillShell()
+  } catch (error) {
+    if (!existed) await caches.delete(SHELL_CACHE).catch(() => {})
+    throw error
+  }
 }
 
 /** Downloads the engine files that are not kept yet. */
@@ -132,11 +141,35 @@ async function loadFile(event, path) {
   return event.request.destination === 'worker' ? forWorker(response) : response
 }
 
+/** Whether the answer can be a file of the app. An error page or the sign-in page of a public network cannot. */
+function isUsable(response) {
+  return response.ok && !(response.headers.get('content-type') ?? '').includes('text/html')
+}
+
+/**
+ * The same answer as a failure that nobody keeps. A tab holds on to a web page
+ * that came with status 200 in place of its script, and would not ask again.
+ */
+function asFailure(response) {
+  return new Response(response.body, {
+    status: response.ok ? 502 : response.status,
+    headers: { 'content-type': response.headers.get('content-type') ?? 'text/plain', 'cache-control': 'no-store' },
+  })
+}
+
 async function findFile(event, path) {
   // The names in assets/ change with the content, so there every cache will do.
-  const copy = await kept(path, path.startsWith('assets/') ? undefined : SHELL_CACHE)
+  const cacheName = path.startsWith('assets/') ? undefined : SHELL_CACHE
+  const copy = await kept(path, cacheName)
   if (copy) return copy
-  const response = await fetch(event.request)
+  let response = await fetch(event.request)
+  if (!isUsable(response)) {
+    // The browser may hold this answer for ten minutes, long after the server
+    // is well again, and a page without its script stays blank.
+    const again = await fetch(absolute(path), { cache: 'reload' }).catch(() => null)
+    if (again && isUsable(again)) response = again
+    else return (await kept(path, cacheName)) ?? asFailure(response)
+  }
   if (Object.hasOwn(engine, path)) {
     const second = response.clone()
     event.waitUntil(
@@ -150,7 +183,7 @@ async function findFile(event, path) {
   return response
 }
 
-self.addEventListener('install', (event) => event.waitUntil(keepShell()))
+self.addEventListener('install', (event) => event.waitUntil(install()))
 
 // Reached at once by the first worker. A later one waits until no window is
 // open, or until a window asks for it: see `message`.
@@ -164,7 +197,7 @@ self.addEventListener('message', (event) => {
   if (type === 'activate') event.waitUntil(self.skipWaiting())
   // A window runs. It is of this build when the versions are the same.
   if (type === 'running' && event.data.version === version) {
-    const work = [cleanUp(event.source?.id), repairShell()]
+    const work = [cleanUp(event.source?.id), fillShell()]
     if (event.data.keepEngine) work.push(keepEngine())
     event.waitUntil(Promise.all(work.map((each) => each.catch(() => {}))))
   }
