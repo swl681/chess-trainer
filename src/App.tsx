@@ -342,7 +342,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
 
   const removeGames = useCallback(
     async (key: string | null) => {
-      if (!store) return 0
+      if (!store) return { removed: 0, handedOver: 0 }
       try {
         const removed = await store.removeOwner(key)
         setUsername((typed) => (typed.trim().toLowerCase() === key ? '' : typed))

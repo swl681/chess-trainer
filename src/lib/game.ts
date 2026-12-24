@@ -59,6 +59,12 @@ export interface ImportSummary {
   sidesSet?: number
   /** Uploaded games for which the side of the user is not known. Absent when there are none. */
   sideUnknown?: number
+  /**
+   * Set when games between two imported spans of time are still missing (see
+   * `ImportGap`): `more` when the import reached its limit first, `failed`
+   * when they could not be downloaded. The next import goes on with them.
+   */
+  gapLeft?: 'more' | 'failed'
 }
 
 export const emptySummary = (): ImportSummary => ({ added: 0, duplicates: 0, skipped: 0, failed: 0 })

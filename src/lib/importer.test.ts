@@ -144,28 +144,101 @@ describe('importFromLichess', () => {
     })
   })
 
-  it('fetches a gap left by a restored backup, and forgets it only when all of it arrived', async () => {
-    const account = games(40)
-    const run = (breakAfter?: number) =>
-      importFromLichess({ store, username: 'TestUser', mode: 'latest', fetchImpl: lichessServer(account, [], breakAfter) })
-    const stored = async () => (await store.listGames()).length
-    // This device has the oldest 10 games, the backup the newest 10.
-    await importFromLichess({ store, username: 'TestUser', mode: 'latest', fetchImpl: lichessServer(account.slice(0, 10)) })
-    await store.restore({
-      exportedAt: 1,
-      settings: {},
-      games: account.slice(30).map((raw) => ({ game: toStoredGame(raw, 'TestUser')!, mistakes: [], cards: [] })),
+  describe('with a gap between two spans', () => {
+    // This device has the oldest 10 games, the restored backup the newest 10 of the first 200.
+    const account = games(205)
+    const GAP = { user: 'testuser', since: 1010, until: 1189 }
+    const stored = () => store.countGames()
+    const gaps = () => store.listImportGaps('testuser')
+
+    beforeEach(async () => {
+      await importFromLichess({ store, username: 'TestUser', mode: 'latest', fetchImpl: ndjsonFetch(account.slice(0, 10)) })
+      await store.restore({
+        exportedAt: 1,
+        settings: {},
+        games: account.slice(190, 200).map((raw) => ({ game: toStoredGame(raw, 'TestUser')!, mistakes: [], cards: [] })),
+      })
+      expect(await gaps()).toEqual([GAP])
     })
-    expect(await stored()).toBe(20)
-    expect(await store.listImportGaps('TestUser')).toEqual([{ user: 'testuser', since: 1010, until: 1029 }])
 
-    await expect(run(5)).rejects.toMatchObject({ kind: 'network' })
-    expect(await stored()).toBe(25)
-    expect(await store.listImportGaps('testuser')).toHaveLength(1)
+    /** Answers the requests for a gap with `gapFetch` and all others like Lichess. */
+    const run = (gapFetch: typeof fetch, options: { max?: number; signal?: AbortSignal; calls?: string[] } = {}) => {
+      const server = lichessServer(account)
+      return importFromLichess({
+        store,
+        username: 'TestUser',
+        mode: 'latest',
+        max: options.max,
+        signal: options.signal,
+        fetchImpl: (input, init) => {
+          options.calls?.push(String(input))
+          return (new URL(String(input)).searchParams.has('until') ? gapFetch : server)(input, init)
+        },
+      })
+    }
 
-    expect(await run()).toMatchObject({ added: 15, duplicates: 5 })
-    expect(await stored()).toBe(40)
-    expect(await store.listImportGaps('testuser')).toEqual([])
+    it('fetches the new games first, then the gap, and forgets it', async () => {
+      const calls: string[] = []
+      expect(await run(lichessServer(account), { calls })).toEqual({ added: 185, duplicates: 0, skipped: 0, failed: 0 })
+      expect(calls.map((call) => new URL(call).searchParams.get('since'))).toEqual(['1200', '1010'])
+      expect(await stored()).toBe(205)
+      expect(await gaps()).toEqual([])
+    })
+
+    it('respects the chosen limit and goes on from there', async () => {
+      // 5 of the 60 are new games.
+      expect(await run(lichessServer(account), { max: 60 })).toMatchObject({ added: 60, gapLeft: 'more' })
+      expect(await gaps()).toEqual([{ ...GAP, since: 1065 }])
+      expect(await run(lichessServer(account), { max: 100 })).toMatchObject({ added: 100, duplicates: 0, gapLeft: 'more' })
+      const last = await run(lichessServer(account), { max: 100 })
+      expect(last).toEqual({ added: 25, duplicates: 0, skipped: 0, failed: 0 })
+      expect(await gaps()).toEqual([])
+      expect(await stored()).toBe(205)
+    })
+
+    it('goes on after a failure where it stopped, and the import itself succeeds', async () => {
+      expect(await run(lichessServer(account, [], 70))).toMatchObject({ added: 75, gapLeft: 'failed' })
+      expect(await gaps()).toEqual([{ ...GAP, since: 1080 }])
+      expect(await run(lichessServer(account))).toMatchObject({ added: 110, duplicates: 0 })
+      expect(await stored()).toBe(205)
+    })
+
+    it('goes on after a cancel where it stopped', async () => {
+      const controller = new AbortController()
+      const cancelled: typeof fetch = async () => {
+        let sent = 0
+        return new Response(
+          new ReadableStream({
+            pull(stream) {
+              if (sent < 60) stream.enqueue(new TextEncoder().encode(JSON.stringify(account[10 + sent++]) + '\n'))
+              else {
+                controller.abort()
+                stream.error(new DOMException('Aborted', 'AbortError'))
+              }
+            },
+          }),
+        )
+      }
+      await expect(run(cancelled, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' })
+      expect(await gaps()).toEqual([{ ...GAP, since: 1070 }])
+    })
+
+    it.each([429, 500, 502, 404])('keeps the gap for later on HTTP %i, with the new games stored', async (status) => {
+      expect(await run(async () => new Response('', { status }))).toMatchObject({ added: 5, gapLeft: 'failed' })
+      expect(await gaps()).toEqual([GAP])
+    })
+
+    it('keeps the gap for later without a connection', async () => {
+      const offline = () => Promise.reject(new TypeError('offline'))
+      expect(await run(offline)).toMatchObject({ added: 5, gapLeft: 'failed' })
+      expect(await gaps()).toEqual([GAP])
+    })
+
+    it('drops a gap that Lichess calls invalid', async () => {
+      const summary = await run(async () => new Response('', { status: 400 }))
+      expect(summary).toEqual({ added: 5, duplicates: 0, skipped: 0, failed: 0 })
+      expect(await gaps()).toEqual([])
+    })
   })
 
   it('saves in batches and reports progress', async () => {

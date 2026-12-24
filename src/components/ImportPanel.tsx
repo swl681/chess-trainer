@@ -33,6 +33,10 @@ function describe(summary: ImportSummary): string {
   if (summary.sidesSet) parts.push(`Your side is now known in ${plural(summary.sidesSet, 'game')}.`)
   if (summary.skipped) parts.push(`${plural(summary.skipped, 'game')} skipped (variants or no moves).`)
   if (summary.failed) parts.push(`${plural(summary.failed, 'game')} could not be read.`)
+  if (summary.gapLeft === 'more') parts.push('Some games in between are still missing. Import again to get more of them.')
+  if (summary.gapLeft === 'failed') {
+    parts.push('Some games in between could not be fetched now. The next import tries again.')
+  }
   return parts.join(' ')
 }
 

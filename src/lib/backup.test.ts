@@ -379,6 +379,10 @@ describe('parseBackup on files that are not right', () => {
     ['a card of an unknown kind', (file) => (file.games[0].cards[0].kind = 'constructor')],
     ['a setting that is an object', (file) => (file.settings.username = {})],
     ['a gap that is no span', (file) => (file.settings.importGaps = [{ user: 'a' }])],
+    ['a gap before 1970', (file) => (file.settings.importGaps = [{ user: 'me', since: -1, until: 5 }])],
+    ['a gap that ends first', (file) => (file.settings.importGaps = [{ user: 'me', since: 6, until: 5 }])],
+    ['a gap in the far future', (file) => (file.settings.importGaps = [{ user: 'me', since: 6, until: 2e14 }])],
+    ['too many gaps', (file) => (file.settings.importGaps = Array(101).fill({ user: 'me', since: 5, until: 5 }))],
   ]
   it.each(damage)('refuses %s', async (_what, change) => {
     const file = await plain()

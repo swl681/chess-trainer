@@ -372,10 +372,16 @@ Done:
   is not offered during an import, a training session or while mistake types
   are worked out.
 - When the Lichess games of the two sides do not overlap in time, the span
-  between them is remembered (setting `importGaps`) and the next import
-  fetches it.
+  between them is remembered (setting `importGaps`, `src/lib/importGaps.ts`).
+  An import fetches the new games first and then works on the gaps, as far as
+  the chosen number of games allows. Each saved batch shortens a gap. One that
+  cannot be fetched does not fail the import and is kept for the next one,
+  unless Lichess calls the request invalid (HTTP 400).
 - Removing a player deletes the games, analyses, mistakes and cards in one
-  transaction and clears the saved username when it is theirs.
+  transaction and clears the saved username when it is theirs. A Lichess game
+  against another stored player, within the time that player's imports cover,
+  is handed over to that player instead: it is the only copy, and no import
+  would fetch it again. It loses its analysis and waits for a new one.
 
 Known limits:
 
