@@ -8,6 +8,9 @@ import type { GameStore } from '../lib/store'
 /** While analysis runs, the rest of the screen is refreshed at most this often. */
 const REFRESH_MS = 1000
 
+/** During a run training is offered only when a session would have this many drills. The end of the run offers any. */
+export const WORTH_A_SESSION = 5
+
 type Status =
   | { kind: 'idle' }
   | { kind: 'running'; progress: QueueProgress | null }
@@ -67,7 +70,7 @@ interface Props {
   onChange: () => void
   /** Called when a run has ended, however it ended. */
   onDone?: () => void
-  /** How many drills could be practised now. Null while they are being counted or made. */
+  /** How many drills a session started now would have. Null while they are being counted or made. */
   ready: number | null
   /** Whether a drill session is open, so that training is continued and not started. */
   inSession: boolean
@@ -103,6 +106,7 @@ export function AnalysisPanel({
   const [drills, setDrills] = useState(ready)
   if (ready !== null && ready !== drills) setDrills(ready)
   const known = running ? drills : ready
+  const offered = known !== null && (ended ? known > 0 : running && (inSession || known >= WORTH_A_SESSION))
   const waiting = Math.max(0, total - analysed) + outdated
 
   // Leaving the screen stops the run. Finished games are already saved.
@@ -200,8 +204,8 @@ export function AnalysisPanel({
         )}
         {ended && known === null && <p>Preparing your drills...</p>}
         {ended && known === 0 && <p>No drill is ready to practise right now. The Train screen says what you can do.</p>}
-        {ended && known !== null && known > 0 && <p>Your drills are ready.</p>}
-        {running && known !== null && known > 0 && (
+        {ended && offered && <p>Your drills are ready.</p>}
+        {running && offered && (
           <p>You can start training already. The analysis goes on meanwhile.</p>
         )}
       </div>
@@ -211,7 +215,7 @@ export function AnalysisPanel({
         </p>
       )}
 
-      {(running || ended) && known !== null && known > 0 && (
+      {offered && (
         <div className="actions">
           <button type="button" onClick={onTrain}>
             {inSession ? 'Continue training' : 'Start training'}

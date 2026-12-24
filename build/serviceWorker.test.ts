@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { build } from 'vite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { workerSource, writeServiceWorker, type BuildFiles } from './serviceWorker.ts'
+import { assetNames } from './engineFiles.ts'
+import { serviceWorker, workerSource, writeServiceWorker, type BuildFiles } from './serviceWorker.ts'
 
 const SCOPE = 'https://example.org/chess-trainer/'
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -46,6 +48,7 @@ class FakeCaches {
       if ((cacheName === undefined || cacheName === name) && store.has(url)) return store.get(url)?.clone()
     }
   }
+  has = async (name: string) => this.stores.has(name)
   keys = async () => Array.from(this.stores.keys())
   delete = async (name: string) => this.stores.delete(name)
 }
@@ -55,7 +58,7 @@ let site: Site
 /** The addresses asked from the server, with how the browser's own cache was to be used. */
 let asked: { path: string; cache?: string; byAddress: boolean }[]
 let server: (path: string) => Response | Promise<Response>
-let windows: { id: string; url: string }[]
+let windows: { id: string; url: string; uncontrolled?: boolean }[]
 
 beforeEach(() => {
   caches = new FakeCaches()
@@ -72,10 +75,18 @@ afterEach(() => void vi.useRealTimers())
 
 /** Runs the worker of a build with stand-ins for everything a browser gives it. */
 function worker(files: BuildFiles, registration: { installing?: unknown; waiting?: unknown } = {}) {
+  return run(workerSource(files), registration)
+}
+
+function run(source: string, registration: { installing?: unknown; waiting?: unknown } = {}) {
   const listeners: Record<string, (event: unknown) => void> = {}
   const self = {
-    registration: { scope: SCOPE, ...registration },
-    clients: { claim: vi.fn(async () => {}), matchAll: async () => windows },
+    registration: { scope: SCOPE, unregister: vi.fn(async () => true), ...registration },
+    clients: {
+      claim: vi.fn(async () => {}),
+      matchAll: async (options?: { includeUncontrolled?: boolean }) =>
+        windows.filter((each) => options?.includeUncontrolled || !each.uncontrolled),
+    },
     skipWaiting: vi.fn(async () => {}),
     addEventListener: (type: string, listener: (event: unknown) => void) => (listeners[type] = listener),
   }
@@ -85,7 +96,7 @@ function worker(files: BuildFiles, registration: { installing?: unknown; waiting
     asked.push({ path, cache: init?.cache, byAddress: typeof input === 'string' })
     return server(path)
   }
-  new Function('self', 'caches', 'fetch', workerSource(files))(self, caches, fetchFile)
+  new Function('self', 'caches', 'fetch', source)(self, caches, fetchFile)
 
   /** Sends an event and waits for all the work it leads to. */
   const send = async (type: string, event: object = {}) => {
@@ -274,6 +285,107 @@ describe('the service worker', () => {
     expect(text).toBe('engine')
   })
 
+  it('takes charge of the windows that are open at the first install', async () => {
+    const one = worker(filesOf('1', site))
+    await one.send('install')
+    expect(one.self.clients.claim).not.toHaveBeenCalled()
+    await one.send('activate')
+    expect(one.self.clients.claim).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not keep an answer that came from another address', async () => {
+    const normal = server
+    server = async (path) => {
+      const response = await normal(path)
+      const { clone } = response
+      if (path === './' || path === '') {
+        Object.defineProperty(response, 'redirected', { value: true })
+        response.clone = () => clone.call(response)
+      }
+      return response
+    }
+    await expect(worker(filesOf('1', site)).send('install')).rejects.toThrow('./')
+    expect(shellCaches()).toEqual([])
+  })
+
+  it('waits for windows it does not control before it deletes files', async () => {
+    await worker(filesOf('1', site)).send('install')
+    site = siteOf('two')
+    const two = worker(filesOf('2', site))
+    await two.send('install')
+    windows = [{ id: 'old', url: SCOPE, uncontrolled: true }]
+    await two.send('activate')
+    expect(shellCaches()).toHaveLength(2)
+    windows = []
+    await two.send('activate')
+    expect(shellCaches()).toHaveLength(1)
+  })
+
+  it('deletes the engine files of an earlier build and keeps its own', async () => {
+    const one = worker(filesOf('1', site))
+    await one.send('message', { data: { type: 'running', version: '1', keepEngine: true }, source: { id: 'a' } })
+    const later: Site = { ...siteOf('two'), 'assets/stockfish-3.wasm': 'newer engine code' }
+    delete later['assets/stockfish-2.wasm']
+    site = later
+    const two = worker(filesOf('2', later))
+    await two.send('install')
+    await two.send('message', { data: { type: 'running', version: '2', keepEngine: true }, source: { id: 'a' } })
+    const engine = caches.stores.get('chess-trainer:/chess-trainer/:engine')
+    expect(Array.from(engine?.keys() ?? [], (url) => url.slice(SCOPE.length)).sort()).toEqual([
+      'assets/stockfish-1.js',
+      'assets/stockfish-3.wasm',
+    ])
+  })
+
+  it('keeps what it has when a repair or a second install of the same build fails', async () => {
+    const files = filesOf('1', site)
+    const one = worker(files)
+    await one.send('install')
+    const shell = caches.stores.get(shellCaches()[0])
+    shell?.delete(`${SCOPE}icons/icon.png`)
+
+    offline()
+    await one.send('message', { data: { type: 'running', version: '1' }, source: { id: 'a' } })
+    expect(await one.get('', 'navigate')).toBe('<html>one</html>')
+    // The build comes back after another one, while its cache is still there.
+    await expect(worker(files).send('install')).rejects.toThrow()
+    expect(await one.get('', 'navigate')).toBe('<html>one</html>')
+    expect(await one.get('assets/index-one.js')).toBe('code of one')
+
+    // Only what is missing is fetched.
+    asked = []
+    server = (path) => new Response(site[path])
+    await one.send('message', { data: { type: 'running', version: '1' }, source: { id: 'a' } })
+    expect(asked.map((each) => each.path)).toEqual(['icons/icon.png'])
+    expect(shell?.size).toBe(3)
+  })
+
+  it.each([
+    ['an error', () => new Response('404', { status: 404, headers: { 'content-type': 'text/html' } })],
+    ['a web page', () => new Response('<h1>sign in</h1>', { headers: { 'content-type': 'text/html' } })],
+  ])('asks past the cache of the browser when that has %s in place of a file', async (_name, broken) => {
+    const one = worker(filesOf('1', site))
+    site = siteOf('two')
+    const well = server
+    server = () => (asked.at(-1)?.cache === 'reload' ? well('assets/index-two.js') : broken())
+    expect(await one.get('assets/index-two.js')).toBe('code of two')
+    expect(asked.map((each) => each.cache)).toEqual([undefined, 'reload'])
+
+    // The server is still in trouble, but another worker has kept the file meanwhile.
+    server = async (path) => {
+      if (asked.at(-1)?.cache === 'reload') {
+        await (await caches.open('chess-trainer:/chess-trainer/:shell:2')).put(`${SCOPE}${path}`, new Response('kept'))
+      }
+      return broken()
+    }
+    expect(await one.get('assets/index-two.js')).toBe('kept')
+    // Without any copy it is a failure, and one that no tab holds on to.
+    server = broken
+    const { response } = await one.respond('assets/index-three.js')
+    expect(response?.ok).toBe(false)
+    expect(response?.headers.get('cache-control')).toBe('no-store')
+  })
+
   it('fills its cache again when the browser took something from it', async () => {
     const one = worker(filesOf('1', site))
     await one.send('install')
@@ -288,6 +400,31 @@ describe('the service worker', () => {
     caches.match = () => Promise.reject(new Error('broken'))
     expect(await one.get('', 'navigate')).toBe('<html>one</html>')
     expect(await one.get('assets/index-one.js')).toBe('code of one')
+  })
+})
+
+describe('the way out', () => {
+  const removal = readFileSync(new URL('../src/pwa/sw-remove.js', import.meta.url), 'utf8')
+
+  it('takes over at once, deletes only its own caches and unregisters itself', async () => {
+    const one = worker(filesOf('1', site))
+    await one.send('install')
+    await one.send('message', { data: { type: 'running', version: '1', keepEngine: true }, source: { id: 'a' } })
+    await caches.open('someone-else')
+    expect(caches.stores.size).toBe(3)
+
+    // Touching the stored games would throw: the worker gets no such thing.
+    vi.stubGlobal('indexedDB', undefined)
+    const last = run(removal)
+    await last.send('install')
+    expect(last.self.skipWaiting).toHaveBeenCalledTimes(1)
+    expect(caches.stores.size).toBe(3)
+    await last.send('activate')
+    expect(Array.from(caches.stores.keys())).toEqual(['someone-else'])
+    expect(last.self.registration.unregister).toHaveBeenCalledTimes(1)
+    vi.unstubAllGlobals()
+    // It never comes between the page and the network, and never names the stored data.
+    expect(removal).not.toMatch(/'fetch'|indexedDB|localStorage/)
   })
 })
 
@@ -309,6 +446,50 @@ describe('the build step', () => {
     expect(files.shell).toEqual({ './': sha256(page), 'assets/index-a.js': sha256('code') })
     expect(files.engine).toEqual({ 'assets/stockfish-b.wasm': sha256('engine') })
     expect(readFileSync(join(dir, 'sw.js'), 'utf8')).toBe(workerSource(files))
+  })
+
+  it('writes the worker, and the one that removes itself only when told to', async () => {
+    const out = join(dir, 'out')
+    const make = (remove: boolean) =>
+      build({
+        root: dir,
+        configFile: false,
+        logLevel: 'silent',
+        plugins: [serviceWorker({ remove })],
+        build: { outDir: out, emptyOutDir: true },
+      })
+    await make(false)
+    expect(readFileSync(join(out, 'sw.js'), 'utf8')).toContain("addEventListener('fetch'")
+    expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('name="app-version"')
+    await make(true)
+    const removal = readFileSync(join(out, 'sw.js'), 'utf8')
+    expect(removal).toContain('registration.unregister()')
+    expect(removal).not.toContain("addEventListener('fetch'")
+    // A page without a version registers no worker.
+    expect(readFileSync(join(out, 'index.html'), 'utf8')).not.toContain('app-version')
+  })
+
+  it('removes the worker only with SERVICE_WORKER=remove', async () => {
+    const load = async (value: string | undefined) => {
+      vi.resetModules()
+      vi.stubEnv('SERVICE_WORKER', value)
+      const made = vi.fn(() => ({ name: 'stand-in' }))
+      vi.doMock('./serviceWorker.ts', () => ({ serviceWorker: made }))
+      await import('../vite.config.ts')
+      vi.doUnmock('./serviceWorker.ts')
+      vi.unstubAllEnvs()
+      return made.mock.calls
+    }
+    expect(await load('remove')).toEqual([[{ remove: true }]])
+    expect(await load(undefined)).toEqual([[{ remove: false }]])
+  })
+
+  it('gives the two files of the engine the same name but for the ending', () => {
+    const name = assetNames(process.cwd())
+    const script = name({ names: ['stockfish-19-lite-single.js'] })
+    expect(script).toMatch(/^assets\/\[name\]-[0-9a-f]{10}\[extname\]$/)
+    expect(name({ names: ['stockfish-19-lite-single.wasm'] })).toBe(script)
+    expect(name({ names: ['index.css'] })).toBe('assets/[name]-[hash][extname]')
   })
 
   it('gives a new version to any change and the same one to the same files', () => {

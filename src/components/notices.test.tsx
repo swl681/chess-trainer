@@ -31,19 +31,25 @@ it('offers a new version quietly, not during a drill, and reloads on request onl
   document.head.innerHTML = '<meta name="app-version" content="one">'
   vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { serviceWorker: {} }))
 
-  const view = render(<UpdateNotice hidden={false} analysing={false} />)
+  const view = render(<UpdateNotice hidden={false} importing={false} analysing={false} />)
   expect(options.version).toBe('one')
   expect(screen.queryByText('A new version is ready.')).not.toBeInTheDocument()
-  act(() => options.onUpdate())
+  act(() => options.onUpdate(true))
   expect(screen.getByRole('status')).toHaveTextContent('A new version is ready.')
 
-  view.rerender(<UpdateNotice hidden analysing={false} />)
+  view.rerender(<UpdateNotice hidden importing={false} analysing={false} />)
   expect(screen.queryByRole('button', { name: 'Reload' })).not.toBeInTheDocument()
-  view.rerender(<UpdateNotice hidden={false} analysing />)
+  view.rerender(<UpdateNotice hidden={false} importing={false} analysing />)
   expect(screen.getByRole('status')).toHaveTextContent('Reloading stops the analysis.')
+  view.rerender(<UpdateNotice hidden={false} importing analysing={false} />)
+  expect(screen.getByRole('status')).toHaveTextContent('Reloading stops the import.')
+  view.rerender(<UpdateNotice hidden={false} importing analysing />)
+  expect(screen.getByRole('status')).toHaveTextContent('Reloading stops the import and the analysis.')
   expect(update).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
   expect(update).toHaveBeenCalledTimes(1)
+  act(() => options.onUpdate(false))
+  expect(screen.getByRole('status')).toBeEmptyDOMElement()
 })
 
 it('knows an iPhone or iPad whose browser shows the app', () => {

@@ -615,28 +615,126 @@ it('says so when the finished analysis gave no drill to practise', async () => {
   expect(screen.queryByRole('button', { name: 'Start training' })).not.toBeInTheDocument()
 })
 
-it('offers training during the analysis once a finished game gave drills', async () => {
-  await withStore((store) => store.addGames([scandinavian().game, storedGame({ id: 'second22', playedAt: 1 })]))
+/**
+ * Games that are not analysed yet, newest first, and an engine that knows
+ * them and then waits for `release`. With `pauseAfter` it also waits after
+ * that many games, for `goOn`.
+ */
+function waitingGames(count: number, pauseAfter = count) {
+  const games = Array.from({ length: count }, (_, index) => ({
+    ...scandinavian().game,
+    id: `scandi${index}`,
+    playedAt: 1_700_000_000_000 - index * DAY,
+  }))
+  const { evals } = scandinavian().analysis
   let release!: () => void
   const gate = new Promise<void>((resolve) => (release = resolve))
-  // The first game is the newer one and has everything; the engine stays busy with the second.
-  const { analysis: known } = scandinavian()
+  let goOn!: () => void
+  const pause = new Promise<void>((resolve) => (goOn = resolve))
   const engine = fakeEngine(async (_fen, call) => {
-    if (call <= known.evals.length) return known.evals[call - 1]
-    await gate
-    return { cp: 0 }
+    if (call > count * evals.length) await gate
+    else if (call > pauseAfter * evals.length) await pause
+    return evals[(call - 1) % evals.length]
   })
+  const last = { ...storedGame({ id: 'last0000' }), playedAt: 1 }
+  return { games: [...games, last], engine, release, goOn }
+}
+
+const analysisPanel = async () => within(await screen.findByRole('region', { name: 'Analyse games' }))
+
+it('offers training during the analysis once a session would be worth it', async () => {
+  // Two drills of each game fit into a session, and five new ones in all.
+  const { games, engine, release } = waitingGames(3)
+  await withStore((store) => store.addGames(games))
   render(<TestApp createEngine={async () => engine} />)
-  const analysis = within(await screen.findByRole('region', { name: 'Analyse games' }))
+  const analysis = await analysisPanel()
   fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
 
   const start = await analysis.findByRole('button', { name: 'Start training' })
   expect(analysis.getByText('You can start training already. The analysis goes on meanwhile.')).toBeInTheDocument()
   expect(analysis.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
   fireEvent.click(start)
-  expect(await screen.findByText(/^Drill 1 of \d+$/)).toBeInTheDocument()
+  expect(await screen.findByText('Drill 1 of 5')).toBeInTheDocument()
   expect(engine.disposed).toBe(false)
   release()
+})
+
+it('does not offer a session of a few drills during the analysis, only at its end', async () => {
+  const { games, engine, release } = waitingGames(1)
+  await withStore((store) => store.addGames(games))
+  render(<TestApp createEngine={async () => engine} />)
+  const analysis = await analysisPanel()
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+  // More than five cards are there, but a session takes two drills of one game.
+  await vi.waitFor(async () => expect(await withStore((store) => store.countCards())).toBeGreaterThanOrEqual(5))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(analysis.queryByRole('button', { name: 'Start training' })).not.toBeInTheDocument()
+
+  release()
+  fireEvent.click(await analysis.findByRole('button', { name: 'Start training' }))
+  expect(await screen.findByText('Drill 1 of 2')).toBeInTheDocument()
+})
+
+it('looks for new drills at most every 15 seconds during an analysis once there are enough', async () => {
+  const { games, engine, release, goOn } = waitingGames(7, 3)
+  await withStore((store) => store.addGames(games))
+  const syncs = vi.spyOn(GameStore.prototype, 'listKeys')
+  render(<TestApp createEngine={async () => engine} />)
+  const analysis = await analysisPanel()
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+  await analysis.findByRole('button', { name: 'Start training' }, { timeout: 5000 })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const before = syncs.mock.calls.length
+  goOn()
+  await vi.waitFor(() => expect(engine.calls.length).toBeGreaterThan(7 * 28), { timeout: 10_000 })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(syncs.mock.calls.length).toBe(before)
+
+  // The end of the run looks again, whatever the time.
+  release()
+  await vi.waitFor(() => expect(syncs.mock.calls.length).toBeGreaterThan(before))
+}, 15_000)
+
+it('starts another session from the Games screen when the last one is still summed up on Train', async () => {
+  const { games, engine, release } = waitingGames(3)
+  await withStore((store) => store.addGames(games))
+  release()
+  render(<TestApp createEngine={vi.fn(async () => fakeEngine()).mockResolvedValueOnce(engine)} />)
+  const analysis = await analysisPanel()
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+  await analysis.findByText(/^Analysis finished/)
+  fireEvent.click(await analysis.findByRole('button', { name: 'Start training' }))
+  await screen.findByText(/^Drill 1 of/)
+  const safe = screen.queryByRole('button', { name: 'Safe' })
+  if (safe) fireEvent.click(safe)
+  else play('a3')
+  await screen.findByRole('button', { name: 'Next' })
+  fireEvent.click(screen.getByRole('button', { name: 'End session' }))
+  await screen.findByRole('heading', { name: 'Session finished' })
+
+  fireEvent.click(screen.getByRole('link', { name: 'Games' }))
+  fireEvent.click(await analysis.findByRole('button', { name: 'Start training' }))
+  expect(await screen.findByText(/^Drill 1 of/)).toBeInTheDocument()
+})
+
+it('holds back the notice of a new version while a session is open behind another screen', async () => {
+  const listeners = new EventTarget()
+  const waiting = {
+    postMessage: (_message: unknown, ports?: MessagePort[]) => ports?.[0].postMessage('two'),
+  }
+  const registration = Object.assign(new EventTarget(), { waiting, installing: null, active: null, update: async () => {} })
+  const container = Object.assign(listeners, { controller: null, register: async () => registration })
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { serviceWorker: container }))
+  document.head.innerHTML = '<meta name="app-version" content="one">'
+  await seed([scandinavian()])
+  await startSession()
+  fireEvent.click(screen.getByRole('link', { name: 'Games' }))
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  expect(screen.queryByText('A new version is ready.')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('link', { name: 'Train' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'End session' }))
+  expect(await screen.findByText('A new version is ready.')).toBeInTheDocument()
+  document.head.replaceChildren()
 })
 
 it('starts a new engine after the engine broke down on a move', async () => {
