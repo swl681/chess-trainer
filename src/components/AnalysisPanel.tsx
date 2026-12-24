@@ -53,7 +53,7 @@ interface Props {
   analysed: number
   /** Stored games that could not be analysed. */
   failed: number
-  /** Analysed games that are due to be analysed again, because the analysis was improved since. */
+  /** Analysed games that are due to be analysed again, for example because the analysis was improved since. */
   outdated: number
   /** Starts the engine. */
   createEngine: () => Promise<Engine>
@@ -133,8 +133,8 @@ export function AnalysisPanel({
       </p>
       {outdated > 0 && (
         <p>
-          The analysis has been improved, so {games(outdated)} will be checked again
-          {running ? '' : ' when you start it'}. Until then the earlier results and your drills stay in use.
+          {games(outdated)} {outdated === 1 ? 'is' : 'are'} due to be checked again. Until then the results and drills
+          from {outdated === 1 ? 'it' : 'them'} stay in use. Drills that no longer apply after the check will be removed.
         </p>
       )}
 

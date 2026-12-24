@@ -1,14 +1,15 @@
 /**
  * Keeps the review cards in step with the drills that can be built from the
  * stored games: a drill without a card gets a new one, a card without a drill
- * is deleted, and every other card is left exactly as it is.
+ * is deleted, and every other card is left exactly as it is. A card that was
+ * practised is deleted only when its question no longer holds.
  */
 import { DETAILS_SETTING } from '../analysis/backfill'
 import type { GameStore } from '../store'
 import { createYielder } from '../yieldToPage'
 import { buildDrills } from './drills'
-import { newCard } from './scheduler'
-import type { Drill, ReviewCard } from './types'
+import { newCard, practisedIds } from './scheduler'
+import type { Drill } from './types'
 
 /**
  * Version of the rules by which drills are built, and of the record below.
@@ -89,7 +90,9 @@ const slots = new WeakMap<GameStore, Slot>()
  * For every stored game that has an analysis without an error and a known
  * user colour, the drills are built with `buildDrills`. A drill without a
  * card gets a `newCard`, due at once. A card of that game without a drill is
- * deleted. Cards that match a drill are not read or written, so their review
+ * deleted. The drills of practised cards are built for as long as their
+ * question holds (see `buildDrills`), so such a card is never lost to the
+ * rules that pick which drills are worth having. Cards that match a drill are not read or written, so their review
  * state is safe. Cards of every other game (not stored any more, not
  * analysed, or without a user colour) are deleted as well, at the end of a
  * run that was not stopped.
@@ -113,9 +116,10 @@ const slots = new WeakMap<GameStore, Slot>()
  * run uses the options of the latest call, so a caller that has gone away
  * (its signal aborted) does not stop the run for the caller that replaced it.
  *
- * Two tabs can still run at the same time. Both would then create the same
- * new cards, which does no harm unless one of them is answered in the
- * fraction of a second between the two writes.
+ * Another tab or a restored backup can still change the same game during a
+ * run. The cards are written in one transaction that never replaces a card
+ * and leaves the game alone when it has another analysis by then (see
+ * `GameStore.changeGameCards`). The next run goes through it again.
  */
 export function syncCards(store: GameStore, options: SyncOptions = {}): Promise<SyncResult> {
   let slot = slots.get(store)
@@ -222,7 +226,8 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
     }
 
     // Only now are the records themselves read.
-    const game = await store.getGame(gameId)
+    const records = await store.readGameRecords(gameId)
+    const { game, analysis, mistakes, cards } = records
     if (!game) continue
     if (game.userColor === undefined) {
       result.unknownSide++
@@ -230,30 +235,26 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
     }
     trainable.add(gameId)
     result.trainable++
-    const [analysis, mistakes] = await Promise.all([store.getAnalysis(gameId), store.listGameMistakes(gameId)])
     let drills: Drill[]
     try {
-      drills = build(game, analysis, mistakes)
+      drills = build(game, analysis, mistakes, practisedIds(cards))
     } catch {
       // Its cards stay as they are, and the next run tries the game again.
       result.failed++
       continue
     }
     const wanted = new Set(drills.map((drill) => drill.id))
-    const have = new Set(existing)
-    const orphans = existing.filter((id) => !wanted.has(id))
-    await store.deleteCards(orphans)
-    result.deleted += orphans.length
-
-    const fresh: ReviewCard[] = []
+    const have = new Set(cards.map((card) => card.id))
+    const orphans = cards.filter((card) => !wanted.has(card.id))
     const time = now()
-    for (const drill of drills) {
-      // Looked up again just before writing, so a card another tab has made
-      // and perhaps already answered is not overwritten.
-      if (!have.has(drill.id) && !(await store.getCard(drill.id))) fresh.push(newCard(drill, time, game.playedAt))
+    const fresh = drills.filter((drill) => !have.has(drill.id)).map((drill) => newCard(drill, time, game.playedAt))
+    if (orphans.length > 0 || fresh.length > 0) {
+      const changed = await store.changeGameCards(gameId, records, orphans, fresh)
+      // The game changed meanwhile. Without a record the next run does it again.
+      if (!changed) continue
+      result.deleted += changed.deleted
+      result.created += changed.created
     }
-    if (fresh.length > 0) await store.putCards(fresh)
-    result.created += fresh.length
 
     done[gameId] = { m: plies, c: [...wanted].sort(), a: analysedAt }
     if (++built % SAVE_EVERY === 0) await saveProgress(store, { stamp, games: { ...before, ...done } })
@@ -265,10 +266,13 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
     return result
   }
   // Cards of games that give no drills at all any more.
-  for (const [gameId, ids] of cardIds) {
+  for (const gameId of cardIds.keys()) {
     if (trainable.has(gameId)) continue
-    await store.deleteCards(ids)
-    result.deleted += ids.length
+    const records = await store.readGameRecords(gameId)
+    const { game, analysis, cards } = records
+    // Restored or analysed since the run began: the next run sees to it.
+    if (game?.userColor !== undefined && analysis && analysis.error === undefined) continue
+    result.deleted += (await store.changeGameCards(gameId, records, cards, []))?.deleted ?? 0
   }
   await saveProgress(store, { stamp, games: done })
   result.completed = true

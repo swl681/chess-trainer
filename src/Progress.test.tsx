@@ -807,7 +807,7 @@ it('mentions a running analysis when Progress is opened from the app', async () 
   expect(document.body.textContent).not.toMatch(/None of your 2 games is analysed yet/)
 })
 
-it('says when the numbers rest on an earlier analysis, before and during the new one', async () => {
+it('says when games are due to be checked again, before and during the check', async () => {
   const { game: played, analysis: stored, mistakes } = scandinavian()
   await withStore(async (store) => {
     await store.addGames([played])
@@ -818,7 +818,7 @@ it('says when the numbers rest on an earlier analysis, before and during the new
   await openProgress(<TestApp createEngine={async () => hangingEngine()} />)
   const status = () => within(screen.getByRole('region', { name: 'Progress' })).getByRole('status')
   expect(status()).toHaveTextContent(
-    /^These numbers rest in part on an earlier analysis\. Start the analysis on Games to check 1 game again\.$/,
+    /^1 game is due to be checked again, so these numbers can still change\. Start the analysis on Games\.$/,
   )
 
   fireEvent.click(within(status()).getByRole('link', { name: 'Games' }))
@@ -826,7 +826,7 @@ it('says when the numbers rest on an earlier analysis, before and during the new
   fireEvent.click(within(screen.getByRole('navigation', { name: 'Views' })).getByRole('link', { name: 'Progress' }))
   await vi.waitFor(() =>
     expect(status()).toHaveTextContent(
-      /^Your games are being checked again with an improved analysis\. These numbers will change\.$/,
+      /^Your games are being checked again\. These numbers can still change\.$/,
     ),
   )
 })

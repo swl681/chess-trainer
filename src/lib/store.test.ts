@@ -798,6 +798,27 @@ describe('GameStore cards', () => {
     expect(ids(await store.listCards())).toEqual(['find-better-move:a:1', 'find-better-move:b:1', 'spot-threat:a:2'])
   })
 
+  it('changes the cards of a game without touching progress made since', async () => {
+    await store.addGames([game('a', 1)])
+    await store.saveAnalysis(analysis('a'), 1, [mistake(4), mistake(6), mistake(8)])
+    await store.putCards([card('a', 4), card('a', 6)])
+    const seen = await store.readGameRecords('a')
+    expect(seen).toMatchObject({ game: { id: 'a' }, analysis: { gameId: 'a' }, cards: [{ ply: 4 }, { ply: 6 }] })
+    expect(seen.mistakes).toHaveLength(3)
+
+    // Answered since: neither deleted nor replaced.
+    const answered = { ...card('a', 6), reviews: 9 }
+    await store.putCards([answered])
+    const add = [{ ...card('a', 6), reviews: 0 }, card('a', 8)]
+    expect(await store.changeGameCards('a', seen, seen.cards, add)).toEqual({ created: 1, deleted: 1 })
+    expect(await store.listCards()).toEqual([answered, card('a', 8)])
+
+    // Another analysis since: nothing is changed at all.
+    await store.saveAnalysis({ ...analysis('a'), analysedAt: 5 }, 1, [mistake(4), mistake(6), mistake(8)])
+    expect(await store.changeGameCards('a', seen, [answered], [card('a', 4)])).toBeNull()
+    expect(await store.listCards()).toEqual([answered, card('a', 8)])
+  })
+
   it('deletes no card by id when one cannot be deleted', async () => {
     await store.putCards([card('a', 1), card('a', 2), card('b', 1)])
 

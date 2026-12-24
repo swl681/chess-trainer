@@ -104,7 +104,7 @@ Done:
   earlier are due again: the Games screen says how many, and the Start button
   checks them after the games that have no analysis yet. Until its turn comes
   a game keeps its results and its drills, and Progress says that the numbers
-  rest in part on an earlier analysis. A game that failed gets one more try.
+  can still change. A game that failed gets one more try.
   A game that had a good analysis and cannot be checked again keeps it.
 
 Known limits:
@@ -227,6 +227,15 @@ Done:
   (`SYNC_VERSION`). Raising it makes the card sync go through every game
   again: cards of drills that no longer exist are deleted, the others keep
   their progress.
+- A card that was practised is deleted only when its question no longer holds,
+  never because of the rules that pick which drills are worth having. The card
+  sync and the session both pass the ids of the practised cards to
+  `buildDrills`, which builds those drills on top of the usual ones. When two
+  moves have the same answer, the practised one is the one that stays. A better
+  move or a threat needs a move that is still flagged, at any severity. A
+  blunder needs its label and a refutation. A safe move must not be flagged,
+  must lose less than an inaccuracy (and at most a pawn in a lopsided
+  position, unless it was the best move) and must leave nothing to be taken.
 - Find the better move: the user plays a move on the board. The best move, a
   mate and the move from the game are judged at once, any other move by the
   engine (depth 10), which is started the first time it is needed and kept
@@ -288,8 +297,8 @@ Known limits:
   practice at playing it, not a second guess.
 - Judging a move starts a second engine when an analysis is running at the
   same time. If the engine cannot be started the move is not counted.
-- Two tabs can both make the cards for the same new drills. Nothing is lost
-  unless such a card is answered in the moment between the two writes.
+- When another tab or a restored backup changes a game while its cards are
+  being brought in step, the sync leaves that game for its next run.
 - The counts on the Train screen are brought up to date when the next card
   falls due, not every minute.
 

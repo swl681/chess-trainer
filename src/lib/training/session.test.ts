@@ -340,8 +340,15 @@ describe('loadDueCards', () => {
     expect(await store.listCards()).toEqual([...cards].sort((a, b) => (a.id < b.id ? -1 : 1)))
   })
 
+  it('looks up the date of a game that had none when its card was made', async () => {
+    const { game } = scandinavian()
+    await store.addGames([game])
+    await store.putCards([{ ...fresh('spot-threat', 'scandi01', 2), playedAt: 0 }])
+    expect(await loadDueCards(store, NOW)).toMatchObject([{ playedAt: game.playedAt }])
+  })
+
   it('does not look when every new card has a date', async () => {
-    await store.putCards([{ ...fresh('spot-threat', 'a', 2), playedAt: 0 }, overdue('spot-threat', 'b', 2, 1)])
+    await store.putCards([{ ...fresh('spot-threat', 'a', 2), playedAt: 5 }, overdue('spot-threat', 'b', 2, 1)])
     const dates = vi.spyOn(store, 'listGameDates')
 
     expect(await loadDueCards(store, NOW)).toHaveLength(2)
@@ -366,7 +373,7 @@ describe('createDrillLoader', () => {
     const { game, analysis, mistakes } = scandinavian()
     await store.addGames([game])
     await store.saveAnalysis(analysis, game.playedAt, mistakes)
-    const read = vi.spyOn(store, 'getGame')
+    const read = vi.spyOn(store, 'readGameRecords')
     const load = createDrillLoader(store)
     const drills = buildDrills(game, analysis, mistakes)
 

@@ -115,6 +115,15 @@ export function isNew(card: ReviewCard): boolean {
 }
 
 /**
+ * The ids of the cards that were answered at least once: the drills that
+ * `buildDrills` has to keep. The card sync and the drill loader both ask
+ * here, so that a card that is kept always has a drill when it comes up.
+ */
+export function practisedIds(cards: readonly ReviewCard[]): Set<string> {
+  return new Set(cards.filter((card) => !isNew(card)).map((card) => card.id))
+}
+
+/**
  * The cards that were answered before and are due, the most overdue first.
  * Cards due at the same moment are ordered by id.
  */

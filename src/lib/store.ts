@@ -63,6 +63,16 @@ export interface StoredKeys {
   analysedAt: Map<string, number>
 }
 
+/** See `GameStore.readGameRecords`. */
+export interface GameRecords {
+  game?: StoredGame
+  analysis?: StoredAnalysis
+  /** In move order. */
+  mistakes: StoredMistake[]
+  /** In move order. */
+  cards: ReviewCard[]
+}
+
 /** See `GameStore.readStatsRecords`. */
 export interface StatsRecords {
   games: StoredGame[]
@@ -512,6 +522,67 @@ export class GameStore {
     const ids = [...fresh, ...outdated].slice(0, limit)
     const found = await Promise.all(ids.map((id) => games.get(id)))
     return found.filter((game) => game !== undefined)
+  }
+
+  /** Everything the drills of one game are built from, and its cards, all from one moment in time. */
+  async readGameRecords(gameId: string): Promise<GameRecords> {
+    const tx = this.db.transaction(['games', 'analyses', 'mistakes', 'cards'])
+    const [game, analysis, mistakes, cards] = await Promise.all([
+      tx.objectStore('games').get(gameId),
+      tx.objectStore('analyses').get(gameId),
+      tx.objectStore('mistakes').index('game').getAll(gameRange(gameId)),
+      tx.objectStore('cards').index('game').getAll(gameRange(gameId)),
+    ])
+    await tx.done
+    return { game, analysis, mistakes, cards }
+  }
+
+  /**
+   * Brings the cards of one game in step with its drills, in one transaction:
+   * all of it or, on a storage error, nothing.
+   *
+   * `seen` is what the change was worked out from. When the game has another
+   * analysis by now, from a restored backup or another tab, nothing is
+   * changed and the result is `null`. A card in `remove` stays when it was
+   * answered or replaced since. A card in `add` is stored only when there is
+   * none with its id, so that no progress is ever overwritten.
+   */
+  async changeGameCards(
+    gameId: string,
+    seen: Pick<GameRecords, 'analysis'>,
+    remove: readonly ReviewCard[],
+    add: readonly ReviewCard[],
+  ): Promise<{ created: number; deleted: number } | null> {
+    const tx = this.db.transaction(['analyses', 'cards'], 'readwrite')
+    // The rejection is reported through the awaits below.
+    tx.done.catch(() => {})
+    const cards = tx.objectStore('cards')
+    let created = 0
+    let deleted = 0
+    try {
+      const analysis = await tx.objectStore('analyses').get(gameId)
+      if (analysis?.analysedAt !== seen.analysis?.analysedAt || analysis?.rules !== seen.analysis?.rules) return null
+      for (const card of remove) {
+        const current = await cards.get(card.id)
+        if (!current || current.reviews !== card.reviews || current.lastReviewedAt !== card.lastReviewedAt) continue
+        await cards.delete(card.id)
+        deleted++
+      }
+      for (const card of add) {
+        if ((await cards.getKey(card.id)) !== undefined) continue
+        await cards.add(card)
+        created++
+      }
+      await tx.done
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already ended.
+      }
+      throw error
+    }
+    return { created, deleted }
   }
 
   /** The flagged moves of one game, in move order. */

@@ -192,11 +192,11 @@ export function ProgressView({
           {outdated > 0 && !(analysing && games.notAnalysed > 0) && (
             <p className="progress-running">
               {analysing ? (
-                <>Your games are being checked again with an improved analysis. These numbers will change.</>
+                <>Your games are being checked again. These numbers can still change.</>
               ) : (
                 <>
-                  These numbers rest in part on an earlier analysis. Start the analysis on {gamesLink} to check{' '}
-                  {count(outdated, 'game', 'games')} again.
+                  {count(outdated, 'game', 'games')} {outdated === 1 ? 'is' : 'are'} due to be checked again, so these
+                  numbers can still change. Start the analysis on {gamesLink}.
                 </>
               )}
             </p>

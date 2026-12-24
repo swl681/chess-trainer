@@ -75,8 +75,8 @@ export const SAFE_MAX_CP_DROP = 100
 export const SHORT_MATE_MOVES = 2
 
 /**
- * A later mistake with the same best move as a drill of the same game at most
- * this many plies earlier gives no drill of its own.
+ * Of two mistakes of a game with the same best move, at most this many plies
+ * apart, only one gives a drill: the one already practised, or else the first.
  */
 export const SAME_ANSWER_PLIES = 8
 
@@ -204,6 +204,9 @@ function userMistakes(context: GameContext, mistakes: readonly DrillMistake[]): 
   return [...byPly.values()].sort((a, b) => a.ply - b.ply)
 }
 
+/** For the builders: no drill has to be kept. */
+const NONE: ReadonlySet<string> = new Set()
+
 function drillId(kind: DrillKind, gameId: string, ply: number): string {
   return `${kind}:${gameId}:${ply}`
 }
@@ -249,26 +252,22 @@ function worthFinding(mistake: DrillMistake, side: Side, best: Move): boolean {
   return !stillWinning || labels.includes('missed-capture') || missedShortMate(mistake.evalBefore, side, best)
 }
 
-function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[]): FindBetterMoveDrill[] {
-  const drills: FindBetterMoveDrill[] = []
-  /** The piece and target square of the best move of each drill, to spot the same answer again. */
-  const answers: { ply: number; piece: PieceSymbol; to: Square }[] = []
+function findBetterMove(
+  context: GameContext,
+  mistakes: readonly DrillMistake[],
+  keep: ReadonlySet<string> = NONE,
+): FindBetterMoveDrill[] {
+  const found: { drill: FindBetterMoveDrill; best: Move; kept: boolean }[] = []
   for (const mistake of userMistakes(context, mistakes)) {
     const before = load(mistake.fenBefore)
     const best = before && engineMove(before, mistake.bestMove)
     if (!best || uciOf(best) === mistake.uci) continue
-    if (!worthFinding(mistake, context.side, best)) continue
-    // The same kind of piece to the same square a few moves after an earlier
-    // drill of this game: the user kept missing one and the same idea, and
-    // one drill covers it.
-    const repeated = answers.some(
-      (earlier) =>
-        earlier.piece === best.piece && earlier.to === best.to && mistake.ply - earlier.ply <= SAME_ANSWER_PLIES,
-    )
-    if (repeated) continue
+    const id = drillId('find-better-move', context.gameId, mistake.ply)
+    const kept = keep.has(id)
+    if (!kept && !worthFinding(mistake, context.side, best)) continue
     const drill: FindBetterMoveDrill = {
       kind: 'find-better-move',
-      id: drillId('find-better-move', context.gameId, mistake.ply),
+      id,
       gameId: context.gameId,
       ply: mistake.ply,
       orientation: context.orientation,
@@ -278,12 +277,24 @@ function findBetterMove(context: GameContext, mistakes: readonly DrillMistake[])
       playedSan: mistake.san,
       bestUci: uciOf(best),
     }
-    if (validateDrill(drill) === null) {
-      drills.push(drill)
-      answers.push({ ply: mistake.ply, piece: best.piece, to: best.to })
-    }
+    if (validateDrill(drill) === null) found.push({ drill, best, kept })
   }
-  return drills
+  // The same kind of piece to the same square a few moves before or after
+  // another drill of this game: the user kept missing one and the same idea,
+  // and one drill covers it. That is the one already practised, if any, and
+  // otherwise the first.
+  const chosen = found.filter((each) => each.kept)
+  for (const each of found) {
+    if (each.kept) continue
+    const repeated = chosen.some(
+      (other) =>
+        other.best.piece === each.best.piece &&
+        other.best.to === each.best.to &&
+        Math.abs(each.drill.ply - other.drill.ply) <= SAME_ANSWER_PLIES,
+    )
+    if (!repeated) chosen.push(each)
+  }
+  return chosen.map((each) => each.drill).sort((a, b) => a.ply - b.ply)
 }
 
 function byGainThenUci(a: { uci: Uci; gain: number }, b: { uci: Uci; gain: number }): number {
@@ -319,20 +330,27 @@ export function concreteThreats(position: Chess): Uci[] {
   return captures.sort(byGainThenUci).map((capture) => capture.uci)
 }
 
-function spotThreat(context: GameContext, mistakes: readonly DrillMistake[]): SpotThreatDrill[] {
+function spotThreat(
+  context: GameContext,
+  mistakes: readonly DrillMistake[],
+  keep: ReadonlySet<string> = NONE,
+): SpotThreatDrill[] {
   const drills: SpotThreatDrill[] = []
   for (const mistake of userMistakes(context, mistakes)) {
-    if (!mistake.labels.includes('missed-threat') && !mistake.labels.includes('allowed-mate')) continue
+    const id = drillId('spot-threat', context.gameId, mistake.ply)
+    const kept = keep.has(id)
+    if (!kept && !mistake.labels.includes('missed-threat') && !mistake.labels.includes('allowed-mate')) continue
     if (!load(mistake.fenBefore)) continue
     const passed = afterPass(mistake.fenBefore)
     if (!passed) continue
     // An allowed mate that is not also a missed threat is only a drill when
-    // the mate was already there before the move.
-    const threats = mistake.labels.includes('missed-threat') ? concreteThreats(passed) : mateThreats(passed)
+    // the mate was already there before the move. A kept drill asks about any
+    // threat that is there: that depends on the board alone, not on the labels.
+    const threats = kept || mistake.labels.includes('missed-threat') ? concreteThreats(passed) : mateThreats(passed)
     if (threats.length === 0) continue
     drills.push({
       kind: 'spot-threat',
-      id: drillId('spot-threat', context.gameId, mistake.ply),
+      id,
       gameId: context.gameId,
       ply: mistake.ply,
       orientation: context.orientation,
@@ -401,7 +419,11 @@ function safePerBlunderOf(options: SafeOrBlunderOptions): number {
   return Math.max(0, Math.floor(value))
 }
 
-/** See `safeOrBlunderDrills` for the rule. */
+/**
+ * See `safeOrBlunderDrills` for the rule. With `keep` only the moves whose
+ * drills are in it are looked at, and each has to be safe and nothing more:
+ * the rules that pick the moves worth asking about do not count.
+ */
 function safeCandidates(
   context: GameContext,
   analysis: GameAnalysis,
@@ -409,7 +431,9 @@ function safeCandidates(
   badPlies: ReadonlySet<number>,
   maxLoss: number,
   calmMoves: number,
+  keep?: ReadonlySet<string>,
 ): SafeCandidate[] {
+  const kept = keep !== undefined
   const { moves, side } = context
   if (analysis.evals.length !== moves.length + 1) return []
   const opponent = other(side)
@@ -417,29 +441,35 @@ function safeCandidates(
   // The last move of the game is left out: nothing was played against it.
   for (const move of moves.slice(0, -1)) {
     if (move.color !== side || flaggedPlies.has(move.ply)) continue
+    if (keep && !keep.has(drillId('safe-or-blunder', context.gameId, move.ply))) continue
     const evalBefore = analysis.evals[move.ply]
     const evalAfter = analysis.evals[move.ply + 1]
     if (!hasValue(evalBefore) || !hasValue(evalAfter)) continue
     if (forcedMateFor(evalAfter, opponent) === opponent) continue
     const loss = winChance(evalBefore, side, side) - winChance(evalAfter, side, opponent)
-    if (loss > maxLoss) continue
-    if (cpDrop(evalBefore, evalAfter, side) > SAFE_MAX_CP_DROP) continue
+    // Nothing was better than the engine's own move, however the evaluation moved.
+    const best = kept ? engineMove(new Chess(move.fenBefore), evalBefore.best) : undefined
+    const wasBest = best !== undefined && uciOf(best) === move.uci
+    if (!wasBest) {
+      if (kept ? loss >= DEFAULT_THRESHOLDS.inaccuracy : loss > maxLoss) continue
+      if (cpDrop(evalBefore, evalAfter, side) > SAFE_MAX_CP_DROP) continue
+    }
 
     // Trouble on one of the user's next moves: the position was not a calm one.
     let troubleAhead = false
     for (let step = 1; step <= calmMoves; step++) troubleAhead ||= badPlies.has(move.ply + 2 * step)
-    if (troubleAhead) continue
+    if (troubleAhead && !kept) continue
 
     // What follows is cheap: one position each, one move, one square.
     const before = new Chess(move.fenBefore)
     // In check there was nothing to decide.
-    if (before.inCheck()) continue
+    if (before.inCheck() && !kept) continue
     const made = legalMove(before, move.uci)
     if (!made) continue
     const after = new Chess(move.fenAfter)
     const attacked = after.attackers(made.to, opponent).length > 0
     const capture = made.captured !== undefined
-    if (!attacked && !capture) continue
+    if (!attacked && !capture && !kept) continue
     candidates.push({
       move,
       tier: attacked ? (capture ? 0 : 1) : 2,
@@ -448,7 +478,7 @@ function safeCandidates(
       // It is only asked of the candidates that are about to be taken.
       sound: () => {
         // With one legal move there was nothing to decide either.
-        if (before.moves().length === 1) return false
+        if (!kept && before.moves().length === 1) return false
         if (seeMove(before, made) < 0) return false
         if (after.isGameOver() || matesInOne(after).length > 0) return false
         // The move must not leave anything else to be won, whether it was
@@ -467,13 +497,16 @@ function safeOrBlunder(
   analysis: GameAnalysis | undefined,
   mistakes: readonly DrillMistake[],
   options: SafeOrBlunderOptions,
+  keep: ReadonlySet<string> = NONE,
 ): SafeOrBlunderDrill[] {
   const base = { kind: 'safe-or-blunder' as const, gameId: context.gameId, orientation: context.orientation }
   const usable = analysis !== undefined && analysis.gameId === context.gameId ? analysis : undefined
 
   const blunders: SafeOrBlunderDrill[] = []
   for (const mistake of userMistakes(context, mistakes)) {
-    if (mistake.severity !== 'mistake' && mistake.severity !== 'blunder') continue
+    const id = drillId('safe-or-blunder', context.gameId, mistake.ply)
+    // In a lost position even dropping a piece can count as an inaccuracy only.
+    if (mistake.severity === 'inaccuracy' && !keep.has(id)) continue
     if (!mistake.labels.includes('hung-piece') && !mistake.labels.includes('allowed-mate')) continue
     // A mate in one missed for a slower mate: whatever was left hanging, the win was still forced.
     if (forcedMateFor(mistake.evalAfter, other(context.side)) === context.side) continue
@@ -481,7 +514,7 @@ function safeOrBlunder(
     if (!refutationUci) continue
     blunders.push({
       ...base,
-      id: drillId('safe-or-blunder', context.gameId, mistake.ply),
+      id,
       ply: mistake.ply,
       labels: [...mistake.labels],
       fen: mistake.fenBefore,
@@ -493,9 +526,11 @@ function safeOrBlunder(
   }
   const validBlunders = valid(blunders)
 
-  const wanted = validBlunders.length * safePerBlunderOf(options)
+  // A blunder that is only kept does not change how many safe moves go with the others.
+  const plain = new Set(mistakes.filter((mistake) => mistake.severity === 'inaccuracy').map((mistake) => mistake.ply))
+  const wanted = validBlunders.filter((drill) => !plain.has(drill.ply)).length * safePerBlunderOf(options)
   const safe: SafeOrBlunderDrill[] = []
-  if (usable && wanted > 0) {
+  if (usable && (wanted > 0 || keep.size > 0)) {
     // Any flagged move is left out, whoever made it and whatever its severity.
     const flaggedPlies = new Set(mistakes.map((mistake) => mistake.ply))
     const badPlies = new Set(
@@ -504,17 +539,12 @@ function safeOrBlunder(
         .map((mistake) => mistake.ply),
     )
     const calm = options.calmMovesAfter ?? CALM_MOVES_AFTER
-    const candidates = safeCandidates(
-      context,
-      usable,
-      flaggedPlies,
-      badPlies,
-      options.safeMaxLoss ?? SAFE_MAX_LOSS,
-      Number.isFinite(calm) ? Math.max(0, Math.floor(calm)) : 0,
-    )
-    for (const { move, sound } of candidates) {
-      if (safe.length === wanted) break
-      if (!sound()) continue
+    const maxLoss = options.safeMaxLoss ?? SAFE_MAX_LOSS
+    const calmMoves = Number.isFinite(calm) ? Math.max(0, Math.floor(calm)) : 0
+    const candidates = (only?: ReadonlySet<string>) =>
+      safeCandidates(context, usable, flaggedPlies, badPlies, maxLoss, calmMoves, only)
+    const add = ({ move, sound }: SafeCandidate) => {
+      if (!sound()) return
       const drill: SafeOrBlunderDrill = {
         ...base,
         id: drillId('safe-or-blunder', context.gameId, move.ply),
@@ -527,6 +557,15 @@ function safeOrBlunder(
       }
       if (validateDrill(drill) === null) safe.push(drill)
     }
+    if (wanted > 0) {
+      for (const candidate of candidates()) {
+        if (safe.length === wanted) break
+        add(candidate)
+      }
+    }
+    const built = new Set(safe.map((drill) => drill.id))
+    const missing = new Set([...keep].filter((id) => !built.has(id)))
+    if (missing.size > 0) candidates(missing).forEach(add)
   }
   return [...validBlunders, ...safe].sort((a, b) => a.ply - b.ply)
 }
@@ -651,18 +690,38 @@ export function safeOrBlunderDrills(
  * `${kind}:${gameId}:${ply}` and are unique within the result. `orientation`
  * is the user's colour. Returns none when `game.userColor` is unknown or the
  * moves cannot be replayed.
+ *
+ * `keep` holds the ids of drills the user has practised. Such a drill is
+ * built as long as its question can be asked and its answer is true, even
+ * when the rules above would now pick another move or none:
+ * - find the better move: the move is flagged, whatever its severity and
+ *   labels, and the best move is known, legal and not the move played;
+ * - spot the threat: the move is flagged and the opponent has a threat by
+ *   `concreteThreats`;
+ * - safe or blunder, for a blunder: the move is flagged, whatever its
+ *   severity, and still has the label and the refutation that the drill needs;
+ * - safe or blunder, for a safe move: it is not flagged, it was the engine's
+ *   best move or its loss is under the threshold of an inaccuracy and, in a
+ *   lopsided position, at most `SAFE_MAX_CP_DROP`, and it allows no mate and
+ *   leaves nothing to be taken. Its rank, the number of safe moves, the calm
+ *   afterwards and what there was to decide do not count.
+ *
+ * Kept drills come on top of the others, with one exception: when two moves
+ * have the same answer (see `findBetterMoveDrills`), the kept one is built
+ * and the other is left out.
  */
 export function buildDrills(
   game: StoredGame,
   analysis: GameAnalysis | undefined,
   mistakes: readonly DrillMistake[],
+  keep: ReadonlySet<string> = NONE,
 ): Drill[] {
   const context = contextOf(game, mistakes)
   if (!context) return []
   return [
-    ...findBetterMove(context, mistakes),
-    ...spotThreat(context, mistakes),
-    ...safeOrBlunder(context, analysis, mistakes, {}),
+    ...findBetterMove(context, mistakes, keep),
+    ...spotThreat(context, mistakes, keep),
+    ...safeOrBlunder(context, analysis, mistakes, {}, keep),
   ]
 }
 

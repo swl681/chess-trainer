@@ -10,6 +10,7 @@ import { SYNC_SETTING, SYNC_VERSION, syncCards } from './cardSync'
 import { type DrillFixture, legals, scandinavian, scholars, scotch } from './drillFixtures'
 import { buildDrills } from './drills'
 import { newCard, review } from './scheduler'
+import { createDrillLoader } from './session'
 import type { ReviewCard } from './types'
 
 let store: GameStore
@@ -93,7 +94,7 @@ describe('syncCards', () => {
     const [first, ...others] = await store.listCards()
     const answered = review(review(first, false, 2000), true, 3000)
     await store.putCards([answered])
-    const put = vi.spyOn(store, 'putCards')
+    const put = vi.spyOn(store, 'changeGameCards')
 
     // A changed version makes the next run go through the game again.
     await store.setSetting(DETAILS_SETTING, 'other')
@@ -145,7 +146,7 @@ describe('syncCards', () => {
     await seed(scandinavian(), scotch())
     await syncCards(store, { now: () => 1000 })
     const cards = await store.listCards()
-    const mistakes = vi.spyOn(store, 'listGameMistakes')
+    const mistakes = vi.spyOn(store, 'readGameRecords')
 
     // A card too many in one game, a card missing in the other.
     await store.putCards([strayCard('scandi01', 3)])
@@ -182,7 +183,7 @@ describe('syncCards', () => {
     await seed(scandinavian(), scotch())
     await syncCards(store, { now: () => 1000 })
     const cards = await store.listCards()
-    const mistakes = vi.spyOn(store, 'listGameMistakes')
+    const mistakes = vi.spyOn(store, 'readGameRecords')
 
     const result = await syncCards(store, { now: () => 2000 })
 
@@ -195,7 +196,7 @@ describe('syncCards', () => {
     const fixture = scandinavian()
     await seed(fixture, scotch())
     await syncCards(store)
-    const mistakes = vi.spyOn(store, 'listGameMistakes')
+    const mistakes = vi.spyOn(store, 'readGameRecords')
 
     // One flagged move more, on a move without a card: the cards are as they
     // were, and the game is gone through again all the same.
@@ -275,7 +276,7 @@ describe('syncCards', () => {
   it('goes through every game again when the mistake labels get a new version', async () => {
     await seed(scandinavian(), scotch())
     await syncCards(store)
-    const mistakes = vi.spyOn(store, 'listGameMistakes')
+    const mistakes = vi.spyOn(store, 'readGameRecords')
 
     await store.setSetting(DETAILS_SETTING, 'next')
     await syncCards(store)
@@ -296,7 +297,7 @@ describe('syncCards', () => {
     await store.putCards([answered, strayCard('scandi01', 6), strayCard('scotch01', 3)])
     await store.deleteCards([gone.id])
     await store.setSetting(SYNC_SETTING, JSON.stringify({ ...recorded, stamp: `${Number(SYNC_VERSION) - 1}|` }))
-    const mistakes = vi.spyOn(store, 'listGameMistakes')
+    const mistakes = vi.spyOn(store, 'readGameRecords')
 
     const result = await syncCards(store, { now: () => 3000 })
 
@@ -364,7 +365,7 @@ describe('syncCards', () => {
   it('stops between two games and continues the next time', async () => {
     await seed(scandinavian(), scotch(), scholars())
     const controller = new AbortController()
-    const mistakes = vi.spyOn(store, 'listGameMistakes')
+    const mistakes = vi.spyOn(store, 'readGameRecords')
     await store.putCards([strayCard('gone')])
 
     const stopped = await syncCards(store, { signal: controller.signal, pause: async () => controller.abort() })
@@ -378,7 +379,7 @@ describe('syncCards', () => {
     expect(finished).toMatchObject({ completed: true, games: 3, trainable: 3, deleted: 1 })
     expect(stopped.created + finished.created).toBe(11)
     // The game done by the stopped run was not gone through again.
-    expect(mistakes).toHaveBeenCalledTimes(3)
+    expect(mistakes.mock.calls.map(([id]) => id).sort()).toEqual(['gone', 'scandi01', 'scholar1', 'scotch01'])
     expect(await cardIds()).toEqual(drillIds(scandinavian(), scotch(), scholars()))
   })
 
@@ -405,9 +406,101 @@ describe('syncCards', () => {
 
   it('reports a storage error and can run again', async () => {
     await seed(scandinavian())
-    vi.spyOn(store, 'putCards').mockRejectedValueOnce(new Error('disk is full'))
+    vi.spyOn(store, 'changeGameCards').mockRejectedValueOnce(new Error('disk is full'))
 
     await expect(syncCards(store)).rejects.toThrow('disk is full')
     expect(await syncCards(store)).toMatchObject({ completed: true, created: 5 })
+  })
+
+  /** What the session shows for the stored cards: the ids that have a drill. */
+  async function askable(): Promise<string[]> {
+    const load = createDrillLoader(store)
+    const cards = await store.listCards()
+    const loaded = await Promise.all(cards.map((card) => load(card)))
+    return cards.filter((_, index) => loaded[index] !== undefined).map((card) => card.id)
+  }
+
+  it('keeps every practised card whose question still holds, and each of them has a drill', async () => {
+    const fixture = scandinavian()
+    await seed(fixture)
+    await syncCards(store, { now: () => 1000 })
+    const cards = await store.listCards()
+    const safe = cards.find((card) => card.kind === 'safe-or-blunder' && card.ply !== 20)!
+    const practised = cards.map((card) => review(card, true, 2000))
+    await store.putCards(practised)
+
+    // The new analysis thinks less of both mistakes and gives them no label,
+    // and finds a mistake right after the safe move, which is not picked now.
+    const extra = { ...fixture.mistakes[0], ply: safe.ply + 2, color: 'w' as const, severity: 'mistake' as const, labels: [] }
+    const mistakes = [
+      ...fixture.mistakes.filter((mistake) => mistake.ply !== extra.ply).map((mistake) => ({
+        ...mistake,
+        severity: 'inaccuracy' as const,
+        labels: mistake.ply === 20 ? mistake.labels : [],
+      })),
+      extra,
+    ]
+    const analysis = { ...fixture.analysis, analysedAt: 7 }
+    expect(buildDrills(fixture.game, analysis, mistakes)).toEqual([])
+    await store.saveAnalysis(analysis, 0, mistakes)
+    expect(await syncCards(store, { now: () => 3000 })).toMatchObject({ created: 0, deleted: 0 })
+
+    expect(await store.listCards()).toEqual(practised)
+    expect(await askable()).toEqual(practised.map((card) => card.id))
+    // Going through the game once more changes nothing.
+    await store.setSetting(DETAILS_SETTING, 'next')
+    expect(await syncCards(store)).toMatchObject({ created: 0, deleted: 0 })
+  })
+
+  it('does not keep a card that was never practised', async () => {
+    const fixture = scandinavian()
+    await seed(fixture)
+    await syncCards(store)
+    await store.saveAnalysis(
+      { ...fixture.analysis, analysedAt: 7 },
+      0,
+      fixture.mistakes.map((mistake) => ({ ...mistake, severity: 'inaccuracy', labels: [] })),
+    )
+    await syncCards(store)
+    expect(await store.listCards()).toEqual([])
+  })
+
+  it('deletes a practised card whose move is not a mistake any more', async () => {
+    const fixture = scandinavian()
+    await seed(fixture)
+    await syncCards(store)
+    await store.putCards((await store.listCards()).map((card) => review(card, true, 2000)))
+    await store.saveAnalysis(
+      { ...fixture.analysis, analysedAt: 7 },
+      0,
+      fixture.mistakes.filter((mistake) => mistake.ply !== 24),
+    )
+    await syncCards(store)
+    const left = await cardIds()
+    expect(left).toContain('find-better-move:scandi01:20')
+    expect(left.filter((id) => id.endsWith(':24'))).toEqual([])
+  })
+
+  it('leaves a game alone that gets another analysis and cards while its drills are built', async () => {
+    const fixture = scandinavian()
+    await seed(fixture)
+    const restored = { ...newCard({ ...strayCard('scandi01', 20) }, 1), reviews: 4 }
+    let overlap = true
+    const build: typeof buildDrills = (...args) => (overlap ? [] : buildDrills(...args))
+    // The other write lands between the read and the write of the sync.
+    const change = store.changeGameCards.bind(store)
+    vi.spyOn(store, 'changeGameCards').mockImplementationOnce(async (...args) => {
+      await store.saveAnalysis({ ...fixture.analysis, analysedAt: 9 }, 0, fixture.mistakes)
+      await store.putCards([restored])
+      return change(...args)
+    })
+    await store.putCards([strayCard('scandi01', 20)])
+    expect(await syncCards(store, { build })).toMatchObject({ completed: true, created: 0, deleted: 0 })
+    expect(await store.listCards()).toEqual([restored])
+
+    overlap = false
+    await syncCards(store, { build })
+    expect(await cardIds()).toEqual(drillIds(fixture))
+    expect(await store.getCard(restored.id)).toEqual(restored)
   })
 })

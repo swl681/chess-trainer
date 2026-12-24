@@ -2,6 +2,7 @@
 import { Chess } from 'chess.js'
 import { describe, expect, it } from 'vitest'
 import { BEFORE_BLUNDER_FEN } from '../__fixtures__/engine'
+import type { PositionEval } from '../analysis/types'
 import { winChance } from '../analysis/winChance'
 import { movesFromSan } from '../position'
 import type { LabelledMistake } from '../store'
@@ -1065,5 +1066,84 @@ describe('a missed mate in one with a slower mate left', () => {
     }
     expect(blunders({ mate: 4 })).toEqual([])
     expect(blunders({ cp: -800 })).toEqual([6])
+  })
+})
+
+describe('buildDrills with practised drills to keep', () => {
+  const ids = (fixture: DrillFixture, keep: string[] = []) =>
+    buildDrills(fixture.game, fixture.analysis, fixture.mistakes, new Set(keep)).map((drill) => drill.id)
+  /** Checks that `id` is built only when it is kept, next to the same other drills as before. */
+  const keeps = (fixture: DrillFixture, id: string) => {
+    const without = ids(fixture)
+    expect(without).not.toContain(id)
+    expect(ids(fixture, [id]).sort()).toEqual([...without, id].sort())
+  }
+  const never = (fixture: DrillFixture, id: string) => expect(ids(fixture, [id])).toEqual(ids(fixture))
+  /** The fixture with one or more evaluations replaced and its mistakes left as they are. */
+  const evaluated = (fixture: DrillFixture, change: Record<number, PositionEval>): DrillFixture => ({
+    ...fixture,
+    analysis: { ...fixture.analysis, evals: fixture.analysis.evals.map((old, index) => change[index] ?? old) },
+  })
+
+  it('keeps a better move that repeats an earlier answer', () => {
+    const evals = { 5: { mate: 1 }, 6: { mate: 1 }, 7: { mate: 4 }, 8: { mate: 1 }, 9: { mate: 4 } }
+    const fixture = drillFixture('missed01', 'e4 e5 Qh5 Nc6 Bc4 Nf6 d3 a6 a3', 'white', evals)
+    const [first, second] = ['find-better-move:missed01:6', 'find-better-move:missed01:8']
+    // One drill covers the mate that was missed twice: the practised one, whichever that is.
+    expect(ids(fixture)).toEqual([first])
+    expect(ids(fixture, [first])).toEqual([first])
+    expect(ids(fixture, [second])).toEqual([second])
+    expect(ids(fixture, [second, first])).toEqual([first, second])
+  })
+
+  it('keeps a better move that would no longer be picked for what it teaches', () => {
+    const id = 'find-better-move:scandi01:20'
+    keeps(withMistake(scandinavian(), 20, { severity: 'mistake', labels: [] }), id)
+    keeps(withMistake(scandinavian(), 20, { severity: 'inaccuracy' }), id)
+    // Without a best move, or on a move that is not flagged any more, there is no question.
+    never(withMistake(scandinavian(), 20, { bestMove: undefined }), id)
+    const fixture = scandinavian()
+    never({ ...fixture, mistakes: fixture.mistakes.filter((mistake) => mistake.ply !== 20) }, id)
+  })
+
+  it('keeps a threat that is on the board, whatever the labels', () => {
+    keeps(withMistake(scandinavian(), 24, { labels: [] }), 'spot-threat:scandi01:24')
+    never(scandinavian(), 'spot-threat:scandi01:6')
+  })
+
+  it('keeps a blunder that counts as an inaccuracy now, as long as it still hangs a piece', () => {
+    const id = 'safe-or-blunder:scandi01:20'
+    const inaccuracy = withMistake(scandinavian(), 20, { severity: 'inaccuracy' })
+    keeps(inaccuracy, id)
+    never(withMistake(inaccuracy, 20, { labels: [] }), id)
+  })
+
+  it('keeps a safe move that was not picked, whatever its rank and what follows', () => {
+    // 6. d3 (ply 8) is quiet and no opponent piece looks at it.
+    keeps(scandinavian(), 'safe-or-blunder:scandi01:8')
+    // The fixture picks one safe move. The others that pass are kept on top of it.
+    const picked = ids(scandinavian()).filter((id) => id.startsWith('safe-or-blunder') && !id.endsWith(':20'))
+    expect(picked).toHaveLength(1)
+    const other = ['safe-or-blunder:scandi01:2', 'safe-or-blunder:scandi01:18'].find((id) => !picked.includes(id))!
+    keeps(scandinavian(), other)
+    // Also in a game without any blunder to go with it.
+    const fixture = scandinavian()
+    const calm = { ...fixture, mistakes: fixture.mistakes.filter((mistake) => mistake.ply === 24) }
+    keeps(calm, 'safe-or-blunder:scandi01:2')
+  })
+
+  it('does not keep a safe move that is not safe', () => {
+    const id = 'safe-or-blunder:scandi01:8'
+    // Just under the loss of an inaccuracy is still fine, and at it is not.
+    keeps(evaluated(scandinavian(), { 9: { cp: -30 } }), id)
+    never(evaluated(scandinavian(), { 9: { cp: -40 } }), id)
+    never(evaluated(scandinavian(), { 9: { mate: -5 } }), id)
+    // In a lopsided position the pawns count, unless there was nothing better.
+    never(evaluated(scandinavian(), { 8: { cp: -1000 }, 9: { cp: -1150 } }), id)
+    keeps(evaluated(scandinavian(), { 8: { cp: -1000, best: 'd2d3' }, 9: { cp: -1150 } }), id)
+    // 11. Bf4 hangs a bishop, so it is not safe even if no mistake was stored for it.
+    const fixture = evaluated(scandinavian(), { 21: { cp: 20 } })
+    const unflagged = { ...fixture, mistakes: fixture.mistakes.filter((mistake) => mistake.ply !== 20) }
+    never(unflagged, 'safe-or-blunder:scandi01:20')
   })
 })

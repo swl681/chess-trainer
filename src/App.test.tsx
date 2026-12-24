@@ -536,7 +536,7 @@ it('says how many games will be checked again, and does so with the usual button
   expect(await analysis.findByText('2 of 3 games analysed.')).toBeInTheDocument()
   expect(
     analysis.getByText(
-      'The analysis has been improved, so 2 games will be checked again when you start it. Until then the earlier results and your drills stay in use.',
+      '2 games are due to be checked again. Until then the results and drills from them stay in use. Drills that no longer apply after the check will be removed.',
     ),
   ).toBeInTheDocument()
 
@@ -560,5 +560,5 @@ it('can start when every game is analysed but some are due to be checked again',
   expect(await analysis.findByText('1 of 1 game analysed.')).toBeInTheDocument()
   fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
   expect(await analysis.findByText(/^Game 1 of 1/)).toBeInTheDocument()
-  expect(analysis.getByText(/so 1 game will be checked again\. Until then/)).toBeInTheDocument()
+  expect(analysis.getByText(/^1 game is due to be checked again\. Until then the results and drills from it stay in use\. Drills that no longer apply after the check will be removed\.$/)).toBeInTheDocument()
 })

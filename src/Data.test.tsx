@@ -277,10 +277,10 @@ it('does not let a card sync under way write new cards over restored ones', asyn
   // The sync has found that the cards are missing and is about to write them.
   let release!: () => void
   const gate = new Promise<void>((resolve) => (release = resolve))
-  const original = GameStore.prototype.putCards
-  const put = vi.spyOn(GameStore.prototype, 'putCards').mockImplementationOnce(async function (this: GameStore, cards) {
+  const original = GameStore.prototype.changeGameCards
+  const put = vi.spyOn(GameStore.prototype, 'changeGameCards').mockImplementationOnce(async function (this: GameStore, ...args) {
     await gate
-    return original.call(this, cards)
+    return original.apply(this, args)
   })
   render(<App createEngine={vi.fn()} />)
   fireEvent.click(await screen.findByRole('link', { name: 'Train' }))

@@ -6,7 +6,7 @@ import type { MistakeLabel } from '../analysis/types'
 import type { StoredGame } from '../game'
 import type { GameStore } from '../store'
 import { buildDrills } from './drills'
-import { dueReviews, isNew, nextNewCard } from './scheduler'
+import { dueReviews, isNew, nextNewCard, practisedIds } from './scheduler'
 import type { Drill, DrillKind, ReviewCard } from './types'
 
 /** The most drills in one session. */
@@ -174,12 +174,12 @@ function positionOf(card: ReviewCard): string {
 
 /**
  * Every card that is due, each new one with the date of its game. Cards made
- * before the date was recorded, also those from an older backup, get it from
- * the stored game. Nothing is written, so no answer can be lost over it.
+ * before the date was recorded, also those from an older backup, and cards of
+ * a game that had no date then (0), get it from the stored game. Nothing is written, so no answer can be lost over it.
  */
 export async function loadDueCards(store: GameStore, now: number): Promise<ReviewCard[]> {
   const due = await store.listDueCards(now)
-  const undated = (card: ReviewCard) => isNew(card) && card.playedAt === undefined
+  const undated = (card: ReviewCard) => isNew(card) && !card.playedAt
   if (!due.some(undated)) return due
   const dates = await store.listGameDates()
   return due.map((card) => (undated(card) ? { ...card, playedAt: dates.get(card.gameId) ?? 0 } : card))
@@ -193,13 +193,10 @@ export async function loadDueCards(store: GameStore, now: number): Promise<Revie
 export function createDrillLoader(store: GameStore): DrillLoader {
   const games = new Map<string, Promise<{ game: StoredGame; drills: Map<string, Drill> } | undefined>>()
   async function loadGame(gameId: string) {
-    const [game, analysis, mistakes] = await Promise.all([
-      store.getGame(gameId),
-      store.getAnalysis(gameId),
-      store.listGameMistakes(gameId),
-    ])
+    const { game, analysis, mistakes, cards } = await store.readGameRecords(gameId)
     if (!game || !analysis || analysis.error !== undefined) return undefined
-    return { game, drills: new Map(buildDrills(game, analysis, mistakes).map((drill) => [drill.id, drill])) }
+    const drills = buildDrills(game, analysis, mistakes, practisedIds(cards))
+    return { game, drills: new Map(drills.map((drill) => [drill.id, drill])) }
   }
   return async (card) => {
     let loading = games.get(card.gameId)
