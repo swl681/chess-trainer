@@ -86,6 +86,12 @@ export interface ReviewCard {
   reviews: number
   createdAt: number
   lastReviewedAt?: number
+  /**
+   * Start time of the game, in milliseconds since the epoch. 0 when the game
+   * has no date. Absent on cards made before this was recorded: see
+   * `loadDueCards`, which looks it up.
+   */
+  playedAt?: number
 }
 
 /** The outcome of one attempt at a drill. */

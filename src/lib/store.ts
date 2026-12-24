@@ -260,6 +260,20 @@ export class GameStore {
     return games
   }
 
+  /**
+   * The start time of every stored game by game id, 0 when unknown. Read
+   * from the index alone, without the games themselves.
+   */
+  async listGameDates(): Promise<Map<string, number>> {
+    const dates = new Map<string, number>()
+    let cursor = await this.db.transaction('games').store.index('playedAt').openKeyCursor()
+    while (cursor) {
+      dates.set(cursor.primaryKey, cursor.key)
+      cursor = await cursor.continue()
+    }
+    return dates
+  }
+
   countGames(): Promise<number> {
     return this.db.count('games')
   }
@@ -524,7 +538,7 @@ export class GameStore {
    * at the same moment come in the order of their ids.
    *
    * There is no limit on purpose. A session is picked from the full list
-   * (see `pickSession`): a card that was never practised is due since it was
+   * (see `planSession`): a card that was never practised is due since it was
    * created, so in this order the unpractised cards come before most of the
    * practised ones, and a shortened list could hold no practised card at all.
    *

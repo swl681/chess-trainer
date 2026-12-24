@@ -45,14 +45,22 @@ export const MATURE_INTERVAL_DAYS = 21
 const MINUTE_MS = 60_000
 const DAY_MS = 86_400_000
 
-/**
- * The order in which kinds take turns in a session, see `pickSession`. A kind
- * that is not listed here comes after these.
- */
+const WEEK_MS = 7 * DAY_MS
+
+/** The order in which kinds take turns in a session, see `nextNewCard`. */
 const KIND_ORDER: readonly DrillKind[] = ['find-better-move', 'spot-threat', 'safe-or-blunder']
 
-/** The card of a drill that was never practised: due at once. */
-export function newCard(drill: Pick<Drill, 'id' | 'kind' | 'gameId' | 'ply'>, now: number): ReviewCard {
+/**
+ * The card of a drill that was never practised: due at once.
+ *
+ * @param playedAt Start time of the game, 0 when unknown. New cards are
+ *   practised newest game first.
+ */
+export function newCard(
+  drill: Pick<Drill, 'id' | 'kind' | 'gameId' | 'ply'>,
+  now: number,
+  playedAt?: number,
+): ReviewCard {
   return {
     id: drill.id,
     kind: drill.kind,
@@ -65,6 +73,7 @@ export function newCard(drill: Pick<Drill, 'id' | 'kind' | 'gameId' | 'ply'>, no
     lapses: 0,
     reviews: 0,
     createdAt: now,
+    ...(playedAt === undefined ? {} : { playedAt }),
   }
 }
 
@@ -105,43 +114,63 @@ export function isNew(card: ReviewCard): boolean {
   return card.reviews === 0
 }
 
-export interface SessionOptions {
-  /** The most cards in the session. */
-  size: number
-  /** The most never answered cards in the session. Defaults to `size`. */
-  newLimit?: number
+/**
+ * The cards that were answered before and are due, the most overdue first.
+ * Cards due at the same moment are ordered by id.
+ */
+export function dueReviews(cards: readonly ReviewCard[], now: number): ReviewCard[] {
+  return cards
+    .filter((card) => !isNew(card) && isDue(card, now))
+    .sort((a, b) => a.dueAt - b.dueAt || compareText(a.id, b.id))
 }
 
 /**
- * Chooses the cards to practise now, in the order to practise them. Only due
- * cards are chosen, and the same input always gives the same session.
+ * The never answered card to practise next, or nothing when there is none.
+ * The same input always gives the same card, in whatever order it arrives.
  *
- * 1. Cards that were answered before and are due, the most overdue first.
- *    Cards due at the same moment are ordered by id.
- * 2. Then cards that were never answered, as far as `size` and `newLimit`
- *    allow. The oldest come first, and cards created at the same moment are
- *    ordered by game, then by ply. So that one session does not consist of a
- *    single kind of drill, the kinds take turns: the first card of each kind
- *    in the order find-better-move, spot-threat, safe-or-blunder, then the
- *    second card of each kind, and so on. A kind that has run out is skipped.
+ * 1. Cards of the newest week of games come first, counted back from `now`
+ *    in steps of seven days. Cards of games without a date come last.
+ * 2. Within a week the kinds take turns: the kind with the fewest cards in
+ *    `taken` comes first, and on a tie the order is find-better-move,
+ *    spot-threat, safe-or-blunder.
+ * 3. Within a kind the newest game comes first, then the order is by game id,
+ *    ply and card id.
  *
- * Give it every due card, for example all of `GameStore.listDueCards`, and
- * not a shortened list. Never answered cards are due since they were
- * created, so a list cut off by due time can consist of them alone and leave
- * out the overdue cards that belong first.
+ * The week comes before the kind so that a kind that has run out in the
+ * recent games does not bring in old games while recent cards still wait.
  *
- * The given array is not changed.
+ * @param taken The new cards that are already in the session.
  */
-export function pickSession(cards: ReviewCard[], now: number, options: SessionOptions): ReviewCard[] {
-  const size = Math.max(0, Math.floor(options.size))
-  const due = cards.filter((card) => isDue(card, now))
-  const overdue = due.filter((card) => !isNew(card)).sort((a, b) => a.dueAt - b.dueAt || compareText(a.id, b.id))
-  const session = overdue.slice(0, size)
+export function nextNewCard(
+  cards: readonly ReviewCard[],
+  now: number,
+  taken: readonly Pick<ReviewCard, 'kind'>[] = [],
+): ReviewCard | undefined {
+  const used = (kind: DrillKind) => taken.filter((card) => card.kind === kind).length
+  const turns = new Map(KIND_ORDER.map((kind, index) => [kind, used(kind) * KIND_ORDER.length + index]))
+  const turn = (card: ReviewCard) => turns.get(card.kind) ?? Infinity
+  let best: ReviewCard | undefined
+  for (const card of cards) {
+    if (!isNew(card) || !isDue(card, now)) continue
+    if (!best || compareNew(card, best) < 0) best = card
+  }
+  return best
 
-  const newLimit = Math.max(0, Math.floor(options.newLimit ?? size))
-  const room = Math.min(newLimit, size - session.length)
-  if (room > 0) session.push(...interleaveKinds(due.filter(isNew)).slice(0, room))
-  return session
+  function compareNew(a: ReviewCard, b: ReviewCard): number {
+    return (
+      compareNumber(weeksAgo(a, now), weeksAgo(b, now)) ||
+      compareNumber(turn(a), turn(b)) ||
+      compareNumber(b.playedAt || 0, a.playedAt || 0) ||
+      compareText(a.gameId, b.gameId) ||
+      a.ply - b.ply ||
+      compareText(a.id, b.id)
+    )
+  }
+}
+
+/** Whole weeks since the game of the card. A game without a date is infinitely old. */
+function weeksAgo(card: ReviewCard, now: number): number {
+  return card.playedAt ? Math.max(0, Math.floor((now - card.playedAt) / WEEK_MS)) : Infinity
 }
 
 /** How many cards are in each state, for display. */
@@ -176,25 +205,9 @@ export function summarise(cards: ReviewCard[], now: number): CardSummary {
   return summary
 }
 
-/** Orders cards oldest first and lets the kinds take turns, see `pickSession`. */
-function interleaveKinds(cards: ReviewCard[]): ReviewCard[] {
-  const byKind = new Map<DrillKind, ReviewCard[]>(KIND_ORDER.map((kind) => [kind, []]))
-  const sorted = [...cards].sort(
-    (a, b) => a.createdAt - b.createdAt || compareText(a.gameId, b.gameId) || a.ply - b.ply || compareText(a.id, b.id),
-  )
-  for (const card of sorted) {
-    const queue = byKind.get(card.kind)
-    if (queue) queue.push(card)
-    else byKind.set(card.kind, [card])
-  }
-  const queues = [...byKind.values()]
-  const result: ReviewCard[] = []
-  for (let turn = 0; result.length < sorted.length; turn++) {
-    for (const queue of queues) {
-      if (turn < queue.length) result.push(queue[turn])
-    }
-  }
-  return result
+/** Like subtraction, but also right for two infinite numbers. */
+function compareNumber(a: number, b: number): number {
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 /** Compares by code units, so the order does not depend on the browser's language. */

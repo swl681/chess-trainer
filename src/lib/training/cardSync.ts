@@ -250,7 +250,7 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
     for (const drill of drills) {
       // Looked up again just before writing, so a card another tab has made
       // and perhaps already answered is not overwritten.
-      if (!have.has(drill.id) && !(await store.getCard(drill.id))) fresh.push(newCard(drill, time))
+      if (!have.has(drill.id) && !(await store.getCard(drill.id))) fresh.push(newCard(drill, time, game.playedAt))
     }
     if (fresh.length > 0) await store.putCards(fresh)
     result.created += fresh.length
