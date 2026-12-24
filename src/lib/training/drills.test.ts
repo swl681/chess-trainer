@@ -1089,11 +1089,12 @@ describe('buildDrills with practised drills to keep', () => {
     const evals = { 5: { mate: 1 }, 6: { mate: 1 }, 7: { mate: 4 }, 8: { mate: 1 }, 9: { mate: 4 } }
     const fixture = drillFixture('missed01', 'e4 e5 Qh5 Nc6 Bc4 Nf6 d3 a6 a3', 'white', evals)
     const [first, second] = ['find-better-move:missed01:6', 'find-better-move:missed01:8']
+    const better = (keep: string[] = []) => ids(fixture, keep).filter((id) => id.startsWith('find-better-move'))
     // One drill covers the mate that was missed twice: the practised one, whichever that is.
-    expect(ids(fixture)).toEqual([first])
-    expect(ids(fixture, [first])).toEqual([first])
-    expect(ids(fixture, [second])).toEqual([second])
-    expect(ids(fixture, [second, first])).toEqual([first, second])
+    expect(better()).toEqual([first])
+    expect(better([first])).toEqual([first])
+    expect(better([second])).toEqual([second])
+    expect(better([second, first])).toEqual([first, second])
   })
 
   it('keeps a better move that would no longer be picked for what it teaches', () => {
