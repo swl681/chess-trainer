@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AnalysisPanel } from './components/AnalysisPanel'
+import { AnalysisPanel, WORTH_A_SESSION } from './components/AnalysisPanel'
 import { ProgressView } from './components/dashboard/ProgressView'
 import { DataPanel } from './components/DataPanel'
 import { GameList, SHOWN } from './components/GameList'
@@ -26,7 +26,7 @@ import {
   type StoredMistake,
 } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
-import { isDue } from './lib/training/scheduler'
+import { sessionLength } from './lib/training/sessionLength'
 import { viewFromHash, type View } from './lib/view'
 
 /** Everything the screen shows that comes from storage. */
@@ -133,7 +133,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
       return same ? old : progress
     })
   }, [])
-  /** How many drills could be practised now. */
+  /** How many drills a session started now would have. */
   const [ready, setReady] = useState(0)
   const drillsReady = useRef(0)
   /** Counts up when a session is asked for from another screen. */
@@ -289,12 +289,9 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   useEffect(() => {
     if (!store) return
     let cancelled = false
-    store
-      .listCards()
-      .then((cards) => {
+    sessionLength(store, Date.now())
+      .then((count) => {
         if (cancelled) return
-        const now = Date.now()
-        const count = cards.filter((card) => isDue(card, now)).length
         drillsReady.current = count
         setReady(count)
       })
@@ -312,12 +309,12 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   }, [store, sync.version, inSession])
 
   // Training can begin while the analysis goes on: games that are finished
-  // give their drills at once until there are some, and now and then after that.
+  // give their drills at once until there are enough, and now and then after that.
   const lastRunningSync = useRef(0)
   const gamesDone = analysing?.done ?? 0
   useEffect(() => {
     if (gamesDone === 0) return
-    if (drillsReady.current > 0 && Date.now() - lastRunningSync.current < RUNNING_SYNC_MS) return
+    if (drillsReady.current >= WORTH_A_SESSION && Date.now() - lastRunningSync.current < RUNNING_SYNC_MS) return
     lastRunningSync.current = Date.now()
     syncNow()
   }, [gamesDone, syncNow])
