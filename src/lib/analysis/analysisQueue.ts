@@ -212,12 +212,12 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
           // about it, and its review cards. Saving that again marks it as done.
           const earlier = await store.getAnalysis(game.id)
           if (earlier && earlier.error === undefined) {
-            saved = await store.saveAnalysis(
-              earlier,
-              game.playedAt,
-              await store.listGameMistakes(game.id),
-              game,
+            // The side can have become known after that analysis, which then
+            // flagged the moves of both players.
+            const mistakes = (await store.listGameMistakes(game.id)).filter(
+              (mistake) => game.userColor === undefined || (mistake.color === 'w') === (game.userColor === 'white'),
             )
+            saved = await store.saveAnalysis(earlier, game.playedAt, mistakes, game)
           } else {
             saved = await store.saveAnalysis(
               { gameId: game.id, source: 'engine', evals: [], analysedAt: Date.now(), error: failure },

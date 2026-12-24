@@ -12,6 +12,7 @@ import {
 } from '../__fixtures__/engine'
 import { GameStore } from '../store'
 import { newCard } from '../training/scheduler'
+import { analyseGame } from './analyseGame'
 import { EngineFailedError, runAnalysisQueue, type QueueProgress } from './analysisQueue'
 import type { FlaggedMove, MistakeLabel, PositionEval } from './types'
 
@@ -560,6 +561,27 @@ describe('runAnalysisQueue with analyses made by earlier rules', () => {
     expect(await store.listGameMistakes('old')).toHaveLength(1)
     expect((await store.getAnalysis('broken'))?.error).toContain('cannot be replayed')
     expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 0, skipped: 0, stopped: false })
+  })
+
+  it.each([
+    ['white', [6]],
+    ['black', [5]],
+    [undefined, [5, 6]],
+  ] as const)('keeps only the mistakes of the side that is known, %s, when the new analysis fails', async (side, plies) => {
+    await store.addGames([{ ...GAMES[0], userColor: side }])
+    // Made while the side was unknown, so the moves of both players are flagged.
+    const { analysis, mistakes } = await analyseGame(GAMES[0], { getEngine: () => fakeEngine(scholarsMateScript) })
+    const theirs = { ...mistakes[0], ply: 6, color: 'w' as const }
+    await store.saveAnalysis(analysis, 0, [mistakes[0], theirs].map((mistake) => ({ ...mistake, labels: [] })))
+    await ageAnalyses()
+
+    const { createEngine } = factory((_fen, _call, engineNumber) => {
+      if (engineNumber < 3) throw new Error('Engine worker failed')
+      return { cp: 0 }
+    })
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 1, skipped: 1, stopped: false })
+    expect((await store.listGameMistakes('old')).map((mistake) => mistake.ply)).toEqual(plies)
+    expect((await store.getAnalysis('old'))?.error).toBeUndefined()
   })
 
   it('keeps the earlier analysis and the cards of a game that cannot be checked again', async () => {

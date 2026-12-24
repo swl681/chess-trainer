@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { BackupError, backupFileName, buildBackup, parseBackup, type Backup } from '../lib/backup'
 import { downloadFile, saveFile } from '../lib/saveFile'
-import { BACKUP_SETTING, type GameOwner, type GameStore, type RestoreResult } from '../lib/store'
+import { BACKUP_SETTING, type GameOwner, type GameStore, type RemoveResult, type RestoreResult } from '../lib/store'
 
 /** From this many practised drills on, the panel points out that there is no backup. */
 const PROGRESS_WORTH_KEEPING = 5
@@ -48,8 +48,8 @@ interface Props {
   typesPending: boolean
   /** Merges a checked backup into the stored data. */
   onRestore: (backup: Backup) => Promise<RestoreResult>
-  /** Deletes the games of one player, see `GameStore.removeOwner`. Resolves to how many there were. */
-  onRemove: (key: string | null) => Promise<number>
+  /** Deletes the games of one player, see `GameStore.removeOwner`. */
+  onRemove: (key: string | null) => Promise<RemoveResult>
 }
 
 /** What is stored in this browser: backup, restore, and removing the games of one player. */
@@ -144,8 +144,9 @@ export function DataPanel({ store, active, revision, importing, inSession, types
     setConfirming(null)
     setStatus({ kind: 'working', message: 'Removing the games…' })
     try {
-      const removed = await onRemove(owner.key)
-      setStatus({ kind: 'done', message: `${count(removed, 'game')} removed.` })
+      const { removed, handedOver } = await onRemove(owner.key)
+      const moved = handedOver > 0 ? ` ${count(handedOver, 'game')} kept for the other player.` : ''
+      setStatus({ kind: 'done', message: `${count(removed, 'game')} removed.${moved}` })
     } catch {
       setStatus({ kind: 'error', message: 'The games could not be removed. Nothing was changed. Try again.' })
     }
@@ -269,12 +270,14 @@ export function DataPanel({ store, active, revision, importing, inSession, types
             goes too
             {confirming.drills > 0 &&
               `, with ${count(confirming.drills, 'drill')} and your progress on ${confirming.practised.toLocaleString()} of them`}
-            . This cannot be undone. Save a backup first if you may want
-            them back.
+            .
+            {confirming.shared > 0 &&
+              ` ${count(confirming.shared, 'game')} against another player stored here will stay as ${confirming.shared === 1 ? 'a game' : 'games'} of that player, to be analysed again.`}{' '}
+            This cannot be undone. Save a backup first if you may want them back.
           </p>
           <div className="actions">
             <button type="button" disabled={working} onClick={() => void remove(confirming)}>
-              Remove {count(confirming.games, 'game')}
+              Remove {count(confirming.games - confirming.shared, 'game')}
             </button>
             <button type="button" className="secondary" onClick={() => setConfirming(null)}>
               Keep them
