@@ -1,4 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { ANALYSIS_RULES } from './analysis/rules'
 import type { FlaggedMove, GameAnalysis, GamePhase, MistakeLabel, Severity } from './analysis/types'
 import type { StoredGame } from './game'
 import type { ReviewCard } from './training/types'
@@ -12,6 +13,14 @@ import type { ReviewCard } from './training/types'
 export interface StoredAnalysis extends GameAnalysis {
   /** Why the game could not be analysed. Absent for a normal analysis. */
   error?: string
+  /**
+   * The `ANALYSIS_RULES` the analysis was made with, set by `saveAnalysis`.
+   * Absent on analyses made before this was recorded and on those marked as
+   * out of date. Anything but the current number means that the game is due
+   * to be analysed again. Until then its analysis, mistakes and review cards
+   * stay in use.
+   */
+  rules?: number
 }
 
 /** A flagged move together with what was worked out about it. */
@@ -76,6 +85,12 @@ interface Schema extends DBSchema {
     indexes: {
       /** Only the analyses that failed: records without `error` are not indexed. */
       error: string
+      /**
+       * `[rules, analysedAt]`. Analyses without `rules` are not indexed, so a
+       * key cursor over the current number walks exactly the analyses that
+       * are up to date, with the time each was made, without reading them.
+       */
+      rules: [number, number]
     }
   }
   mistakes: {
@@ -103,9 +118,15 @@ interface Schema extends DBSchema {
 
 /**
  * Database version. Version 1 has `games` and `settings`. Version 2 adds
- * `analyses` and `mistakes`. Version 3 adds `cards`.
+ * `analyses` and `mistakes`. Version 3 adds `cards`. Version 4 adds the
+ * `rules` index on `analyses`.
  */
-const DB_VERSION = 3
+const DB_VERSION = 4
+
+/** The part of the `rules` index that holds the analyses made with the current rules. */
+function currentRules(): IDBKeyRange {
+  return IDBKeyRange.bound([ANALYSIS_RULES, -Infinity], [ANALYSIS_RULES, Infinity])
+}
 
 export interface ImportedRange {
   count: number
@@ -136,7 +157,7 @@ export class GameStore {
       blocked() {
         options.onBlocked?.()
       },
-      upgrade(database, oldVersion) {
+      upgrade(database, oldVersion, _newVersion, tx) {
         if (oldVersion < 1) {
           const games = database.createObjectStore('games', { keyPath: 'id' })
           games.createIndex('playedAt', 'playedAt')
@@ -155,6 +176,9 @@ export class GameStore {
           const cards = database.createObjectStore('cards', { keyPath: 'id' })
           cards.createIndex('due', 'dueAt')
           cards.createIndex('game', ['gameId', 'ply'])
+        }
+        if (oldVersion < 4) {
+          tx.objectStore('analyses').createIndex('rules', ['rules', 'analysedAt'])
         }
       },
       // A newer version of the app in another tab wants to upgrade the
@@ -295,7 +319,7 @@ export class GameStore {
         await stored.delete(old.primaryKey)
         old = await old.continue()
       }
-      await tx.objectStore('analyses').put(analysis)
+      await tx.objectStore('analyses').put({ ...analysis, rules: ANALYSIS_RULES })
       const newPlies = new Set<number>()
       for (const mistake of mistakes) {
         await stored.put({ ...mistake, id: `${gameId}:${mistake.ply}`, gameId, playedAt })
@@ -330,15 +354,25 @@ export class GameStore {
     return this.db.count('analyses')
   }
 
+  /** Analysed games that are due to be analysed again: see `StoredAnalysis.rules`. */
+  async countOutdatedAnalyses(): Promise<number> {
+    const store = this.db.transaction('analyses').store
+    const [all, current] = await Promise.all([store.count(), store.index('rules').count(currentRules())])
+    return all - current
+  }
+
   /** Games whose analysis was given up: see `StoredAnalysis.error`. */
   countFailedAnalyses(): Promise<number> {
     return this.db.countFromIndex('analyses', 'error')
   }
 
-  /** Stored games that have no analysis yet, newest first. */
+  /**
+   * Stored games that have no analysis made with the current rules, newest
+   * first: those never analysed and those due to be analysed again.
+   */
   async listUnanalysedGames(limit?: number): Promise<StoredGame[]> {
     const tx = this.db.transaction(['games', 'analyses'])
-    const analysed = new Set(await tx.objectStore('analyses').getAllKeys())
+    const analysed = new Set(await tx.objectStore('analyses').index('rules').getAllKeys(currentRules()))
     const games = tx.objectStore('games')
     // Only keys are walked, so analysed games are never read from disk.
     const ids: string[] = []

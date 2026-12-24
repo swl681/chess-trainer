@@ -4,6 +4,7 @@ import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { openDB, type IDBPDatabase } from 'idb'
 import type { FlaggedMove, GameAnalysis, Severity } from './analysis/types'
+import { ANALYSIS_RULES } from './analysis/rules'
 import type { StoredGame } from './game'
 import { GameStore, type LabelledMistake } from './store'
 import { newCard, pickSession } from './training/scheduler'
@@ -195,8 +196,8 @@ describe('GameStore upgrade from version 1', () => {
   })
 
   it('closes when a later version of the app upgrades the database in another tab', async () => {
-    const later = await openDB('chess-trainer', 4)
-    expect(later.version).toBe(4)
+    const later = await openDB('chess-trainer', 5)
+    expect(later.version).toBe(5)
     later.close()
     await expect(store.countGames()).rejects.toThrow()
   })
@@ -248,7 +249,7 @@ describe('GameStore analyses', () => {
   it('saves an analysis with its mistakes and reads them back', async () => {
     await store.saveAnalysis(analysis('b'), 200, [mistake(3, 'mistake', ['hung-piece']), mistake(11)])
 
-    expect(await store.getAnalysis('b')).toEqual(analysis('b'))
+    expect(await store.getAnalysis('b')).toEqual({ ...analysis('b'), rules: ANALYSIS_RULES })
     expect(await store.getAnalysis('a')).toBeUndefined()
     expect(await store.listGameMistakes('b')).toEqual([
       { ...mistake(3, 'mistake', ['hung-piece']), id: 'b:3', gameId: 'b', playedAt: 200 },
@@ -283,7 +284,7 @@ describe('GameStore analyses', () => {
     const second = { ...analysis('a'), depth: 14, analysedAt: 2 }
     await store.saveAnalysis(second, 100, [mistake(5, 'inaccuracy'), mistake(7)])
 
-    expect(await store.getAnalysis('a')).toEqual(second)
+    expect(await store.getAnalysis('a')).toEqual({ ...second, rules: ANALYSIS_RULES })
     expect((await store.listGameMistakes('a')).map((m) => [m.ply, m.severity])).toEqual([
       [5, 'inaccuracy'],
       [7, 'blunder'],
@@ -311,7 +312,7 @@ describe('GameStore analyses', () => {
     await expect(store.saveAnalysis(second, 100, [mistake(3), unstorable])).rejects.toThrow()
 
     // The first analysis and its mistakes are still there, whole.
-    expect(await store.getAnalysis('a')).toEqual(analysis('a'))
+    expect(await store.getAnalysis('a')).toEqual({ ...analysis('a'), rules: ANALYSIS_RULES })
     expect((await store.listGameMistakes('a')).map((m) => m.ply)).toEqual([1, 5])
 
     // The same holds for a game that had no analysis before.
@@ -363,7 +364,7 @@ describe('GameStore analyses', () => {
     // The game waits for analysis again, first in line.
     expect(await store.listUnanalysedGames(1)).toEqual([lichessCopy])
     // A duplicate that replaced nothing keeps its analysis.
-    expect(await store.getAnalysis('a')).toEqual(analysis('a'))
+    expect(await store.getAnalysis('a')).toEqual({ ...analysis('a'), rules: ANALYSIS_RULES })
     expect((await store.listMistakes()).map((m) => m.id)).toEqual(['a:2'])
     expect(await store.countMistakesBySeverity()).toEqual({ blunder: 1, mistake: 0, inaccuracy: 0 })
   })
@@ -378,7 +379,7 @@ describe('GameStore analyses', () => {
     await expect(store.addGames([game('p', 400, 'testuser'), broken])).rejects.toThrow()
 
     expect((await store.listGames(1))[0]).toEqual(pgnCopy)
-    expect(await store.getAnalysis('p')).toEqual(analysis('p'))
+    expect(await store.getAnalysis('p')).toEqual({ ...analysis('p'), rules: ANALYSIS_RULES })
     expect((await store.listGameMistakes('p')).map((m) => m.id)).toEqual(['p:1'])
   })
 
@@ -462,7 +463,7 @@ describe('GameStore analyses', () => {
   })
 })
 
-describe('GameStore upgrade to version 3', () => {
+describe('GameStore upgrade to the current version', () => {
   beforeEach(() => {
     store.close()
     globalThis.indexedDB = new IDBFactory()
@@ -491,9 +492,41 @@ describe('GameStore upgrade to version 3', () => {
     upgraded.close()
 
     const raw = await openDB('chess-trainer')
-    expect(raw.version).toBe(3)
+    expect(raw.version).toBe(4)
     expect([...raw.objectStoreNames]).toEqual(['analyses', 'cards', 'games', 'mistakes', 'settings'])
     raw.close()
+  })
+
+  it('upgrades a version 3 database: old analyses are redone and keep the cards that still apply', async () => {
+    const old = await openDB('chess-trainer', 3, {
+      upgrade(database) {
+        createVersion1(database)
+        createVersion2(database)
+        const cards = database.createObjectStore('cards', { keyPath: 'id' })
+        cards.createIndex('due', 'dueAt')
+        cards.createIndex('game', ['gameId', 'ply'])
+      },
+    })
+    await old.put('games', game('a', 100, 'testuser'))
+    await old.put('analyses', analysis('a'))
+    for (const ply of [3, 9]) await old.put('mistakes', { ...mistake(ply), id: `a:${ply}`, gameId: 'a', playedAt: 100 })
+    const trained = { ...card('a', 3, 50), reviews: 5, streak: 4 }
+    await old.put('cards', trained)
+    await old.put('cards', card('a', 9, 50))
+    old.close()
+
+    const upgraded = await GameStore.open()
+    expect((await upgraded.listUnanalysedGames()).map((g) => g.id)).toEqual(['a'])
+    expect(await upgraded.countOutdatedAnalyses()).toBe(1)
+    // Everything stays in use until the game is analysed again.
+    expect(await upgraded.listGameMistakes('a')).toHaveLength(2)
+    expect(await upgraded.countCards()).toBe(2)
+
+    await upgraded.saveAnalysis(analysis('a'), 100, [mistake(3)])
+    expect(await upgraded.listUnanalysedGames()).toEqual([])
+    expect(await upgraded.countOutdatedAnalyses()).toBe(0)
+    expect(await upgraded.listCards()).toEqual([trained])
+    upgraded.close()
   })
 
   it('upgrades a version 2 database that holds data and keeps all of it', async () => {
@@ -522,7 +555,9 @@ describe('GameStore upgrade to version 3', () => {
     expect(await upgraded.getAnalysis('a')).toEqual(analysis('a'))
     expect(await upgraded.countAnalysedGames()).toBe(2)
     expect(await upgraded.countFailedAnalyses()).toBe(1)
-    expect((await upgraded.listUnanalysedGames()).map((g) => g.id)).toEqual(['c'])
+    // Analyses from before the rules were recorded are due to be made again.
+    expect((await upgraded.listUnanalysedGames()).map((g) => g.id)).toEqual(['c', 'b', 'a'])
+    expect(await upgraded.countOutdatedAnalyses()).toBe(2)
     expect(await upgraded.listGameMistakes('a')).toEqual([first, second])
     expect((await upgraded.listMistakes()).map((m) => m.id)).toEqual(['a:9', 'a:3'])
     expect(await upgraded.countMistakesBySeverity()).toEqual({ blunder: 1, mistake: 1, inaccuracy: 0 })
@@ -544,7 +579,7 @@ describe('GameStore upgrade to version 3', () => {
     again.close()
 
     const raw = await openDB('chess-trainer')
-    expect(raw.version).toBe(3)
+    expect(raw.version).toBe(4)
     const cards = raw.transaction('cards').store
     expect(cards.keyPath).toBe('id')
     expect([...cards.indexNames]).toEqual(['due', 'game'])
@@ -897,7 +932,7 @@ describe('GameStore cards and their source', () => {
     await expect(failOnSecondCardDelete(() => store.saveAnalysis(second, 100, [mistake(5)]))).rejects.toThrow('disk is full')
 
     expect(await store.listCards()).toEqual([card('a', 1), card('a', 5), card('a', 9)])
-    expect(await store.getAnalysis('a')).toEqual(analysis('a'))
+    expect(await store.getAnalysis('a')).toEqual({ ...analysis('a'), rules: ANALYSIS_RULES })
     expect((await store.listGameMistakes('a')).map((m) => m.ply)).toEqual([1, 5, 9])
     // Without the error the same call goes through.
     await store.saveAnalysis(second, 100, [mistake(5)])
@@ -914,7 +949,7 @@ describe('GameStore cards and their source', () => {
 
     expect(await store.listCards()).toEqual([card('p', 1), card('p', 4)])
     expect(await store.getGame('p')).toEqual(pgnCopy)
-    expect(await store.getAnalysis('p')).toEqual(analysis('p'))
+    expect(await store.getAnalysis('p')).toEqual({ ...analysis('p'), rules: ANALYSIS_RULES })
     expect((await store.listGameMistakes('p')).map((m) => m.ply)).toEqual([1, 4])
   })
 
