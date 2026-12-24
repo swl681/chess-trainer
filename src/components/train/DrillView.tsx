@@ -1,6 +1,7 @@
 import { Chess } from 'chess.js'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Engine } from '../../lib/analysis/types'
+import { matesInOne } from '../../lib/classify/board'
 import { legalMove } from '../../lib/training/drills'
 import { judgeFindBetterMove, judgeSafeOrBlunder, judgeSpotThreat } from '../../lib/training/judge'
 import type { SessionItem } from '../../lib/training/session'
@@ -78,9 +79,10 @@ function FindBetterMove({
   const solved = last?.result.correct === true
 
   async function judge(uci: Uci): Promise<DrillResult> {
-    // The stored best move, a mate and the move played need no engine.
+    // The stored best move, a mate and the move played need no engine. Nor
+    // does any move when there is a mate in one: only a mating move is right.
     const quick = await judgeFindBetterMove(drill, uci)
-    if (quick.correct || uci === drill.playedUci) return quick
+    if (quick.correct || uci === drill.playedUci || matesInOne(new Chess(drill.fen)).length > 0) return quick
     const controller = new AbortController()
     abort.current = controller
     return judgeFindBetterMove(drill, uci, await getEngine(), { signal: controller.signal })

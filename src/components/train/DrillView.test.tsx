@@ -1,10 +1,10 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { scandinavian } from '../../lib/training/drillFixtures'
 import { buildDrills } from '../../lib/training/drills'
 import { newCard } from '../../lib/training/scheduler'
 import type { SessionItem } from '../../lib/training/session'
-import type { DrillKind } from '../../lib/training/types'
+import type { DrillKind, FindBetterMoveDrill } from '../../lib/training/types'
 import { ANSWER_GUARD_MS, DrillView } from './DrillView'
 
 function item(kind: DrillKind, ply: number): SessionItem {
@@ -112,4 +112,39 @@ it('keeps the answer buttons and Next in different places of one row', () => {
   // The same row, now with Next alone, which the style sheet puts in the third place.
   expect(Array.from(row.children, (child) => child.textContent)).toEqual(['Next'])
   expect(screen.getByRole('button', { name: 'Next' })).toHaveClass('drill-next')
+})
+
+it('judges a wrong move in a mate in one drill without starting the engine', async () => {
+  const base = item('find-better-move', 20)
+  const drill: FindBetterMoveDrill = {
+    id: 'find-better-move:g:0',
+    kind: 'find-better-move',
+    gameId: 'g',
+    ply: 0,
+    orientation: 'white',
+    labels: ['missed-mate'],
+    fen: '6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1',
+    playedUci: 'a1a7',
+    playedSan: 'Ra7',
+    bestUci: 'a1a8',
+  }
+  const getEngine = vi.fn(() => Promise.reject(new Error('no engine')))
+  const onAnswer = vi.fn()
+  render(
+    <DrillView
+      item={{ ...base, drill, card: newCard(drill, 0) }}
+      number={1}
+      total={1}
+      getEngine={getEngine}
+      onEngineFailed={vi.fn()}
+      guardMs={0}
+      onAnswer={onAnswer}
+      onNext={vi.fn()}
+      onEnd={vi.fn()}
+    />,
+  )
+  await act(async () => play('h3'))
+  expect(getEngine).not.toHaveBeenCalled()
+  expect(onAnswer.mock.calls).toEqual([[false]])
+  expect(screen.getByText('That misses a mate in one. The best move was Ra8#.')).toBeInTheDocument()
 })
