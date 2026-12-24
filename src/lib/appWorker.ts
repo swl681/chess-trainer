@@ -17,8 +17,11 @@ export interface AppWorkerOptions {
   container: ServiceWorkerContainer
   /** The version of the build the page is from. */
   version: string
-  /** Called when a version other than that of this page is ready to be used. */
-  onUpdate: () => void
+  /**
+   * Called with true when a version other than that of this page is ready to
+   * be used, and with false when the version of this page has taken over.
+   */
+  onUpdate: (ready: boolean) => void
   /** Reloads the page. */
   reload: () => void
   /** False when the user asked the browser to save data: the engine is then kept only once it was used. */
@@ -74,19 +77,30 @@ export function runAppWorker({ container, version, onUpdate, reload, keepEngine 
     worker?.postMessage({ type: 'running', version, keepEngine: keepEngine && engineSoon })
   }
 
-  const lookAt = async (worker: ServiceWorker | null | undefined) => {
-    if (!worker) return
+  /** Judges the worker that waits, unless a later one is on its way in and will take its place. */
+  const lookAtWaiting = async () => {
+    const worker = registration?.waiting
+    if (!worker || registration?.installing) return
     const found = await versionOf(worker)
-    if (stopped || found === null) return
-    if (found !== version) onUpdate()
-    else if (worker === registration?.waiting) worker.postMessage({ type: 'activate' })
+    if (stopped || found === null || registration?.installing || worker !== registration?.waiting) return
+    if (found === version) worker.postMessage({ type: 'activate' })
+    else onUpdate(true)
   }
 
   const onFound = () => {
     const worker = registration?.installing
     worker?.addEventListener('statechange', () => {
-      if (worker.state === 'installed') void lookAt(registration?.waiting)
+      if (worker.state === 'installed') void lookAtWaiting()
     })
+  }
+
+  const lookAtController = async () => {
+    const worker = container.controller
+    if (!worker) return
+    const found = await versionOf(worker)
+    if (stopped || found === null || worker !== container.controller) return
+    onUpdate(found !== version)
+    if (found === version) void lookAtWaiting()
   }
 
   const onTakeOver = () => {
@@ -95,7 +109,7 @@ export function runAppWorker({ container, version, onUpdate, reload, keepEngine 
       return
     }
     // Another window changed to the new version, or the worker of this version took over.
-    void lookAt(container.controller)
+    void lookAtController()
     report()
   }
 
@@ -120,8 +134,10 @@ export function runAppWorker({ container, version, onUpdate, reload, keepEngine 
       registration = found
       found.addEventListener('updatefound', onFound)
       onFound()
-      void lookAt(found.waiting)
       report()
+      // This page can be newer than the worker that waits. So the server is
+      // asked first whether there is a later one.
+      return found.update().then(lookAtWaiting, lookAtWaiting)
     })
     .catch(() => {
       // Without a worker the app only needs the connection to start.

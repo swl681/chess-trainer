@@ -42,10 +42,10 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function start(keepEngine = true) {
+async function start(version = 'one', keepEngine = true) {
   running = runAppWorker({
     container: container as unknown as ServiceWorkerContainer,
-    version: 'one',
+    version,
     onUpdate,
     reload,
     keepEngine,
@@ -76,6 +76,44 @@ it('offers a new version when one is waiting, and reloads only after the user as
   expect(reload).toHaveBeenCalledTimes(1)
 })
 
+it('reloads after 3 seconds when the new worker does not take over', async () => {
+  registration.waiting = new FakeWorker('two')
+  await start()
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled())
+  vi.useFakeTimers()
+  running.update()
+  vi.advanceTimersByTime(2900)
+  expect(reload).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(200)
+  expect(reload).toHaveBeenCalledTimes(1)
+})
+
+it('says nothing about a waiting worker while a later one is on its way, or before it has asked for one', async () => {
+  // Version two waits, and this page is already of version three.
+  const two = (registration.waiting = new FakeWorker('two'))
+  container.controller = new FakeWorker('one')
+  registration.update.mockImplementation(async () => {
+    registration.installing = new FakeWorker('three')
+    registration.dispatchEvent(new Event('updatefound'))
+  })
+  await start('three')
+  await settle()
+  expect(registration.update).toHaveBeenCalledTimes(1)
+  expect(two.messages).toEqual([])
+  expect(onUpdate).not.toHaveBeenCalled()
+})
+
+it('takes the notice back when the version of the page takes over', async () => {
+  registration.waiting = new FakeWorker('two')
+  container.controller = new FakeWorker('one')
+  await start('three')
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenLastCalledWith(true))
+  registration.waiting = null
+  container.controller = new FakeWorker('three')
+  container.dispatchEvent(new Event('controllerchange'))
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenLastCalledWith(false))
+})
+
 it('notices a new version that comes in while the page is open', async () => {
   container.controller = new FakeWorker('one')
   await start()
@@ -99,7 +137,7 @@ it('lets the worker of its own version take over without a question', async () =
   container.controller = waiting
   container.dispatchEvent(new Event('controllerchange'))
   await settle()
-  expect(onUpdate).not.toHaveBeenCalled()
+  expect(onUpdate).not.toHaveBeenCalledWith(true)
   expect(reload).not.toHaveBeenCalled()
 })
 
@@ -118,7 +156,7 @@ it('has the engine kept some time after the start, unless data is to be saved', 
   vi.useFakeTimers()
   for (const keepEngine of [true, false]) {
     const worker = (container.controller = new FakeWorker('one'))
-    await start(keepEngine)
+    await start('one', keepEngine)
     await vi.advanceTimersByTimeAsync(KEEP_ENGINE_AFTER_MS - 1000)
     expect(worker.messages.every((message) => !('keepEngine' in message && message.keepEngine))).toBe(true)
     await vi.advanceTimersByTimeAsync(1000)
@@ -130,6 +168,7 @@ it('has the engine kept some time after the start, unless data is to be saved', 
 it('looks for a new version when an app that was open for long comes back', async () => {
   await start()
   await settle()
+  registration.update.mockClear()
   document.dispatchEvent(new Event('visibilitychange'))
   expect(registration.update).not.toHaveBeenCalled()
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + CHECK_EVERY_MS)

@@ -447,7 +447,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         <h1>Chess Trainer</h1>
         <ViewTabs view={view} onChange={showView} />
       </header>
-      <UpdateNotice hidden={syncPaused} analysing={analysing !== null} />
+      <UpdateNotice hidden={inSession} importing={importing} analysing={analysing !== null} />
       {storeError && (
         <p role="alert" className="error">
           This browser's local storage is not working, so games cannot be saved or shown. Private browsing mode can
