@@ -27,6 +27,8 @@ interface Props {
   typesPending?: boolean
   /** True while an analysis of the stored games is running, so the numbers are still growing. */
   analysing?: boolean
+  /** Analysed games that are due to be analysed again. Until then the numbers rest on their earlier analysis. */
+  outdated?: number
   /** The least time between two reads that follow a change, in milliseconds. Tests set 0. */
   refreshIntervalMs?: number
   /** Called when the user follows a link to another screen. */
@@ -45,6 +47,7 @@ export function ProgressView({
   revision,
   typesPending = false,
   analysing = false,
+  outdated = 0,
   refreshIntervalMs,
   onShowView,
 }: Props) {
@@ -183,6 +186,18 @@ export function ProgressView({
             <p className="progress-running">
               Analysis is running: {whole(games.stored - games.notAnalysed)} of {count(games.stored, 'game', 'games')}{' '}
               so far. These numbers will change.
+            </p>
+          )}
+          {outdated > 0 && !(analysing && games.notAnalysed > 0) && (
+            <p className="progress-running">
+              {analysing ? (
+                <>Your games are being checked again with an improved analysis. These numbers will change.</>
+              ) : (
+                <>
+                  These numbers rest in part on an earlier analysis. Start the analysis on {gamesLink} to check{' '}
+                  {count(outdated, 'game', 'games')} again.
+                </>
+              )}
             </p>
           )}
         </div>
