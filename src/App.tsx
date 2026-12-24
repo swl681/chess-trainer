@@ -4,8 +4,10 @@ import { ProgressView } from './components/dashboard/ProgressView'
 import { DataPanel } from './components/DataPanel'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
+import { InstallHint } from './components/InstallHint'
 import { MISTAKES_SHOWN, MistakeList } from './components/MistakeList'
 import { TrainView, type SyncState } from './components/train/TrainView'
+import { UpdateNotice } from './components/UpdateNotice'
 import { ViewTabs } from './components/ViewTabs'
 import { backfillMistakeDetails, mistakeDetailsPending } from './lib/analysis/backfill'
 import type { Classifier } from './lib/analysis/mistakeDetails'
@@ -439,6 +441,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         <h1>Chess Trainer</h1>
         <ViewTabs view={view} onChange={showView} />
       </header>
+      <UpdateNotice hidden={syncPaused} analysing={analysing !== null} />
       {storeError && (
         <p role="alert" className="error">
           This browser's local storage is not working, so games cannot be saved or shown. Private browsing mode can
@@ -474,6 +477,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
       {store && (
         <div hidden={view !== 'games'}>
           <p className="intro">Import your games, find your mistakes, and train on them.</p>
+          <InstallHint store={store} />
           <ImportPanel
             store={store}
             username={username}

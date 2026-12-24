@@ -260,6 +260,20 @@ progress {
   margin: 1rem 0 0;
 }
 
+/* A quiet line with one button: a new version, or how to install the app. */
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.notice p {
+  flex: 1 1 14rem;
+  margin: 0;
+}
+
 .train {
   margin-top: 0.75rem;
   /* When a phone is turned, the board has its old size for a moment. A browser
@@ -431,6 +445,7 @@ button.small {
   }
 
   .training .top,
+  .training .notice-place,
   .training .drill > *,
   .training .train > .error,
   .training .board-move-form,

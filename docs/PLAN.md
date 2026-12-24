@@ -81,6 +81,9 @@ Done:
   `analyses` and `mistakes`) and shown under "Your mistakes": counts by
   severity and the latest 50. Only your own moves are flagged when the app
   knows which side you played, otherwise both sides' moves.
+- The two engine files have the same name but for the ending
+  (`build/engineFiles.ts`), so the script also finds the other file when it is
+  not told its address.
 - The page downloads the engine files itself and hands the WebAssembly file to
   the worker (`src/lib/engine/download.ts`), because a worker that cannot load
   it says nothing. A failed download is reported at once and names the
@@ -435,13 +438,66 @@ Done, screens:
 - `build.target` is Safari 15.4, so the styles use `min-width` and `max-width`
   and not the range syntax that iOS before 16.4 ignores.
 
+Done, installing and offline use:
+
+- `public/manifest.webmanifest`, the icons in `public/icons/` and the Apple tags
+  in `index.html` let a phone put the app on its home screen. All addresses are
+  relative, so this works in the subfolder. The PNG icons were rendered from
+  `public/favicon.svg`: with round corners for `icon-*`, full squares for the
+  maskable and the Apple one.
+- The service worker is written by hand (`src/pwa/sw.js`). The build
+  (`build/serviceWorker.ts`) puts in the version of the build and the SHA-256
+  of every file, and marks the page with the same version. The page's side is
+  `src/lib/appWorker.ts`. `npm run dev` has no service worker.
+- What it keeps: one cache for each build with the page and all its files,
+  filled as a whole during the install, and one cache with the engine files,
+  filled 5 seconds after a start or when the engine is first used (only then if
+  the browser asks to save data). Every file is checked against its hash. If one
+  is missing or of another build the install fails, nothing of it stays, and
+  the worker before it goes on. The next visit tries again.
+- What it answers: a page load goes to the network, past the browser's cache,
+  because GitHub Pages lets files be kept for 10 minutes. After 3 seconds, or
+  when that fails, the kept page is used. The page from the network is never
+  put into the cache, so a kept page always has the kept files of its own
+  build. Files of the app come from the cache first. Other origins, lichess.org
+  above all, and other folders are not touched.
+- Updates: with a connection every start shows the newest build at once, and
+  its worker takes over without a question. An app that stays open looks for a
+  new build at most once an hour when it comes to the front. Then "A new
+  version is ready" with a Reload button appears, but not during a drill, and
+  nothing is ever reloaded unasked. The files of earlier builds are deleted
+  when no other window is open that may need them.
+- On an iPhone or iPad one line on the Games screen says how to add the app to
+  the home screen, until it is closed. It also says to save a backup first,
+  because the app there keeps its own data as far as is known.
+
+The way out, if the service worker ever does harm: set the environment variable
+`SERVICE_WORKER=remove` for the build step in `.github/workflows/deploy.yml` and
+deploy. That build has a `sw.js` (`src/pwa/sw-remove.js`) that deletes the caches
+and unregisters itself, and a page that registers none. Browsers fetch it at the
+next visit. The games and the training are not touched. Keep that build online
+for as long as people may still come back with the old worker. Never just delete
+`sw.js`: some browsers would then go on with the old one.
+
+Tried in Chromium with real builds in a subfolder and `max-age=600`: the change
+from the version without a worker with stored games, a reload and a cold start
+without a connection, an analysis and a drill with the engine without a
+connection, a second build with the app open (also in two windows, and during a
+drill) and closed, a missing file during the first and the second install, a slow
+server, and the way out.
+
 Known limits:
 
 - A swipe that starts on a board that waits for a move does not scroll the
   page, because it could be a move. Upright on a small phone, scroll beside or
   below the board.
 - Tables with many columns still scroll sideways inside their panel.
-- Checked in Chromium only, not on a real iPhone.
+- Checked in Chromium only, not on a real iPhone. How Safari treats the update
+  and the data of an app on the home screen is not verified.
+- The first visit needs the connection for the whole page and until the engine is
+  kept. A browser may delete all of it when space runs low.
+- The change from the version without a service worker can show the old page for
+  up to 10 minutes, from the browser's own cache.
 
 ## Open decisions
 
