@@ -1,8 +1,8 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { ImportSummary } from '../lib/game'
 import { importFromLichess, importFromPgn } from '../lib/importer'
 import { isValidUsername, LichessError } from '../lib/lichess'
-import type { GameStore, ImportedRange } from '../lib/store'
+import { USERNAME_SETTING, type GameStore, type ImportedRange } from '../lib/store'
 
 const LIMITS = [
   { value: '100', label: 'Latest 100 games' },
@@ -14,7 +14,13 @@ const LIMITS = [
 type Status =
   | { kind: 'idle' }
   | { kind: 'running'; summary: ImportSummary | null; cancellable: boolean }
-  | { kind: 'done'; summary: ImportSummary; cancelled: boolean }
+  | {
+      kind: 'done'
+      summary: ImportSummary
+      cancelled: boolean
+      /** The name typed for an upload. Absent for a download from Lichess. */
+      uploadedAs?: string
+    }
   | { kind: 'error'; message: string; summary: ImportSummary | null }
 
 function plural(count: number, noun: string): string {
@@ -24,9 +30,19 @@ function plural(count: number, noun: string): string {
 function describe(summary: ImportSummary): string {
   const parts = [`Added ${plural(summary.added, 'game')}.`]
   if (summary.duplicates) parts.push(`${plural(summary.duplicates, 'game')} already imported.`)
+  if (summary.sidesSet) parts.push(`Your side is now known in ${plural(summary.sidesSet, 'game')}.`)
   if (summary.skipped) parts.push(`${plural(summary.skipped, 'game')} skipped (variants or no moves).`)
   if (summary.failed) parts.push(`${plural(summary.failed, 'game')} could not be read.`)
   return parts.join(' ')
+}
+
+/** Says that the side is not known in some uploaded games, and how to put it right. */
+function sideWarning(count: number, name: string): string {
+  const games = plural(count, 'game')
+  const why = name
+    ? `The name "${name}" matches neither player in ${games}, so the app does not know which side you played there.`
+    : `No username was typed in, so the app does not know which side you played in ${games}.`
+  return `${why} To get drills from ${count === 1 ? 'it' : 'them'}, type your name as it appears in the file and upload the file again.`
 }
 
 function isStorageFull(error: unknown): boolean {
@@ -47,14 +63,18 @@ interface Props {
   range: ImportedRange | null
   /** Called when an import ends and stored games may have changed. */
   onChange: () => void
+  /** Called with whether an import is under way when that changes. */
+  onRunning?: (running: boolean) => void
 }
 
-export function ImportPanel({ store, username, onUsernameChange, range, onChange }: Props) {
+export function ImportPanel({ store, username, onUsernameChange, range, onChange, onRunning }: Props) {
   const [limit, setLimit] = useState('500')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
   const name = username.trim()
+
+  useEffect(() => onRunning?.(running), [running, onRunning])
 
   async function runLichess(mode: 'latest' | 'older') {
     if (!isValidUsername(name)) {
@@ -66,7 +86,7 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
     let latest: ImportSummary | null = null
     setStatus({ kind: 'running', summary: null, cancellable: true })
     try {
-      await store.setSetting('username', name)
+      await store.setSetting(USERNAME_SETTING, name)
       const summary = await importFromLichess({
         store,
         username: name,
@@ -99,15 +119,17 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
     const total: ImportSummary = { added: 0, duplicates: 0, skipped: 0, failed: 0 }
     try {
       // Remember the name, so the field is filled in on the next visit.
-      if (name) await store.setSetting('username', name)
+      if (name) await store.setSetting(USERNAME_SETTING, name)
       for (const file of chosen) {
         const summary = await importFromPgn(store, await file.text(), name || undefined)
         total.added += summary.added
         total.duplicates += summary.duplicates
         total.skipped += summary.skipped
         total.failed += summary.failed
+        total.sidesSet = (total.sidesSet ?? 0) + (summary.sidesSet ?? 0)
+        total.sideUnknown = (total.sideUnknown ?? 0) + (summary.sideUnknown ?? 0)
       }
-      setStatus({ kind: 'done', summary: total, cancelled: false })
+      setStatus({ kind: 'done', summary: total, cancelled: false, uploadedAs: name })
     } catch (error) {
       const message = isStorageFull(error) ? errorMessage(error) : 'That file could not be read.'
       setStatus({ kind: 'error', message, summary: total })
@@ -179,7 +201,10 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
         />
       </label>
 
-      <p className="hint">Your games are stored in this browser only.</p>
+      <p className="hint">
+        For PGN files, type your name above as it appears in the files, so the app knows which side you played. Your
+        games are stored in this browser only.
+      </p>
 
       <div role="status" aria-live="polite">
         {status.kind === 'running' && (
@@ -190,6 +215,9 @@ export function ImportPanel({ store, username, onUsernameChange, range, onChange
             {status.cancelled && 'Import cancelled. '}
             {describe(status.summary)}
           </p>
+        )}
+        {status.kind === 'done' && status.uploadedAs !== undefined && Boolean(status.summary.sideUnknown) && (
+          <p className="warning">{sideWarning(status.summary.sideUnknown ?? 0, status.uploadedAs)}</p>
         )}
       </div>
       {status.kind === 'error' && (

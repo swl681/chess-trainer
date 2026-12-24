@@ -152,7 +152,7 @@ it('explains that it does not know the side of the user in uploaded games', asyn
 
   expect(
     await (await train()).findByText(/^The app does not know which side you played in your analysed games, so it cannot make drills/),
-  ).toHaveTextContent('Import the games with your Lichess username on the Games screen to fix it.')
+  ).toHaveTextContent('type your name on the Games screen as it appears in the files and upload them again, or import the games with your Lichess username.')
   expect(await withStore((store) => store.countCards())).toBe(0)
 })
 

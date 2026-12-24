@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnalysisPanel } from './components/AnalysisPanel'
 import { ProgressView } from './components/dashboard/ProgressView'
+import { DataPanel } from './components/DataPanel'
 import { GameList, SHOWN } from './components/GameList'
 import { ImportPanel } from './components/ImportPanel'
 import { MISTAKES_SHOWN, MistakeList } from './components/MistakeList'
@@ -11,9 +12,17 @@ import type { Classifier } from './lib/analysis/mistakeDetails'
 import type { Engine } from './lib/analysis/types'
 import { classifyMistake } from './lib/classify'
 import { createStockfishEngine } from './lib/engine/stockfishEngine'
+import type { Backup } from './lib/backup'
 import type { StoredGame } from './lib/game'
+import { keepData } from './lib/keepData'
 import { isValidUsername } from './lib/lichess'
-import { GameStore, type ImportedRange, type SeverityCounts, type StoredMistake } from './lib/store'
+import {
+  GameStore,
+  USERNAME_SETTING,
+  type ImportedRange,
+  type SeverityCounts,
+  type StoredMistake,
+} from './lib/store'
 import { syncCards } from './lib/training/cardSync'
 import { viewFromHash, type View } from './lib/view'
 
@@ -84,6 +93,13 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   /** Whether stored mistakes are still waiting for their types and phases. */
   const [typesPending, setTypesPending] = useState(false)
   const wasPending = useRef(false)
+  /** Counts up when a restored backup brought mistakes that need their types worked out. */
+  const [backfills, setBackfills] = useState(0)
+  /** The last run that works out mistake types. Never rejects. */
+  const backfillRun = useRef<Promise<void>>(Promise.resolve())
+  const [importing, setImporting] = useState(false)
+  /** Counts up when games were added, changed or removed. */
+  const [gameChanges, setGameChanges] = useState(0)
   // The newest classifier, without restarting work when a parent passes a new function.
   const classifier = useRef(classify)
   useEffect(() => {
@@ -145,7 +161,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         opened = db
         const request = ++latestLoad.current
         const [saved, found, pending] = await Promise.all([
-          db.getSetting('username'),
+          db.getSetting(USERNAME_SETTING),
           load(db),
           mistakeDetailsPending(db),
         ])
@@ -254,7 +270,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
     if (!store) return
     const controller = new AbortController()
     let refreshed = Date.now()
-    backfillMistakeDetails(store, {
+    backfillRun.current = backfillMistakeDetails(store, {
       classify: (flagged) => classifier.current(flagged),
       signal: controller.signal,
       onProgress: () => {
@@ -278,7 +294,68 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
         // Nothing is lost: the next visit continues.
       })
     return () => controller.abort()
-  }, [store, refresh, syncNow])
+  }, [store, refresh, syncNow, backfills])
+
+  // The browser is asked to keep the data once there is some worth keeping:
+  // after an import and after a training session.
+  const wasInSession = useRef(false)
+  useEffect(() => {
+    if (store && wasInSession.current && !inSession) void keepData(store)
+    wasInSession.current = inSession
+  }, [store, inSession])
+
+  const importEnded = useCallback(() => {
+    setGameChanges((count) => count + 1)
+    if (store) void keepData(store)
+    return refresh()
+  }, [store, refresh])
+
+  /** Merges a backup into the stored data and brings the screen and the drills up to date. */
+  const restore = useCallback(
+    async (backup: Backup) => {
+      if (!store) throw new Error('The storage is not open')
+      // A card sync under way could write a new card over a restored one, so
+      // it is stopped, and this waits until it has ended.
+      syncStop.current?.abort()
+      syncStop.current = null
+      await syncCards(store, { signal: AbortSignal.abort() })
+      // The check of the mistake types when the app opens must not end after
+      // the restore, or it would call the restored mistakes checked too.
+      await backfillRun.current
+      try {
+        const result = await store.restore(backup)
+        const [saved, pending] = await Promise.all([store.getSetting(USERNAME_SETTING), mistakeDetailsPending(store)])
+        setUsername((typed) => typed || (saved ?? ''))
+        wasPending.current = pending
+        setTypesPending(pending)
+        if (pending) setBackfills((count) => count + 1)
+        void keepData(store)
+        return result
+      } finally {
+        setGameChanges((count) => count + 1)
+        await refresh()
+        syncNow()
+      }
+    },
+    [store, refresh, syncNow],
+  )
+
+  const removeGames = useCallback(
+    async (key: string | null) => {
+      if (!store) return 0
+      try {
+        const removed = await store.removeOwner(key)
+        setUsername((typed) => (typed.trim().toLowerCase() === key ? '' : typed))
+        return removed
+      } finally {
+        setGameChanges((count) => count + 1)
+        await refresh()
+        // Clears cards that a sync under way made for a game that is gone.
+        syncNow()
+      }
+    },
+    [store, refresh, syncNow],
+  )
 
   // The span of games already imported for the typed username decides whether
   // the import fetches only new games.
@@ -297,7 +374,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
     return () => {
       cancelled = true
     }
-  }, [store, username, total])
+  }, [store, username, total, gameChanges])
 
   return (
     <main>
@@ -344,7 +421,8 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             username={username}
             onUsernameChange={setUsername}
             range={range}
-            onChange={refresh}
+            onChange={importEnded}
+            onRunning={setImporting}
           />
           <AnalysisPanel
             store={store}
@@ -357,6 +435,16 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             onChange={refresh}
             onDone={syncNow}
             onRunning={reportAnalysing}
+          />
+          <DataPanel
+            store={store}
+            active={view === 'games'}
+            revision={gameChanges + sync.version}
+            importing={importing}
+            inSession={inSession}
+            typesPending={typesPending}
+            onRestore={restore}
+            onRemove={removeGames}
           />
           <MistakeList
             mistakes={stored.mistakes}

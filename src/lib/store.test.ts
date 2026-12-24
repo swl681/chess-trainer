@@ -119,7 +119,7 @@ describe('GameStore', () => {
     expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 1 })
     expect((await store.listGames())[0]).toEqual(lichessCopy)
 
-    expect(await store.addGames([pgnCopy])).toEqual({ added: 0, duplicates: 1 })
+    expect(await store.addGames([pgnCopy])).toMatchObject({ added: 0, duplicates: 1 })
     expect((await store.listGames())[0]).toEqual(lichessCopy)
   })
 
@@ -981,7 +981,7 @@ describe('GameStore cards and their source', () => {
     await store.saveAnalysis(analysis('p'), 400, [mistake(1), mistake(4)])
     await store.putCards([card('p', 1), card('p', 4)])
 
-    await expect(failOnSecondCardDelete(() => store.addGames([game('p', 400, 'testuser')]))).rejects.toThrow('disk is full')
+    await expect(failOnSecondCardDelete(() => store.addGames([{ ...game('p', 400, 'testuser'), userColor: 'white' }]))).rejects.toThrow('disk is full')
 
     expect(await store.listCards()).toEqual([card('p', 1), card('p', 4)])
     expect(await store.getGame('p')).toEqual(pgnCopy)
@@ -989,20 +989,53 @@ describe('GameStore cards and their source', () => {
     expect((await store.listGameMistakes('p')).map((m) => m.ply)).toEqual([1, 4])
   })
 
-  it('drops the cards of a PGN copy that a Lichess copy replaces', async () => {
+  it('drops the cards of a PGN copy when the Lichess copy that replaces it is of the other side', async () => {
     const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn' }
     await store.addGames([pgnCopy])
     await store.saveAnalysis(analysis('p'), 400, [mistake(1), mistake(4)])
     await store.saveAnalysis(analysis('a'), 100, [mistake(2)])
     await store.putCards([card('p', 1), card('p', 4, 0, 'spot-threat'), card('a', 2), card('b', 3)])
 
-    expect(await store.addGames([game('p', 400, 'testuser'), game('a', 100), game('c', 300)])).toEqual({
+    const lichessCopy: StoredGame = { ...game('p', 400, 'testuser'), userColor: 'white' }
+    expect(await store.addGames([lichessCopy, game('a', 100), game('c', 300)])).toEqual({
       added: 1,
       duplicates: 2,
     })
 
     // A duplicate that replaced nothing keeps its cards, and so does a game that was not in the batch.
     expect(ids(await store.listCards())).toEqual(['find-better-move:a:2', 'find-better-move:b:3'])
+  })
+
+  it('drops the cards when the Lichess copy has other moves', async () => {
+    await store.addGames([{ ...game('p', 400), source: 'pgn' }])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1)])
+    await store.putCards([card('p', 1)])
+
+    await store.addGames([{ ...game('p', 400, 'testuser'), moves: 'e4 e5 Nf3' }])
+    expect(await store.listCards()).toEqual([])
+    expect(await store.listGameMistakes('p')).toEqual([])
+    expect(await store.getAnalysis('p')).toBeUndefined()
+  })
+
+  it('keeps the progress when the Lichess copy has the same moves and side, and has the game analysed again', async () => {
+    const pgnCopy: StoredGame = { ...game('p', 400), source: 'pgn', userColor: 'white', moves: 'e4 e5 Qh5 Ke7 Qxe5' }
+    await store.addGames([pgnCopy])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(2), mistake(4)])
+    await store.putCards([card('p', 2), card('p', 4)])
+    expect(await store.listUnanalysedGames()).not.toContainEqual(pgnCopy)
+
+    // Only the mate sign differs, which is not another move.
+    const lichessCopy: StoredGame = { ...pgnCopy, source: 'lichess', importedFor: 'testuser', moves: 'e4 e5 Qh5 Ke7 Qxe5#' }
+    expect(await store.addGames([lichessCopy])).toEqual({ added: 0, duplicates: 1 })
+
+    expect(await store.listCards()).toEqual([card('p', 2), card('p', 4)])
+    expect((await store.listGameMistakes('p')).map((m) => m.ply)).toEqual([2, 4])
+    expect(await store.getAnalysis('p')).toEqual(analysis('p'))
+    expect(await store.listUnanalysedGames()).toContainEqual(lichessCopy)
+
+    // The new analysis tidies up: only the move that is still a mistake keeps its card.
+    await store.saveAnalysis({ ...analysis('p'), source: 'lichess' }, 400, [mistake(4)], lichessCopy)
+    expect(await store.listCards()).toEqual([card('p', 4)])
   })
 
   it('keeps the cards when the batch that would replace the game is not saved', async () => {
@@ -1038,3 +1071,132 @@ async function failOnSecondCardDelete<T>(action: () => Promise<T>): Promise<T> {
     expect(deleted).toBeGreaterThanOrEqual(2)
   }
 }
+
+describe('GameStore.addGames and the side of the user', () => {
+  const upload = (userColor?: 'white' | 'black'): StoredGame => {
+    const stored: StoredGame = { ...game('p', 400), source: 'pgn' }
+    if (userColor) stored.userColor = userColor
+    return stored
+  }
+
+  it('sets the side of a stored game that had none and marks its analysis as due', async () => {
+    expect(await store.addGames([upload(), game('a', 100)])).toEqual({ added: 2, duplicates: 0, sideUnknown: 1 })
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1)])
+
+    expect(await store.addGames([upload('black')])).toEqual({ added: 0, duplicates: 1, sidesSet: 1 })
+    expect(await store.getGame('p')).toEqual(upload('black'))
+    expect(await store.getAnalysis('p')).toEqual(analysis('p'))
+    expect(await store.listGameMistakes('p')).toHaveLength(1)
+    // After the game that was never analysed.
+    expect(await store.listUnanalysedGames()).toEqual([game('a', 100), upload('black')])
+  })
+
+  it('never changes a side that is known', async () => {
+    await store.addGames([upload('black')])
+    await store.saveAnalysis(analysis('p'), 400, [mistake(1)])
+    expect(await store.addGames([upload('white')])).toEqual({ added: 0, duplicates: 1 })
+    // An upload without the name says nothing about a game whose side is known.
+    expect(await store.addGames([upload()])).toEqual({ added: 0, duplicates: 1 })
+    expect(await store.getGame('p')).toEqual(upload('black'))
+    expect((await store.getAnalysis('p'))?.rules).toBe(ANALYSIS_RULES)
+  })
+})
+
+describe('GameStore.saveAnalysis for a game that changed meanwhile', () => {
+  const before: StoredGame = { ...game('a', 100), source: 'pgn', evals: [{ cp: 1 }, { cp: 2 }] }
+
+  it.each<[string, Partial<StoredGame>]>([
+    ['source', { source: 'lichess' }],
+    ['side', { userColor: 'white' }],
+    ['moves', { moves: 'd4 d5' }],
+    ['evaluations', { evals: [{ cp: 1 }, { cp: 3 }] }],
+  ])('saves nothing when the %s changed', async (_what, change) => {
+    await store.addGames([{ ...before, ...change }])
+    await store.putCards([card('a', 1)])
+    expect(await store.saveAnalysis(analysis('a'), 100, [mistake(3)], before)).toBe(false)
+    expect(await store.getAnalysis('a')).toBeUndefined()
+    expect(await store.listMistakes()).toEqual([])
+    expect(await store.listCards()).toEqual([card('a', 1)])
+  })
+
+  it('saves nothing for a game that is gone', async () => {
+    expect(await store.saveAnalysis(analysis('a'), 100, [mistake(3)], before)).toBe(false)
+    expect(await store.countAnalysedGames()).toBe(0)
+    expect(await store.listMistakes()).toEqual([])
+  })
+
+  it('saves when only something else changed', async () => {
+    await store.addGames([{ ...before, opening: 'Another name' }])
+    expect(await store.saveAnalysis(analysis('a'), 100, [mistake(3)], before)).toBe(true)
+    expect(await store.countAnalysedGames()).toBe(1)
+  })
+})
+
+describe('GameStore owners', () => {
+  const lichess = (id: string, name: string): StoredGame => ({
+    ...game(id, 100, name.toLowerCase()),
+    white: { name },
+    userColor: 'white',
+  })
+  const upload = (id: string, name?: string): StoredGame => ({
+    ...game(id, 200),
+    source: 'pgn',
+    black: { name: name ?? 'Somebody' },
+    ...(name ? { userColor: 'black' as const } : {}),
+  })
+
+  beforeEach(async () => {
+    await store.addGames([lichess('l1', 'Right'), lichess('w1', 'Wrong'), lichess('w2', 'Wrong'), upload('w3', 'wrong'), upload('u1')])
+    for (const id of ['l1', 'w1', 'w3', 'u1']) await store.saveAnalysis(analysis(id), 100, [mistake(1), mistake(3)])
+    await store.putCards([card('l1', 1), card('w1', 1), { ...card('w3', 1), reviews: 0 }])
+    await store.setSetting('username', 'wrong')
+  })
+
+  it('lists whose games are stored, uploads without a side last', async () => {
+    expect(await store.listOwners()).toEqual([
+      { key: 'wrong', name: 'Wrong', games: 3, drills: 2, practised: 1 },
+      { key: 'right', name: 'Right', games: 1, drills: 1, practised: 1 },
+      { key: null, name: '', games: 1, drills: 0, practised: 0 },
+    ])
+  })
+
+  it('removes the games of one player with everything that belongs to them', async () => {
+    expect(await store.removeOwner('wrong')).toBe(3)
+    expect(await store.listKeys()).toEqual({
+      games: ['l1', 'u1'],
+      analysed: ['l1', 'u1'],
+      failed: [],
+      mistakes: ['l1:1', 'l1:3', 'u1:1', 'u1:3'],
+      cards: ['find-better-move:l1:1'],
+      analysedAt: new Map([
+        ['l1', 1],
+        ['u1', 1],
+      ]),
+    })
+    expect(await store.getSetting('username')).toBeUndefined()
+    expect(await store.importedRange('wrong')).toBeNull()
+  })
+
+  it('removes the uploads without a known side and keeps the saved username', async () => {
+    expect(await store.removeOwner(null)).toBe(1)
+    expect((await store.listKeys()).games).toEqual(['l1', 'w1', 'w2', 'w3'])
+    expect(await store.getSetting('username')).toBe('wrong')
+  })
+
+  it('removes nothing when a part of it fails', async () => {
+    const before = await store.listKeys()
+    const original = IDBObjectStore.prototype.delete
+    let calls = 0
+    IDBObjectStore.prototype.delete = function (key) {
+      if (++calls === 5) throw new Error('disk is full')
+      return original.call(this, key)
+    }
+    try {
+      await expect(store.removeOwner('wrong')).rejects.toThrow('disk is full')
+    } finally {
+      IDBObjectStore.prototype.delete = original
+    }
+    expect(await store.listKeys()).toEqual(before)
+    expect(await store.getSetting('username')).toBe('wrong')
+  })
+})

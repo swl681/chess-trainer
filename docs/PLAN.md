@@ -84,8 +84,11 @@ Done:
 - The engine is downloaded only when a game needs it. If it fails it is
   restarted once for that game. The run stops with a message only when the
   engine cannot be started or a fresh engine does not work either.
-- A game that is replaced by its Lichess copy on a later import loses its old
-  analysis and is analysed again.
+- A game that is replaced by its Lichess copy on a later import is analysed
+  again. With the same moves and side it keeps its mistakes and review
+  progress until then, otherwise they are deleted.
+- A game that is removed or replaced while it is analysed is not saved or
+  counted: `saveAnalysis` reads the game again in its transaction.
 - A mate in one that was not played is always a missed mate and at least a
   mistake, even when a slower mate remains. A longer mate counts as missed
   only when no forced mate is left. Lichess names no best move for a mate in
@@ -267,8 +270,10 @@ Known limits:
   phone is several times slower. The page gets a turn between two games, not
   within one.
 - A game uploaded as PGN without a matching username has no known side and
-  gives no drills. Uploading the file again does not change the stored game.
-  Importing the same game by Lichess username does.
+  gives no drills. The upload says so. Uploading the file again with the
+  right name sets the side, and so does importing the game by Lichess
+  username. A side that is set wrongly is only put right by removing the
+  games of that name.
 - Which drills are built was tuned on the games of one player rated about
   830. The thresholds (0.2, 0.75, 8 plies, mate in two) are judgement, not
   measurement.
@@ -339,6 +344,49 @@ Known limits:
   incomplete group reads lower than a full one. It is marked "so far".
 - A training answer saved in another tab shows up the next time Progress is
   opened, not while it is shown.
+
+### 7. Your data
+
+- Keep the training progress safe, and make mistakes in the import reversible.
+- Done when: a backup restores into an empty browser with nothing lost, a
+  damaged file changes nothing, and the games of a wrong username can go.
+
+Done:
+
+- A panel "Your data" on the Games view (`src/components/DataPanel.tsx`):
+  save a backup, restore one, when the last one was made, and whose games are
+  stored, each with "Remove". From 5 practised drills on it points out that
+  there is no backup.
+- The browser is asked to keep the data after an import, a restore and a
+  training session, at most once a month (`src/lib/keepData.ts`).
+- A backup is one JSON file with a format version (`src/lib/backup.ts`):
+  games, analyses, mistakes, cards, the username, the version of the mistake
+  labels and the import gaps. On a phone it goes to the share sheet, elsewhere
+  it is downloaded.
+- A restored file is untrusted: every record is checked field by field and
+  copied before anything is written, and one bad record refuses the file. The
+  same checks run when a backup is made, so every file made can be restored.
+- Restoring merges in one transaction. The rules are at `GameStore.restore`:
+  nothing on the device is lost, and for a card on both sides the one with
+  more reviews is kept, then the later review. It waits for a card sync, and
+  is not offered during an import, a training session or while mistake types
+  are worked out.
+- When the Lichess games of the two sides do not overlap in time, the span
+  between them is remembered (setting `importGaps`) and the next import
+  fetches it.
+- Removing a player deletes the games, analyses, mistakes and cards in one
+  transaction and clears the saved username when it is theirs.
+
+Known limits:
+
+- The app cannot see whether a downloaded file was really kept. "Last
+  backup" is when it was handed over.
+- A backup is read and written as one piece of text. Many thousands of games
+  can be too much for a phone.
+- A new optional field on a stored record must be added to the shapes in
+  `backup.ts`. The compiler asks for it.
+- A restore in one tab while a drill of the same game is answered in another
+  can lose one of the two results.
 
 ## Open decisions
 
