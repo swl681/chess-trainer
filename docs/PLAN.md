@@ -342,8 +342,9 @@ Done:
   time appear only from two full groups (20 dated analysed games); before
   that there is only a note with the number of games still needed.
 - A running analysis is named at the top, because the numbers still change.
-  A failed read can be tried again. While mistake types are worked out, the
-  charts by type and by game phase wait.
+  A failed read can be tried again, and a repeated failure says so. While
+  mistake types are worked out, the charts by type and by game phase wait, and
+  they go on waiting until a read that began after that work has arrived.
 - Titles say what a chart counts: blunders and mistakes, or blunders only.
 - Training uses the words of the Train view: what is due stands apart from
   the three groups (new, still being learned, well known) that add up to

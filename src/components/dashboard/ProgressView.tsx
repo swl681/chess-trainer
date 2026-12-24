@@ -52,16 +52,36 @@ export function ProgressView({
   onShowView,
 }: Props) {
   const [stats, setStats] = useState<DashboardStats | null>(null)
+  /** Whether the read behind `stats` began when every stored mistake had its type. */
+  const [typesRead, setTypesRead] = useState(false)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
+  /** How often the user has asked for another try since the last read that worked. */
+  const [retries, setRetries] = useState(0)
   const refresher = useRef<Refresher | null>(null)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const retryButton = useRef<HTMLButtonElement>(null)
+  /** The button that has the focus is about to go, so the heading gets it. */
+  const focusHeading = useRef(false)
+
+  // Up to date before the effects below can start a read.
+  const pending = useRef(typesPending)
+  useEffect(() => {
+    pending.current = typesPending
+  }, [typesPending])
 
   useEffect(() => {
     const created = createRefresher({
-      load: () => loadDashboardStats(store),
+      load: async () => {
+        const typed = !pending.current
+        return { typed, stats: await loadDashboardStats(store) }
+      },
       onResult: (result) => {
-        setStats(result)
+        focusHeading.current = retryButton.current !== null && document.activeElement === retryButton.current
+        setStats(result.stats)
+        setTypesRead(result.typed)
         setFailed(false)
+        setRetries(0)
       },
       onError: () => setFailed(true),
       onBusy: setBusy,
@@ -82,11 +102,40 @@ export function ProgressView({
     seen.current = revision
     refresher.current?.invalidate()
   }, [revision])
+  // The numbers on the screen were read before the types were known, or may
+  // have been, so they are read again without waiting for the interval.
+  const waited = useRef(typesPending)
+  useEffect(() => {
+    if (waited.current && !typesPending) refresher.current?.refresh()
+    waited.current = typesPending
+  }, [typesPending])
+  useEffect(() => {
+    if (failed || !focusHeading.current) return
+    focusHeading.current = false
+    heading.current?.focus()
+  }, [failed])
+  const typesWait = typesPending || !typesRead
 
   const problem = failed && (
     <div role="alert" className="error progress-problem">
-      <p>Your numbers could not be read from this browser's storage.</p>
-      <button type="button" className="secondary small" onClick={() => refresher.current?.refresh()}>
+      <p>
+        {retries === 0
+          ? "Your numbers could not be read from this browser's storage."
+          : busy
+            ? 'Trying again...'
+            : `Your numbers still cannot be read. Tried again ${count(retries, 'time', 'times')}. Reloading the page may help.`}
+      </p>
+      {/* Never disabled during a try: that would take the focus away. */}
+      <button
+        type="button"
+        className="secondary small"
+        ref={retryButton}
+        onClick={() => {
+          if (busy && retries > 0) return
+          setRetries(retries + 1)
+          refresher.current?.refresh()
+        }}
+      >
         Try again
       </button>
     </div>
@@ -96,7 +145,7 @@ export function ProgressView({
     return (
       <div className="progress" aria-busy={busy}>
         <section className="panel" aria-labelledby="progress-heading">
-          <h2 id="progress-heading" tabIndex={-1}>
+          <h2 id="progress-heading" tabIndex={-1} ref={heading}>
             Progress
           </h2>
           {problem || <p role="status">Loading your numbers…</p>}
@@ -157,7 +206,7 @@ export function ProgressView({
     return (
       <div className="progress" aria-busy={busy}>
         <section className="panel" aria-labelledby="progress-heading">
-          <h2 id="progress-heading" tabIndex={-1}>
+          <h2 id="progress-heading" tabIndex={-1} ref={heading}>
             Progress
           </h2>
           {problem}
@@ -171,13 +220,13 @@ export function ProgressView({
   const leftOut: string[] = []
   if (games.sideUnknown > 0) leftOut.push(`${count(games.sideUnknown, 'game', 'games')} where your side is not known`)
   if (games.failed > 0) leftOut.push(`${count(games.failed, 'game', 'games')} that could not be analysed`)
-  const headline = stats.headline.filter((item) => !(typesPending && item.kind === 'top-label'))
+  const headline = stats.headline.filter((item) => !(typesWait && item.kind === 'top-label'))
   const trendItem = stats.headline.find((item) => item.kind === 'trend')
 
   return (
     <div className="progress" aria-busy={busy}>
       <section className="panel" aria-labelledby="progress-heading">
-        <h2 id="progress-heading" tabIndex={-1}>
+        <h2 id="progress-heading" tabIndex={-1} ref={heading}>
           Progress
         </h2>
         {problem}
@@ -229,8 +278,8 @@ export function ProgressView({
             <section className="panel" aria-labelledby="progress-types-heading">
               <h2 id="progress-types-heading">What goes wrong most</h2>
               {/* The text never changes while it is shown, so it is announced once. */}
-              <div role="status">{typesPending && <p>Working out mistake types…</p>}</div>
-              {!typesPending && (
+              <div role="status">{typesWait && <p>Working out mistake types…</p>}</div>
+              {!typesWait && (
                 <>
                   <BarList
                     title="Blunders and mistakes by type"
@@ -272,8 +321,8 @@ export function ProgressView({
                 secondaryLabel={blundersText}
               />
               {/* Without its phase a mistake would wrongly count as "Unknown". */}
-              <div role="status">{typesPending && <p>Working out mistake types…</p>}</div>
-              {!typesPending && (
+              <div role="status">{typesWait && <p>Working out mistake types…</p>}</div>
+              {!typesWait && (
                 <SegmentBar
                   title="Blunders and mistakes by game phase"
                   headingLevel={3}
@@ -314,7 +363,7 @@ export function ProgressView({
             </section>
           )}
 
-          <TrendPanel stats={stats} typesPending={typesPending} />
+          <TrendPanel stats={stats} typesPending={typesWait} />
         </>
       )}
 
