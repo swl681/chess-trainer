@@ -9,15 +9,18 @@
  * wrong ply, a move or position that differs from the game) is skipped, and
  * so is any drill that `validateDrill` rejects.
  */
-import { Chess, type Move, type PieceSymbol, type Square } from 'chess.js'
+import { Chess, type Move } from 'chess.js'
 import { DEFAULT_THRESHOLDS } from '../analysis/findMistakes'
 import type { GameAnalysis, PositionEval } from '../analysis/types'
 import { forcedMateFor, winChance } from '../analysis/winChance'
 import { MIN_MATERIAL } from '../classify'
-import { PIECE_VALUE, afterPass, matesInOne, seeMove, tryMove, winningCaptures } from '../classify/board'
+import { PIECE_VALUE, afterPass, matesInOne, seeMove, winningCaptures } from '../classify/board'
 import type { StoredGame } from '../game'
 import type { PlayedMove } from '../position'
+import { runNow } from '../slices'
 import type { LabelledMistake } from '../store'
+import { engineMove, legalMove, uciOf } from './moves'
+import { findRefutation } from './refutation'
 import type {
   BoardColor,
   Drill,
@@ -27,6 +30,8 @@ import type {
   SpotThreatDrill,
   Uci,
 } from './types'
+
+export { engineMove, legalMove } from './moves'
 
 type Side = 'w' | 'b'
 
@@ -92,17 +97,10 @@ export const CLEARLY_WINNING = DEFAULT_THRESHOLDS.clearlyWinning
 /** The user's winning chance below which a position counts as clearly lost. */
 export const CLEARLY_LOST = 0.2
 
-const UCI_PATTERN = /^[a-h][1-8][a-h][1-8][qrbn]?$/
-
 const SIDE_OF: Record<BoardColor, Side> = { white: 'w', black: 'b' }
 
 function other(side: Side): Side {
   return side === 'w' ? 'b' : 'w'
-}
-
-/** The UCI notation of a chess.js move. */
-function uciOf(move: Move): Uci {
-  return move.from + move.to + (move.promotion ?? '')
 }
 
 /** Loads a FEN, or returns undefined when chess.js does not accept it. */
@@ -112,39 +110,6 @@ function load(fen: string): Chess | undefined {
   } catch {
     return undefined
   }
-}
-
-/**
- * Finds the legal move a UCI string stands for, without changing the
- * position. Returns undefined when the string is not a legal move. A pawn
- * move to the last rank needs its promotion piece.
- */
-export function legalMove(chess: Chess, uci: string | undefined): Move | undefined {
-  if (!uci || !UCI_PATTERN.test(uci)) return undefined
-  const move = tryMove(chess, {
-    from: uci.slice(0, 2) as Square,
-    to: uci.slice(2, 4) as Square,
-    promotion: (uci[4] as PieceSymbol | undefined) ?? undefined,
-  })
-  if (!move) return undefined
-  chess.undo()
-  // chess.js ignores a promotion piece on a move that does not promote.
-  return uciOf(move) === uci ? move : undefined
-}
-
-/**
- * Like `legalMove`, but also accepts castling written as "king takes own
- * rook" (e1h1), which some engines and boards use. The move returned is the
- * normal king move (e1g1).
- */
-export function engineMove(chess: Chess, uci: string | undefined): Move | undefined {
-  const direct = legalMove(chess, uci)
-  if (direct || !uci || !UCI_PATTERN.test(uci)) return direct
-  const from = uci.slice(0, 2) as Square
-  if (chess.get(from)?.type !== 'k' || from[0] !== 'e' || uci.length !== 4 || uci[3] !== from[1]) return undefined
-  if (uci[2] === 'h') return legalMove(chess, `${from}g${from[1]}`)
-  if (uci[2] === 'a') return legalMove(chess, `${from}c${from[1]}`)
-  return undefined
 }
 
 /** What the builders know about one game: the user's side and the replayed moves. */
@@ -364,29 +329,6 @@ function spotThreat(
   return valid(drills)
 }
 
-/**
- * The opponent's reply that punishes a flagged move, or undefined when none
- * can be named. In order: a mate in one when the move is labelled
- * `allowed-mate`; the winning capture with the largest gain when it is
- * labelled `hung-piece`; the engine's best reply from the analysis.
- */
-function refutationOf(mistake: DrillMistake, analysis: GameAnalysis | undefined): Uci | undefined {
-  const after = load(mistake.fenAfter)
-  if (!after) return undefined
-  if (mistake.labels.includes('allowed-mate')) {
-    const mates = mateThreats(after)
-    if (mates.length > 0) return mates[0]
-  }
-  if (mistake.labels.includes('hung-piece')) {
-    const captures = winningCaptures(after)
-      .map((capture) => ({ uci: uciOf(capture.move), gain: capture.gain }))
-      .sort(byGainThenUci)
-    if (captures.length > 0) return captures[0].uci
-  }
-  const best = engineMove(after, analysis?.evals[mistake.ply + 1]?.best)
-  return best && uciOf(best)
-}
-
 /** A user's move that may be offered as a safe move, with what ranks it. */
 interface SafeCandidate {
   move: PlayedMove
@@ -511,7 +453,7 @@ function safeOrBlunder(
     if (!mistake.labels.includes('hung-piece') && !mistake.labels.includes('allowed-mate')) continue
     // A mate in one missed for a slower mate: whatever was left hanging, the win was still forced.
     if (forcedMateFor(mistake.evalAfter, other(context.side)) === context.side) continue
-    const refutationUci = refutationOf(mistake, usable)
+    const refutationUci = runNow(findRefutation(mistake, usable?.evals[mistake.ply + 1]))
     if (!refutationUci) continue
     blunders.push({
       ...base,
@@ -635,13 +577,10 @@ export function spotThreatDrills(game: StoredGame, mistakes: readonly DrillMista
  * Blunder cases (`isBlunder: true`): each of the user's mistakes of severity
  * `mistake` or `blunder` that is labelled `hung-piece` or `allowed-mate` and
  * has a refutation. Left out is a move after which the user still had a forced
- * mate: it missed a mate in one, but nothing refutes it. The refutation is the opponent's reply from the position
- * after the move, the first of these that exists:
- * 1. for `allowed-mate`, a mate in one (the first in UCI order);
- * 2. for `hung-piece`, the capture from `winningCaptures` with the largest
- *    gain (ties broken in UCI order);
- * 3. `analysis.evals[ply + 1].best`, when present and legal.
- * A mistake without any of these gives no drill.
+ * mate: it missed a mate in one, but nothing refutes it. The refutation is the
+ * opponent's reply that `findRefutation` finds with the stored evaluation of
+ * the position after the move, `analysis.evals[ply + 1]`. A move that only
+ * gives away an advantage has none, and gives no drill.
  *
  * Safe cases (`isBlunder: false`, no labels): as many as there are blunder
  * cases (times `safePerBlunder`), or fewer when the game does not have

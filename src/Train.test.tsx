@@ -252,7 +252,8 @@ it('counts only the first answer of a find the better move drill', async () => {
   play('Bf4')
   const status = within((await train()).getByRole('status'))
   expect(await status.findByText('That is the move you played in the game. The best move was O-O-O.')).toBeInTheDocument()
-  expect(status.getByText(/^Green arrow: the best move\. Red arrow: yours\./)).toBeInTheDocument()
+  // It comes with the reason, which may follow the verdict a moment later.
+  expect(await status.findByText(/^Green arrow: the best move\. Red arrow: yours\./)).toBeInTheDocument()
   await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus())
   // The arrows are also described in words for a screen reader.
   expect(screen.getByText(/the best move/, { selector: '.board-hidden p' })).toHaveTextContent(/your move/)

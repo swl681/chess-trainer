@@ -42,7 +42,7 @@ import { forcedMateFor } from '../analysis/winChance'
 import { MIN_MATERIAL } from '../classify'
 import { PIECE_VALUE, afterPass, coords, opposite, pinLine, seeMove } from '../classify/board'
 import { type Work, shared } from '../slices'
-import { engineMove, legalMove } from './drills'
+import { engineMove, legalMove, uciOf } from './moves'
 import type { DrillResult, FindBetterMoveDrill, SafeOrBlunderDrill, SpotThreatDrill, Uci } from './types'
 
 /** Why an answer was right or wrong. */
@@ -80,7 +80,7 @@ const LINE_MOVES = 10
 const DROP_PER_PAWN = 60
 
 /** Centipawns the position must drop by before anything is said to go wrong. */
-const MIN_DROP = 50
+export const MIN_DROP = 50
 
 /**
  * How far the evaluation may lie from the material on the board, in
@@ -101,17 +101,13 @@ const NAMES: Record<PieceSymbol, string> = {
   p: 'pawn',
 }
 
-function uciOf(move: Move): Uci {
-  return move.from + move.to + (move.promotion ?? '')
-}
-
 /** The notation without the mark for mate, for "Rd8 is checkmate". */
 function plain(move: Move): string {
   return move.san.replace('#', '')
 }
 
 /** What a move adds to the mover's material, in pawns. */
-function gainOf(move: Move): number {
+export function gainOf(move: Move): number {
   const taken = move.captured ? PIECE_VALUE[move.captured] : 0
   return taken + (move.promotion ? PIECE_VALUE[move.promotion] - PIECE_VALUE.p : 0)
 }
@@ -215,7 +211,7 @@ function* canReach(position: Chess, score: number, goal: number, checks = false)
  * Whether the side that has just moved stays `least` pawns or more ahead of
  * where it was, `gained` being what it has won so far.
  */
-function* holdsGain(chess: Chess, gained: number, least: number): Work<boolean> {
+export function* holdsGain(chess: Chess, gained: number, least: number): Work<boolean> {
   const replies = chess.moves()
   // Without a legal move it is mate, or else stalemate.
   if (replies.length === 0) return chess.isCheck()
@@ -229,7 +225,7 @@ function* wins(move: Move, least: number): Work<boolean> {
 }
 
 /** What the engine said about the position after a move. */
-interface Evidence {
+export interface Evidence {
   /** The evaluation of that position, or of the one before it when the move was the best one. */
   value: PositionEval
   /** The side to move in the position that `value` is for. */
@@ -239,7 +235,7 @@ interface Evidence {
 }
 
 /** The evidence from an evaluation of the position after a move. */
-function afterMove(move: Move, value: PositionEval | undefined): Evidence | undefined {
+export function afterMove(move: Move, value: PositionEval | undefined): Evidence | undefined {
   if (!value || (value.cp === undefined && value.mate === undefined)) return undefined
   return { value, toMove: opposite(move.color), line: value.pv ?? (value.best === undefined ? undefined : [value.best]) }
 }
@@ -252,7 +248,7 @@ function forBest(before: Chess, value: PositionEval | undefined, best: Move): Ev
 }
 
 /** The evaluation in centipawns for one side, a mate counting as the most there is. */
-function cpFor(value: PositionEval, side: Color, toMove: Color): number {
+export function cpFor(value: PositionEval, side: Color, toMove: Color): number {
   const mating = forcedMateFor(value, toMove)
   if (mating) return mating === side ? MAX_CP : -MAX_CP
   const cp = Math.max(-MAX_CP, Math.min(MAX_CP, value.cp ?? 0))
@@ -260,7 +256,7 @@ function cpFor(value: PositionEval, side: Color, toMove: Color): number {
 }
 
 /** The material of one side less that of the other, in pawns. */
-function balanceFor(position: Chess, side: Color): number {
+export function balanceFor(position: Chess, side: Color): number {
   return position
     .board()
     .flat()
@@ -278,7 +274,7 @@ function worthAtLeast({ value, toMove }: Evidence, side: Color, pawns: number): 
  *
  * @param gained What `side` has won with the move, negative for a loss.
  */
-function* lineKeeps(fen: string, line: readonly Uci[], side: Color, gained: number, least: number): Work<boolean> {
+export function* lineKeeps(fen: string, line: readonly Uci[], side: Color, gained: number, least: number): Work<boolean> {
   const chess = new Chess(fen)
   let score = gained
   for (const uci of line.slice(0, LINE_MOVES)) {
@@ -487,7 +483,7 @@ function capitalise(name: string): string {
 }
 
 /** How a reply punishes a move, in words, with the reply. */
-interface Punishment {
+export interface Punishment {
   /** The sentence, given what the move is called in it, for example "Bf4". */
   say: (name: string) => string
   /** Absent when the move is stalemate. */
@@ -498,7 +494,7 @@ interface Punishment {
   endsGame: boolean
 }
 
-interface PunishOptions {
+export interface PunishOptions {
   /** What the engine said after the move. */
   evidence?: Evidence
   /** What it said before the move, or after the best one. */
@@ -512,7 +508,7 @@ interface PunishOptions {
  * shown. Only the engine's own reply is named, except for a mate that needs no
  * engine.
  */
-function* punish(before: Chess, move: Move, { evidence, best, only }: PunishOptions): Work<Punishment | undefined> {
+export function* punish(before: Chess, move: Move, { evidence, best, only }: PunishOptions): Work<Punishment | undefined> {
   const after = new Chess(move.after)
   const user = move.color
   const opponent = opposite(user)

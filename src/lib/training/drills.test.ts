@@ -748,7 +748,8 @@ describe('safeOrBlunderDrills', () => {
   it('does not offer a move as safe when it loses material, even if the evaluation held', () => {
     // 11. Bf4 puts the bishop where the queen takes it. Here nothing flags it and the evaluations are level.
     const base = scandinavian()
-    const evals = base.analysis.evals.map(() => ({ cp: 20 }))
+    // Only 13. a3 loses the bishop on c4 by them.
+    const evals = base.analysis.evals.map((_, at) => (at === 25 ? { cp: -650, best: 'b5c4' } : { cp: 20 }))
     const mistakes = base.mistakes
       .filter((mistake) => mistake.ply === 24)
       .map((mistake): LabelledMistake => ({ ...mistake, labels: ['hung-piece'] }))
@@ -776,7 +777,11 @@ describe('safeOrBlunderDrills', () => {
       allowedMate: false,
       labels: ['hung-piece'],
     }
-    const drills = safeDrills(base.game, base.analysis, [flagged], { safePerBlunder: 9 })
+    // 5. Nxc3 is the engine's reply, and White stands better after it.
+    const evals = base.analysis.evals.map((evaluation, at) =>
+      at === 8 ? { cp: 200, best: 'b1c3', pv: ['b1c3', 'f8b4'] } : evaluation,
+    )
+    const drills = safeDrills(base.game, { ...base.analysis, evals }, [flagged], { safePerBlunder: 9 })
     for (const drill of drills) expect(validateDrill(drill)).toBeNull()
     expect(drills.map((drill) => [drill.ply, drill.candidateSan, drill.isBlunder])).toEqual([
       [3, 'exd4', false],
@@ -792,6 +797,9 @@ describe('safeOrBlunderDrills', () => {
     const whiteMoves = 'e4 e5 Nf3 Qh4 Nxh4 Ba3 Nxa3 d6 d4 Nf6 Bg5 h6 Nf5 hxg5 Qh5 Rxh5 Nc4'
     // The same for Black: 7... Nf4 leaves the bishop on g4 to hxg4.
     const blackMoves = 'e4 e5 Qh5 Nf6 a3 Nxh5 Ba6 Nxa6 d3 d5 Nf3 Bg4 h3 Nf4 hxg4 Qh4 Rxh4 Nc5'
+    // 8. Qh5 is the one blunder: the rook takes the queen.
+    const queenLost = { cp: -150, best: 'h8h5', pv: ['h8h5', 'a3c4'] }
+    const blackQueenLost = { cp: 150, best: 'h1h4', pv: ['h1h4', 'a6c5'] }
     const safeSans = (fixture: DrillFixture) =>
       safeDrills(fixture.game, fixture.analysis, fixture.mistakes, { safePerBlunder: 9 })
         .filter((drill) => !drill.isBlunder)
@@ -802,7 +810,8 @@ describe('safeOrBlunderDrills', () => {
         ...range(4, 5, 900),
         ...range(6, 12, 1300),
         ...range(13, 14, 950),
-        ...range(15, 17, 50),
+        ...range(15, 17, -150),
+        15: queenLost,
       })
       const drills = safeDrills(fixture.game, fixture.analysis, fixture.mistakes)
       expect(drills.some((drill) => drill.isBlunder)).toBe(true)
@@ -815,7 +824,8 @@ describe('safeOrBlunderDrills', () => {
         ...range(4, 6, -900),
         ...range(7, 13, -1300),
         ...range(14, 15, -950),
-        ...range(16, 18, -50),
+        ...range(16, 18, 150),
+        16: blackQueenLost,
       })
       const drills = safeDrills(fixture.game, fixture.analysis, fixture.mistakes)
       expect(drills.some((drill) => drill.isBlunder)).toBe(true)
@@ -825,10 +835,10 @@ describe('safeOrBlunderDrills', () => {
 
     it('is not offered as safe even when the evaluation did not move at all', () => {
       // Only the queen blunder is flagged, and the evaluation stays put over the knight move.
-      const white = drillFixture('hangs1w', whiteMoves, 'white', { ...range(4, 14, 1300), ...range(15, 17, 50) })
+      const white = drillFixture('hangs1w', whiteMoves, 'white', { ...range(4, 14, 1300), ...range(15, 17, -150), 15: queenLost })
       expect(white.mistakes.map((mistake) => mistake.san)).toEqual(['Qh4', 'Qh5'])
       expect(safeSans(white)).toEqual(['Nxh4', 'Nxa3', 'd4'])
-      const black = drillFixture('hangs1b', blackMoves, 'black', { ...range(4, 15, -1300), ...range(16, 18, -50) })
+      const black = drillFixture('hangs1b', blackMoves, 'black', { ...range(4, 15, -1300), ...range(16, 18, 150), 16: blackQueenLost })
       expect(black.mistakes.map((mistake) => mistake.san)).toEqual(['Qh4'])
       expect(safeSans(black)).toEqual(['Nxh5', 'Nxa6', 'd5'])
     })

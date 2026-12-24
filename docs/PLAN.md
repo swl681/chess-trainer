@@ -287,6 +287,15 @@ Done:
   verdict, so the same answer to the same drill always gets the same one.
 - A missed mate in one after which a slower mate remains gives no "safe or
   blunder" drill, because nothing refutes the move.
+- The reply that a blunder "loses to" has to be true
+  (`src/lib/training/refutation.ts`). It is a mate in one, or the capture that
+  wins the most when it is the engine's own reply or worth about as much, or
+  else the engine's reply when its point can be explained. After it the user
+  must stand worse, or have lost the material at the end of the engine's line
+  and not be ahead any more. A move that only gives away most of an advantage
+  gives no "safe or blunder" drill, only a "find the better move" one. Without
+  a line from the engine a capture is named only when the board shows the loss
+  and nothing else could be taken.
 - A move is offered as a safe move only when the user was not in check, had
   more than one legal move, and made no mistake or blunder on the next two
   moves.
