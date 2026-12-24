@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { lichessGame, ndjsonFetch } from './__fixtures__/lichess'
-import { fetchLichessGames, isValidUsername, LichessError, toStoredGame, type LichessGame } from './lichess'
+import { EARLIEST_GAME, fetchLichessGames, isValidUsername, LichessError, toStoredGame, type LichessGame } from './lichess'
+
+const T = 1_700_000_000_000
 
 async function collect(generator: AsyncGenerator<LichessGame>): Promise<LichessGame[]> {
   const games: LichessGame[] = []
@@ -33,7 +35,7 @@ describe('fetchLichessGames', () => {
       return ndjsonFetch([lichessGame()], calls)(input, init)
     }
 
-    const games = await collect(fetchLichessGames('TestUser', { since: 5, until: 9, max: 100, fetchImpl }))
+    const games = await collect(fetchLichessGames('TestUser', { since: T + 5, until: T + 9, max: 100, fetchImpl }))
 
     expect(games).toHaveLength(1)
     expect(accept).toBe('application/x-ndjson')
@@ -44,11 +46,18 @@ describe('fetchLichessGames', () => {
       evals: 'true',
       opening: 'true',
       division: 'true',
-      since: '5',
+      since: String(T + 5),
       // Lichess leaves out a game that began at `until` itself.
-      until: '10',
+      until: String(T + 10),
       max: '100',
     })
+  })
+
+  it('never asks for a time before Lichess began', async () => {
+    const calls: string[] = []
+    await collect(fetchLichessGames('TestUser', { since: 5, until: 9, fetchImpl: ndjsonFetch([], calls) }))
+    const params = new URL(calls[0]).searchParams
+    expect([params.get('since'), params.get('until')]).toEqual([String(EARLIEST_GAME), String(EARLIEST_GAME)])
   })
 
   it('leaves out the time window and limit when none is given', async () => {

@@ -1,20 +1,27 @@
 import { LATEST_GAP_TIME } from './importGaps'
+import { EARLIEST_GAME } from './lichess'
 
 /** A game that was still being played when an import looked. */
 export interface OngoingGame {
   id: string
   /** When the game began, in milliseconds since the epoch. */
   createdAt: number
+  /**
+   * Set when Lichess left the game out of an answer that should have had it.
+   * It is forgotten when that happens again.
+   */
+  missed?: boolean
 }
 
 /**
  * What the imports for one Lichess username have covered. Every finished game
  * that began between `from` and `to` has been seen: it is stored, was left
- * out as a variant, or lies in an `ImportGap`. The games in
- * that time that were not finished yet are in `ongoing`.
+ * out as a variant, or lies in an `ImportGap`. The games that were not
+ * finished yet are in `ongoing`, also those that began before `from`.
  *
  * The stored games alone cannot say this: a run of variants leaves nothing
- * behind, and a game between two players of this app is stored for one only.
+ * behind, a game between two players of this app is stored for one only, and
+ * a game that was remembered can be stored from long before `from`.
  */
 export interface ImportState {
   /** Lowercased Lichess username. */
@@ -23,7 +30,7 @@ export interface ImportState {
   from: number
   /** Start of the newest game seen. */
   to: number
-  /** Games between `from` and `to` to fetch once they are over. */
+  /** Games that began before `to`, to fetch once they are over. */
   ongoing: OngoingGame[]
   /**
    * Set when games were imported before unfinished games were remembered, so
@@ -54,14 +61,23 @@ function readState(value: unknown): ImportState | null {
   return state
 }
 
-/** Lists of unfinished games as one: each game once, the newest first, and nothing that is no such game. */
+/**
+ * Lists of unfinished games as one: each game once, the newest first, and
+ * nothing that is no such game. A game counts as missed only when it does in
+ * every list that has it.
+ */
 export function joinOngoing(...lists: (readonly OngoingGame[])[]): OngoingGame[] {
   const byId = new Map<string, OngoingGame>()
   for (const game of lists.flat()) {
     if (typeof game?.id !== 'string' || !LICHESS_ID.test(game.id) || !isTime(game.createdAt)) continue
-    byId.set(game.id, { id: game.id, createdAt: game.createdAt })
+    const { id, createdAt } = game
+    const missed = game.missed === true && byId.get(id)?.missed !== false
+    byId.set(id, { id, createdAt, missed })
   }
-  return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_ONGOING)
+  return [...byId.values()]
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, MAX_ONGOING)
+    .map(({ id, createdAt, missed }) => (missed ? { id, createdAt, missed } : { id, createdAt }))
 }
 
 /** The states of a list that make sense, one for each player. */
@@ -74,10 +90,49 @@ export function tidyStates(states: readonly unknown[]): ImportState[] {
   return [...byUser.values()].slice(-MAX_STATES)
 }
 
-/** The state of a player whose games were imported before states were kept. */
-export function stateFromSpan(user: string, span: { oldest: number; newest: number }): ImportState {
-  const { oldest, newest } = span
-  return { user, from: oldest, to: newest, ongoing: [], recheckFrom: oldest }
+/** What the stored games of a player say about the time their imports covered. */
+export interface StoredSpan {
+  /**
+   * Start of the oldest game that Lichess can have. Correspondence games do
+   * not count: one can be stored from long before the time covered.
+   */
+  oldest?: number
+  /** Start of the newest game that did not begin in the future. */
+  newest?: number
+}
+
+/** The span with one more game. */
+export function withGame(span: StoredSpan, game: { playedAt: number; speed?: string }, now: number): StoredSpan {
+  const { playedAt, speed } = game
+  if (playedAt < EARLIEST_GAME || playedAt > now) return span
+  return {
+    oldest: speed === 'correspondence' ? span.oldest : Math.min(span.oldest ?? Infinity, playedAt),
+    newest: Math.max(span.newest ?? -Infinity, playedAt),
+  }
+}
+
+/** How far the clock of this device can be behind that of Lichess. */
+const CLOCK_ERROR_MS = 24 * 60 * 60 * 1000
+
+/**
+ * What the imports of a player have covered, from what was saved and what is
+ * stored. The stored games stand in where nothing was saved, which is so for
+ * games imported before states were kept, and where the saved time cannot be
+ * true: before Lichess began, or after `now`. Trusting such a time would keep
+ * the games around it from ever being asked for. A time that is at most a
+ * day ahead comes from a clock that is behind, and is cut off at `now`.
+ * Null when nothing is known.
+ */
+export function settleState(
+  user: string,
+  saved: ImportState | undefined,
+  stored: StoredSpan,
+  now: number,
+): ImportState | null {
+  const from = saved && saved.from >= EARLIEST_GAME ? saved.from : stored.oldest
+  const to = saved && saved.to <= now + CLOCK_ERROR_MS ? Math.min(saved.to, now) : stored.newest
+  if (from === undefined || to === undefined || from > to) return null
+  return saved ? { ...saved, from, to } : { user, from, to, ongoing: [], recheckFrom: from }
 }
 
 /**

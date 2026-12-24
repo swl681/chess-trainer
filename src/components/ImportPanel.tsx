@@ -41,7 +41,11 @@ function describe(summary: ImportSummary, mode?: Mode): string {
   } else {
     parts.push(`Added ${plural(summary.added, 'game')}.`)
   }
-  if (summary.updated) parts.push(`Updated ${plural(summary.updated, 'stored game')} with more data from Lichess.`)
+  if (summary.updated) {
+    const [game, them] = summary.updated === 1 ? ['game', 'it'] : ['games', 'them']
+    parts.push(`Updated ${summary.updated.toLocaleString()} stored ${game} with more data from Lichess.`)
+    parts.push(`The next analysis checks ${them} again and removes drills that no longer apply.`)
+  }
   if (summary.duplicates) parts.push(`${plural(summary.duplicates, 'game')} already imported.`)
   if (summary.sidesSet) parts.push(`Your side is now known in ${plural(summary.sidesSet, 'game')}.`)
   if (summary.skipped) parts.push(`${plural(summary.skipped, 'game')} skipped (variants or no moves).`)

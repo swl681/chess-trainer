@@ -1,4 +1,4 @@
-import { isOngoing, type LichessGame } from '../lichess'
+import { EARLIEST_GAME, isOngoing, type LichessGame } from '../lichess'
 
 /** A Lichess game export with the given fields overridden. */
 export function lichessGame(overrides: Partial<LichessGame> = {}): LichessGame {
@@ -48,8 +48,12 @@ function searchTime(game: LichessGame): number {
  * documentation describes it. For the games of a user it applies `since`,
  * `until`, `sort`, `max`, `ongoing`, `finished`, `analysed` and `perfType`,
  * and sends newest first unless asked otherwise. As on the real server,
- * a game that began exactly at `since` is sent and one at `until` is not. For a list of ids it sends
- * the games it knows, ongoing ones included.
+ * a game that began exactly at `since` is sent and one at `until` is not. For
+ * a list of ids it sends the games it knows, ongoing ones included.
+ *
+ * A time before `EARLIEST_GAME` and more than 300 ids are errors, and so is a
+ * request made before the answer to the last one was read or cancelled. Each
+ * request takes a little time, and the games are looked up at the end of it.
  *
  * Requests with `analysed` or `perfType` are answered from a search on the
  * real server, whose time window is not exact at its edges. Here such a
@@ -60,8 +64,21 @@ function searchTime(game: LichessGame): number {
  * @param breakAfter End a download with a network error after this many games, when there are more.
  */
 export function lichessServer(account: LichessGame[], calls: string[] = [], breakAfter?: number): typeof fetch {
+  let open = false
   return async (input, init) => {
     calls.push(String(input))
+    if (open) return new Response('', { status: 429 })
+    open = true
+    const answer = await respond(input, init).catch((error: unknown) => {
+      open = false
+      throw error
+    })
+    if (!answer.ok) open = false
+    return answer
+  }
+
+  async function respond(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    await new Promise((resolve) => setTimeout(resolve, 2))
     const url = new URL(String(input))
     const params = url.searchParams
     let games: LichessGame[]
@@ -70,8 +87,9 @@ export function lichessServer(account: LichessGame[], calls: string[] = [], brea
       if (init?.method !== 'POST' || ids.length > 300) return new Response('', { status: 400 })
       games = account.filter((game) => ids.includes(game.id))
     } else {
-      const since = Number(params.get('since') ?? -Infinity)
+      const since = Number(params.get('since') ?? EARLIEST_GAME)
       const until = Number(params.get('until') ?? Infinity)
+      if (!(since >= EARLIEST_GAME && until >= EARLIEST_GAME)) return new Response('', { status: 400 })
       const analysed = params.get('analysed')
       const perfs = params.get('perfType')?.split(',')
       const filtered = analysed !== null || perfs !== undefined
@@ -93,15 +111,25 @@ export function lichessServer(account: LichessGame[], calls: string[] = [], brea
     const breaks = breakAfter !== undefined && games.length > breakAfter
     const sent = breaks ? games.slice(0, breakAfter) : games
     const body = new TextEncoder().encode(sent.map((game) => JSON.stringify(game) + '\n').join(''))
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(body)
-        if (!breaks) controller.close()
+    let sentBody = false
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (!sentBody) {
+            sentBody = true
+            if (body.length > 0) return controller.enqueue(body)
+          }
+          open = false
+          if (breaks) controller.error(new TypeError('connection lost'))
+          else controller.close()
+        },
+        cancel() {
+          open = false
+        },
       },
-      pull(controller) {
-        controller.error(new TypeError('connection lost'))
-      },
-    })
+      // Nothing is sent before it is read.
+      { highWaterMark: 0 },
+    )
     return new Response(stream, { status: 200 })
   }
 }

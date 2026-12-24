@@ -1,7 +1,7 @@
 // @vitest-environment node
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { openDB, type IDBPDatabase } from 'idb'
 import { ageAnalyses } from './__fixtures__/engine'
 import type { FlaggedMove, GameAnalysis, Severity } from './analysis/types'
@@ -13,6 +13,9 @@ import { scandinavian } from './training/drillFixtures'
 import { buildDrills } from './training/drills'
 import { planSession } from './training/session'
 import type { DrillKind, ReviewCard } from './training/types'
+
+/** A moment when Lichess existed, for tests about imported time. */
+const T = 1_700_000_000_000
 
 function game(id: string, playedAt: number, importedFor?: string): StoredGame {
   const stored: StoredGame = {
@@ -144,13 +147,13 @@ describe('GameStore', () => {
 
   it('reports the time span of games imported for a username', async () => {
     await store.addGames([
-      game('a', 100, 'testuser'),
-      game('b', 500, 'testuser'),
-      game('c', 300, 'testuser'),
-      game('d', 900, 'someoneelse'),
+      game('a', T + 100, 'testuser'),
+      game('b', T + 500, 'testuser'),
+      game('c', T + 300, 'testuser'),
+      game('d', T + 900, 'someoneelse'),
       game('e', 50),
     ])
-    expect(await store.importedRange('TestUser')).toEqual({ count: 3, newest: 500, oldest: 100 })
+    expect(await store.importedRange('TestUser')).toEqual({ count: 3, newest: T + 500, oldest: T + 100 })
     expect(await store.importedRange('nobody')).toBeNull()
   })
 
@@ -175,14 +178,14 @@ describe('GameStore upgrade from version 1', () => {
         database.createObjectStore('settings')
       },
     })
-    await old.put('games', game('a', 100, 'testuser'))
-    await old.put('games', game('b', 200, 'testuser'))
+    await old.put('games', game('a', T + 100, 'testuser'))
+    await old.put('games', game('b', T + 200, 'testuser'))
     await old.put('settings', 'TestUser', 'username')
     old.close()
 
     const upgraded = await GameStore.open()
-    expect(await upgraded.listGames()).toEqual([game('b', 200, 'testuser'), game('a', 100, 'testuser')])
-    expect(await upgraded.importedRange('testuser')).toEqual({ count: 2, newest: 200, oldest: 100 })
+    expect(await upgraded.listGames()).toEqual([game('b', T + 200, 'testuser'), game('a', T + 100, 'testuser')])
+    expect(await upgraded.importedRange('testuser')).toEqual({ count: 2, newest: T + 200, oldest: T + 100 })
     expect(await upgraded.getSetting('username')).toBe('TestUser')
 
     expect(await upgraded.countAnalysedGames()).toBe(0)
@@ -488,15 +491,15 @@ describe('GameStore upgrade to the current version', () => {
 
   it('upgrades a version 1 database that holds data, in one step', async () => {
     const old = await openDB('chess-trainer', 1, { upgrade: createVersion1 })
-    await old.put('games', game('a', 100, 'testuser'))
-    await old.put('games', game('b', 200, 'testuser'))
+    await old.put('games', game('a', T + 100, 'testuser'))
+    await old.put('games', game('b', T + 200, 'testuser'))
     await old.put('settings', 'TestUser', 'username')
     expect([...old.objectStoreNames]).toEqual(['games', 'settings'])
     old.close()
 
     const upgraded = await GameStore.open()
-    expect(await upgraded.listGames()).toEqual([game('b', 200, 'testuser'), game('a', 100, 'testuser')])
-    expect(await upgraded.importedRange('testuser')).toEqual({ count: 2, newest: 200, oldest: 100 })
+    expect(await upgraded.listGames()).toEqual([game('b', T + 200, 'testuser'), game('a', T + 100, 'testuser')])
+    expect(await upgraded.importedRange('testuser')).toEqual({ count: 2, newest: T + 200, oldest: T + 100 })
     expect(await upgraded.getSetting('username')).toBe('TestUser')
 
     // The stores of version 2 and of version 3 are both there and work.
@@ -1219,24 +1222,24 @@ describe('GameStore owners', () => {
       userColor: 'white',
     })
     await store.addGames([
-      between('older', 500),
-      between('inside', 2000),
-      between('newer', 3500),
-      { ...between('other', 2000), black: { name: 'Third' } },
+      between('older', T + 500),
+      between('inside', T + 2000),
+      between('newer', T + 3500),
+      { ...between('other', T + 2000), black: { name: 'Third' } },
     ])
-    await store.saveAnalysis(analysis('inside'), 2000, [mistake(0), mistake(2)])
+    await store.saveAnalysis(analysis('inside'), T + 2000, [mistake(0), mistake(2)])
     await store.putCards([card('inside', 0)])
-    await store.addGames([mine('m1', 1000), between('inside', 2000), mine('m2', 3000)])
+    await store.addGames([mine('m1', T + 1000), between('inside', T + 2000), mine('m2', T + 3000)])
     expect((await store.listOwners()).find((owner) => owner.key === 'foe')).toMatchObject({ games: 4, shared: 1 })
 
     expect(await store.removeOwner('foe')).toEqual({ removed: 3, handedOver: 1 })
 
-    expect(await store.getGame('inside')).toEqual({ ...between('inside', 2000), importedFor: 'me', userColor: 'black' })
+    expect(await store.getGame('inside')).toEqual({ ...between('inside', T + 2000), importedFor: 'me', userColor: 'black' })
     expect(await store.listGameMistakes('inside')).toEqual([])
     expect((await store.listCards()).filter((c) => c.gameId === 'inside')).toEqual([])
     expect((await store.listUnanalysedGames()).map((g) => g.id)).toContain('inside')
     // The other two games against Me are outside the time covered, where the next import asks for them.
-    expect(await store.importedRange('me')).toEqual({ count: 3, oldest: 1000, newest: 3000 })
+    expect(await store.importedRange('me')).toEqual({ count: 3, oldest: T + 1000, newest: T + 3000 })
     for (const id of ['older', 'newer', 'other']) expect(await store.getGame(id)).toBeUndefined()
   })
 
@@ -1302,42 +1305,82 @@ describe('GameStore.addGames with a Lichess copy that has an analysis', () => {
 describe('GameStore and what the imports have covered', () => {
   it('knows it from the games when nothing was saved, and from the saved state otherwise', async () => {
     expect(await store.importState('Me')).toBeNull()
-    await store.addGames([game('a', 100, 'me'), game('b', 300, 'me')])
+    await store.addGames([game('a', T + 100, 'me'), game('b', T + 300, 'me')])
     expect(await store.importState('Me')).toEqual({
       user: 'me',
-      from: 100,
-      to: 300,
+      from: T + 100,
+      to: T + 300,
       ongoing: [],
-      recheckFrom: 100,
+      recheckFrom: T + 100,
     })
-    const state = { user: 'me', from: 50, to: 900, ongoing: [{ id: 'slowgame', createdAt: 60 }] }
+    const state = { user: 'me', from: T + 50, to: T + 900, ongoing: [{ id: 'slowgame', createdAt: T + 60 }] }
     await store.saveImportState(state)
     expect(await store.importState('Me')).toEqual(state)
-    expect(await store.importedRange('Me')).toEqual({ count: 2, oldest: 50, newest: 900 })
+    expect(await store.importedRange('Me')).toEqual({ count: 2, oldest: T + 50, newest: T + 900 })
   })
 
   it('forgets it with the games of the player, and keeps that of the others', async () => {
-    await store.addGames([game('a', 100, 'me'), game('b', 100, 'foe')])
-    await store.saveImportState({ user: 'me', from: 50, to: 900, ongoing: [] })
-    await store.saveImportState({ user: 'foe', from: 50, to: 900, ongoing: [] })
+    await store.addGames([game('a', T + 100, 'me'), game('b', T + 100, 'foe')])
+    await store.saveImportState({ user: 'me', from: T + 50, to: T + 900, ongoing: [] })
+    await store.saveImportState({ user: 'foe', from: T + 50, to: T + 900, ongoing: [] })
     await store.removeOwner('me')
     expect(await store.importState('me')).toBeNull()
-    expect(await store.importState('foe')).toMatchObject({ from: 50, to: 900 })
+    expect(await store.importState('foe')).toMatchObject({ from: T + 50, to: T + 900 })
   })
 
   it('hands a game over when the other player has covered its time, even with no game stored for them', async () => {
-    const shared: StoredGame = { ...game('a', 100, 'foe'), white: { name: 'Foe' }, black: { name: 'Me' }, userColor: 'white' }
+    const shared: StoredGame = { ...game('a', T + 100, 'foe'), white: { name: 'Foe' }, black: { name: 'Me' }, userColor: 'white' }
     await store.addGames([shared])
-    await store.saveImportState({ user: 'me', from: 50, to: 900, ongoing: [] })
+    await store.saveImportState({ user: 'me', from: T + 50, to: T + 900, ongoing: [] })
     expect(await store.removeOwner('foe')).toEqual({ removed: 0, handedOver: 1 })
     expect(await store.getGame('a')).toMatchObject({ importedFor: 'me', userColor: 'black' })
   })
 
-  it.each(['not json', '{}', '[null, 5, {"user":"me"}, {"user":"me","from":5,"to":1,"ongoing":[]}]'])(
+  it.each(['not json', '{}', '[null, 5, {"user":"me"}, {"user":"me","from":1700000000005,"to":1700000000001,"ongoing":[]}]'])(
     'ignores a damaged setting: %s',
     async (value) => {
       await store.setSetting('importStates', value)
       expect(await store.importState('me')).toBeNull()
     },
   )
+
+  describe('when that cannot be true', () => {
+    const HOUR = 3_600_000
+    const save = (from: number, to: number) => store.saveImportState({ user: 'me', from, to, ongoing: [] })
+
+    it('goes by the newest stored game instead of a time in the future', async () => {
+      await store.addGames([game('a', T + 100, 'me'), game('b', T + 300, 'me')])
+      await save(T, Date.now() + 30 * HOUR)
+      expect(await store.importState('me')).toEqual({ user: 'me', from: T, to: T + 300, ongoing: [] })
+      await store.addGames([game('later', Date.now() + HOUR, 'me')])
+      expect(await store.importState('me')).toMatchObject({ to: T + 300 })
+    })
+
+    it('cuts a time off at now when the clock here is only a little behind', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: T + 2 * HOUR })
+      try {
+        await save(T, T + 5 * HOUR)
+        expect(await store.importState('me')).toMatchObject({ from: T, to: T + 2 * HOUR })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('goes by the oldest stored game instead of a time before Lichess', async () => {
+      await store.addGames([game('a', T + 100, 'me')])
+      await save(0, T + 500)
+      expect(await store.importState('me')).toEqual({ user: 'me', from: T + 100, to: T + 500, ongoing: [] })
+    })
+
+    it('knows nothing when no game is stored', async () => {
+      await save(0, T)
+      expect(await store.importState('me')).toBeNull()
+      expect(await store.importedRange('me')).toBeNull()
+    })
+  })
+
+  it('does not take a correspondence game for the start of what was covered', async () => {
+    await store.addGames([{ ...game('slow', T, 'me'), speed: 'correspondence' }, game('a', T + 100, 'me'), game('b', T + 300, 'me')])
+    expect(await store.importState('me')).toMatchObject({ from: T + 100, to: T + 300 })
+  })
 })

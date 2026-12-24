@@ -12,6 +12,8 @@ import { scandinavian as makeScandinavian, scotch as makeScotch, type DrillFixtu
 import type { ReviewCard } from './training/types'
 
 const NOW = Date.UTC(2026, 11, 24, 12)
+/** A moment when Lichess existed, for tests about imported time. */
+const T = 1_700_000_000_000
 const CARD = 'find-better-move:scandi01:20'
 
 // Made once, because working out the labels is slow.
@@ -310,10 +312,10 @@ describe('a backup merged into other data', () => {
 
   it('notes the time between the Lichess games of the two sides, also from the backup', async () => {
     const at = (id: string, playedAt: number): StoredGame => ({ ...scandinavian(id).game, playedAt, importedFor: 'testuser' })
-    await store.addGames([at('newgame1', 5000), at('newgame2', 6000)])
-    await other.addGames([at('oldgame1', 1000), at('oldgame2', 2000)])
+    await store.addGames([at('newgame1', T + 5000), at('newgame2', T + 6000)])
+    await other.addGames([at('oldgame1', T + 1000), at('oldgame2', T + 2000)])
     await merge()
-    const gap = { user: 'testuser', since: 2001, until: 4999 }
+    const gap = { user: 'testuser', since: T + 2001, until: T + 4999 }
     expect(await other.listImportGaps('TestUser')).toEqual([gap])
     await merge()
     expect(await other.listImportGaps('TestUser')).toEqual([gap])
@@ -335,38 +337,69 @@ describe('a backup merged into other data', () => {
     const at = (id: string, playedAt: number): StoredGame => ({ ...scandinavian(id).game, playedAt, importedFor: 'testuser' })
 
     it('comes along into an empty browser', async () => {
-      await store.saveImportState(state(1000, 2000, 'slowgame'))
+      await store.saveImportState(state(T + 1000, T + 2000, 'slowgame'))
       await merge()
-      expect(await other.importState('testuser')).toEqual(state(1000, 2000, 'slowgame'))
+      expect(await other.importState('testuser')).toEqual(state(T + 1000, T + 2000, 'slowgame'))
     })
 
     it('is joined, with the unfinished games of both sides and the time in between as a gap', async () => {
-      await store.saveImportState(state(5000, 6000, 'slowgame', 'bothgame'))
-      await other.saveImportState(state(1000, 2000, 'minegame'))
+      await store.saveImportState(state(T + 5000, T + 6000, 'slowgame', 'bothgame'))
+      await other.saveImportState(state(T + 1000, T + 2000, 'minegame'))
       await merge()
       await merge()
       const joined = await other.importState('testuser')
-      expect(joined).toMatchObject({ from: 1000, to: 6000 })
+      expect(joined).toMatchObject({ from: T + 1000, to: T + 6000 })
       expect(joined?.ongoing.map((game) => game.id)).toEqual(['slowgame', 'bothgame', 'minegame'])
-      expect(await other.listImportGaps('testuser')).toEqual([{ user: 'testuser', since: 2001, until: 4999 }])
+      expect(await other.listImportGaps('testuser')).toEqual([{ user: 'testuser', since: T + 2001, until: T + 4999 }])
     })
 
     it('counts for the gap, not the games: variants seen on either side are no gap', async () => {
-      await store.addGames([at('newgame1', 5000)])
-      await store.saveImportState(state(1500, 5000))
-      await other.addGames([at('oldgame1', 1000)])
-      await other.saveImportState(state(1000, 2000))
+      await store.addGames([at('newgame1', T + 5000)])
+      await store.saveImportState(state(T + 1500, T + 5000))
+      await other.addGames([at('oldgame1', T + 1000)])
+      await other.saveImportState(state(T + 1000, T + 2000))
       await merge()
       expect(await other.listImportGaps('testuser')).toEqual([])
     })
 
     it('has the time of a backup from an earlier version looked through again', async () => {
-      await store.addGames([at('newgame1', 5000), at('newgame2', 6000)])
-      await other.saveImportState(state(1000, 7000))
+      await store.addGames([at('newgame1', T + 5000), at('newgame2', T + 6000)])
+      await other.saveImportState(state(T + 1000, T + 7000))
       const file = JSON.parse(await backupOf(store))
       delete file.settings.importStates
       await other.restore(parseBackup(JSON.stringify(file)))
-      expect(await other.importState('testuser')).toEqual({ ...state(1000, 7000), recheckFrom: 5000 })
+      expect(await other.importState('testuser')).toEqual({ ...state(T + 1000, T + 7000), recheckFrom: T + 5000 })
+    })
+
+    it.each<[string, (file: any) => void]>([
+      ['ends in the future', (file) => (file.settings.importStates[0].to = Date.now() + 100_000_000)],
+      ['begins before Lichess', (file) => (file.settings.importStates[0].from = 0)],
+    ])('is taken from the games when it %s', async (_what, change) => {
+      await store.addGames([at('newgame1', T + 5000), at('newgame2', T + 6000)])
+      await store.saveImportState(state(T + 5000, T + 6000))
+      const file = JSON.parse(await backupOf(store))
+      change(file)
+      await other.restore(parseBackup(JSON.stringify(file)))
+      expect(await other.getSetting('importStates')).toBe(JSON.stringify([state(T + 5000, T + 6000)]))
+    })
+
+    it('does not begin at a correspondence game in a backup from an earlier version', async () => {
+      await store.addGames([{ ...at('slowgame', T), speed: 'correspondence' }, at('newgame1', T + 5000), at('newgame2', T + 6000)])
+      const file = JSON.parse(await backupOf(store))
+      delete file.settings.importStates
+      await other.restore(parseBackup(JSON.stringify(file)))
+      expect(await other.importState('testuser')).toMatchObject({ from: T + 5000, to: T + 6000 })
+    })
+
+    it('keeps which unfinished games were missing in an answer, unless the other side saw them since', async () => {
+      const missed = (...ids: string[]) => ({
+        ...state(T + 1000, T + 2000),
+        ongoing: ['slowgame', 'bothgame'].map((id, i) => ({ id, createdAt: T - i, ...(ids.includes(id) ? { missed: true } : {}) })),
+      })
+      await store.saveImportState(missed('slowgame', 'bothgame'))
+      await other.saveImportState(missed('bothgame'))
+      await merge()
+      expect(await other.importState('testuser')).toEqual(missed('bothgame'))
     })
   })
 

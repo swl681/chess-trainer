@@ -15,7 +15,7 @@ import {
   MAX_EXTRA_LOOKED,
   type LichessImportOptions,
 } from './importer'
-import { toStoredGame, type LichessGame } from './lichess'
+import { EARLIEST_GAME, toStoredGame, type LichessGame } from './lichess'
 import { movesFromSan } from './position'
 import { GameStore } from './store'
 import { syncCards } from './training/cardSync'
@@ -29,7 +29,10 @@ beforeEach(async () => {
   store = await GameStore.open()
 })
 
-const games = (count: number, firstTime = 1000) =>
+/** A moment when Lichess existed. */
+const T = 1_700_000_000_000
+
+const games = (count: number, firstTime = T + 1000) =>
   Array.from({ length: count }, (_, i) => lichessGame({ id: `game${String(i).padStart(4, '0')}`, createdAt: firstTime + i }))
 
 describe('importFromLichess', () => {
@@ -62,7 +65,7 @@ describe('importFromLichess', () => {
     await importFromLichess({ store, username: 'TestUser', mode: 'latest', fetchImpl: lichessServer(games(3)) })
 
     const calls: string[] = []
-    const newer = [lichessGame({ id: 'newgame1', createdAt: 5000 })]
+    const newer = [lichessGame({ id: 'newgame1', createdAt: T + 5000 })]
     const summary = await importFromLichess({
       store,
       username: 'testuser',
@@ -72,7 +75,7 @@ describe('importFromLichess', () => {
     })
 
     const params = new URL(calls[1]).searchParams
-    expect(params.get('since')).toBe('1003')
+    expect(params.get('since')).toBe(String(T + 1003))
     expect(params.get('sort')).toBe('dateAsc')
     expect(params.has('max')).toBe(false)
     expect(summary).toMatchObject({ added: 1, duplicates: 0 })
@@ -86,7 +89,7 @@ describe('importFromLichess', () => {
     await importFromLichess({ store, username: 'TestUser', mode: 'older', max: 100, fetchImpl: lichessServer([], calls) })
 
     const params = new URL(calls[1]).searchParams
-    expect(params.get('until')).toBe('1000')
+    expect(params.get('until')).toBe(String(T + 1000))
     expect(params.get('max')).toBe('100')
     expect(params.has('since')).toBe(false)
   })
@@ -95,7 +98,7 @@ describe('importFromLichess', () => {
     await importFromPgn(store, '[Site "https://lichess.org/game0000"]\n\n1. e4 e5 *')
     expect(await store.importedRange('TestUser')).toBeNull()
 
-    const fetched = [lichessGame({ id: 'game0000', createdAt: 1000, clocks: [60000, 59000] }), ...games(1, 2000)]
+    const fetched = [lichessGame({ id: 'game0000', createdAt: T + 1000, clocks: [60000, 59000] }), ...games(1, T + 2000)]
     fetched[1].id = 'game0001'
     const summary = await importFromLichess({
       store,
@@ -107,7 +110,7 @@ describe('importFromLichess', () => {
     expect(summary).toMatchObject({ added: 1, duplicates: 0, updated: 1 })
     const upgraded = (await store.listGames()).find((game) => game.id === 'game0000')
     expect(upgraded).toMatchObject({ source: 'lichess', importedFor: 'testuser', clocks: [60000, 59000] })
-    expect(await store.importedRange('TestUser')).toEqual({ count: 2, oldest: 1000, newest: 2000 })
+    expect(await store.importedRange('TestUser')).toEqual({ count: 2, oldest: T + 1000, newest: T + 2000 })
   })
 
   describe('against a server that applies the time window', () => {
@@ -161,7 +164,7 @@ describe('importFromLichess', () => {
   describe('with a gap between two spans', () => {
     // This device has the oldest 10 games, the restored backup the newest 10 of the first 200.
     const account = games(205)
-    const GAP = { user: 'testuser', since: 1010, until: 1189 }
+    const GAP = { user: 'testuser', since: T + 1010, until: T + 1189 }
     const stored = () => store.countGames()
     const gaps = () => store.listImportGaps('testuser')
 
@@ -196,7 +199,7 @@ describe('importFromLichess', () => {
     it('fetches the new games first, then the gap, and forgets it', async () => {
       const calls: string[] = []
       expect(await run(lichessServer(account), { calls })).toEqual({ added: 185, duplicates: 0, skipped: 0, failed: 0 })
-      expect(calls.slice(1, 3).map((call) => new URL(call).searchParams.get('since'))).toEqual(['1200', '1010'])
+      expect(calls.slice(1, 3).map((call) => new URL(call).searchParams.get('since'))).toEqual([String(T + 1200), String(T + 1010)])
       expect(await stored()).toBe(205)
       expect(await gaps()).toEqual([])
     })
@@ -204,7 +207,7 @@ describe('importFromLichess', () => {
     it('respects the chosen limit and goes on from there', async () => {
       // 5 of the 60 are new games.
       expect(await run(lichessServer(account), { max: 60 })).toMatchObject({ added: 60, gapLeft: 'more' })
-      expect(await gaps()).toEqual([{ ...GAP, since: 1065 }])
+      expect(await gaps()).toEqual([{ ...GAP, since: T + 1065 }])
       expect(await run(lichessServer(account), { max: 100 })).toMatchObject({ added: 100, duplicates: 0, gapLeft: 'more' })
       const last = await run(lichessServer(account), { max: 100 })
       expect(last).toEqual({ added: 25, duplicates: 0, skipped: 0, failed: 0 })
@@ -214,7 +217,7 @@ describe('importFromLichess', () => {
 
     it('goes on after a failure where it stopped, and the import itself succeeds', async () => {
       expect(await run(lichessServer(account, [], 70))).toMatchObject({ added: 75, gapLeft: 'failed' })
-      expect(await gaps()).toEqual([{ ...GAP, since: 1080 }])
+      expect(await gaps()).toEqual([{ ...GAP, since: T + 1080 }])
       expect(await run(lichessServer(account))).toMatchObject({ added: 110, duplicates: 0 })
       expect(await stored()).toBe(205)
     })
@@ -236,7 +239,7 @@ describe('importFromLichess', () => {
         )
       }
       await expect(run(cancelled, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' })
-      expect(await gaps()).toEqual([{ ...GAP, since: 1070 }])
+      expect(await gaps()).toEqual([{ ...GAP, since: T + 1070 }])
     })
 
     it.each([429, 500, 502, 404])('keeps the gap for later on HTTP %i, with the new games stored', async (status) => {
@@ -374,34 +377,95 @@ describe('importFromLichess over time', () => {
     expect(calls.some((call) => call.includes('_ids'))).toBe(false)
   })
 
-  it('remembers a running game of the time that is added by loading older games', async () => {
-    const slow = played('slowgame', 1, { status: 'started' })
+  it('fetches a game from before the time covered once it is over, and leaves that time as it is', async () => {
+    const slow = played('slowgame', 1, { status: 'started', speed: 'correspondence' })
     account.push(played('fast0001', 0), slow, played('fast0002', 2), played('fast0003', 3))
-    await run('latest', 1)
-    expect((await store.importState('testuser'))?.ongoing).toEqual([])
-    await run('older', 2)
-    expect((await store.importState('testuser'))?.ongoing).toEqual([{ id: 'slowgame', createdAt: slow.createdAt }])
-    slow.status = 'resign'
-    expect(await run()).toMatchObject({ added: 1 })
-  })
-
-  it('leaves an ended game outside the time covered to the loading of older games', async () => {
-    const slow = played('slowgame', 1, { status: 'started' })
-    account.push(played('fast0001', 0), slow, played('fast0002', 2), played('fast0003', 3))
-    await run('latest', 1)
+    expect(await run('latest', 1)).toMatchObject({ added: 1, ongoing: 1, older: 'more' })
     slow.status = 'mate'
-    expect(await run()).toMatchObject({ added: 0 })
-    expect(await run('older')).toMatchObject({ added: 3, older: 'start' })
+    expect(await run()).toMatchObject({ added: 1 })
+    expect(await has('slowgame')).toBe(true)
+    expect(await store.importState('testuser')).toMatchObject({ from: START + 3 * DAY, ongoing: [] })
+    // The games between it and the time covered are still found.
+    expect(await run('older')).toMatchObject({ added: 2, duplicates: 1, older: 'start' })
   })
 
-  it('forgets a running game that was aborted, and a variant', async () => {
-    account.push(played('fast0001', 0), played('slowgame', 1, { status: 'started' }), played('fast0002', 2))
-    account.push(played('atomic01', 1, { status: 'started', variant: 'atomic' }))
+  it('forgets a running game only when it is missing in two imports, and never remembers a variant', async () => {
+    const slow = played('slowgame', 1, { status: 'started' })
+    account.push(played('fast0001', 0), slow, played('fast0002', 2), played('atomic01', 1, { status: 'started', variant: 'atomic' }))
     expect(await run()).toMatchObject({ ongoing: 1 })
     account.splice(1, 1)
     await run()
+    expect((await store.importState('testuser'))?.ongoing).toEqual([{ id: 'slowgame', createdAt: slow.createdAt, missed: true }])
+    await run()
     expect(calls.filter((call) => call.includes('_ids'))).toHaveLength(1)
     expect((await store.importState('testuser'))?.ongoing).toEqual([])
+    await run()
+    expect(calls.some((call) => call.includes('_ids'))).toBe(false)
+  })
+
+  it('still gets a game that was missing in one answer', async () => {
+    const slow = played('slowgame', 1, { status: 'started' })
+    account.push(played('fast0001', 0), slow, played('fast0002', 2))
+    await run()
+    slow.status = 'mate'
+    const server = lichessServer(account)
+    const empty: typeof fetch = async (input, init) => (String(input).includes('_ids') ? new Response('') : server(input, init))
+    expect(await run('latest', undefined, { fetchImpl: empty })).toMatchObject({ added: 0 })
+    expect(await run()).toMatchObject({ added: 1 })
+  })
+
+  it('starts counting anew when a missing game is seen being played', async () => {
+    const slow = played('slowgame', 1, { status: 'started' })
+    account.push(played('fast0001', 0), slow, played('fast0002', 2))
+    await run()
+    const [taken] = account.splice(1, 1)
+    await run()
+    account.push(taken)
+    await run()
+    expect((await store.importState('testuser'))?.ongoing).toEqual([{ id: 'slowgame', createdAt: slow.createdAt }])
+  })
+
+  it.each(['aborted', 'noStart'])('does not store a remembered game that ended as %s, nor ask for it again', async (status) => {
+    const slow = played('slowgame', 1, { status: 'started' })
+    account.push(played('fast0001', 0), slow, played('fast0002', 2))
+    await run()
+    slow.status = status
+    expect(await run()).toEqual({ added: 0, duplicates: 0, skipped: 0, failed: 0 })
+    expect(await has('slowgame')).toBe(false)
+    expect((await store.importState('testuser'))?.ongoing).toEqual([])
+  })
+
+  it('asks for at most 300 ended games at a time', async () => {
+    const slow = many(301, 's', 1, { status: 'started' })
+    account.push(played('fast0001', 0), ...slow, played('fast0002', 2))
+    expect(await run()).toMatchObject({ added: 2, ongoing: 301 })
+    for (const game of slow) game.status = 'mate'
+    expect(await run()).toEqual({ added: 301, duplicates: 0, skipped: 0, failed: 0 })
+    expect(calls.filter((call) => call.includes('_ids'))).toHaveLength(2)
+  })
+
+  it('takes the first moment of Lichess for the start of the history, without asking for more', async () => {
+    account.push(lichessGame({ id: 'first001', createdAt: EARLIEST_GAME }), lichessGame({ id: 'early002', createdAt: EARLIEST_GAME + 5 }))
+    expect(await run()).toMatchObject({ added: 2, older: 'start' })
+    expect(calls).toHaveLength(2)
+    expect(await run('older')).toMatchObject({ added: 0, older: 'start' })
+    expect(calls).toHaveLength(1)
+    // The search for analyses asks from a day earlier than needed.
+    account[1].analysis = EVALS
+    expect(await run('analysis')).toMatchObject({ added: 0 })
+    expect(params()[0].since).toBe(String(EARLIEST_GAME))
+  })
+
+  it.each([
+    ['ends in the future', { from: START, to: Date.now() + 1000 * DAY }],
+    ['begins before Lichess', { from: 0, to: START + 2 * DAY }],
+  ])('recovers when what was saved about earlier imports %s', async (_what, span) => {
+    account.push(...[0, 1, 2, 3].map((day) => played(`fast000${day}`, day)))
+    await store.addGames([1, 2].map((i) => toStoredGame(account[i], 'TestUser')!))
+    await store.saveImportState({ user: 'testuser', ongoing: [], ...span, from: span.from && START + DAY })
+    expect(await run()).toMatchObject({ added: 1 })
+    expect(await run('older')).toMatchObject({ added: 1, older: 'start' })
+    expect(await store.countGames()).toBe(4)
   })
 
   it('keeps an ended game for the next import when it cannot be fetched now', async () => {
@@ -442,14 +506,18 @@ describe('importFromLichess over time', () => {
     account.push(lichessGame({ id: 'before01', createdAt: now - DAY }))
     await run()
     // Two games begin during the next import, and only the later one ends before it is over.
-    const slow = lichessGame({ id: 'slowgame', createdAt: Date.now() + 5, status: 'started' })
+    const slow = lichessGame({ id: 'slowgame', status: 'started' })
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 5))
     const server = lichessServer(account)
     await run('latest', undefined, {
       fetchImpl: async (input, init) => {
         const answer = await server(input, init)
         if (String(input).includes('ongoing')) {
-          await new Promise((resolve) => setTimeout(resolve, 30))
-          account.push(slow, lichessGame({ id: 'fast0001', createdAt: slow.createdAt + 5 }))
+          await pause()
+          slow.createdAt = Date.now()
+          await pause()
+          account.push(slow, lichessGame({ id: 'fast0001', createdAt: Date.now() }))
+          await pause()
         }
         return answer
       },
