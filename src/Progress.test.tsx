@@ -645,9 +645,100 @@ it('says nothing about types while they are still being worked out', async () =>
   expect(screen.getByRole('region', { name: 'Blunders and mistakes by move number' })).toBeInTheDocument()
 
   rerender({ typesPending: false })
+  await vi.waitFor(() => expect(findings()).toHaveLength(2))
   expect(findings()[0]).toBe('Your most common type of mistake: missed captures, 3 of your 6 blunders and mistakes.')
   expect(bars('Blunders and mistakes by type')[0]).toEqual(['Missed capture', '3', '50%', '1 blunder'])
   expect(segments('Blunders and mistakes by game phase')[0]).toEqual(['Opening', '2', '33%'])
+  store.close()
+})
+
+/** A store whose reads take their data when they start and hand it over when they are let go. */
+async function heldReads(old: number) {
+  await seed(sevenGames())
+  const store = await GameStore.open()
+  const real = store.readStatsRecords.bind(store)
+  const release: (() => void)[] = []
+  vi.spyOn(store, 'readStatsRecords').mockImplementation(async () => {
+    const early = release.length < old
+    const gate = new Promise<void>((resolve) => release.push(resolve))
+    const records = await real()
+    await gate
+    // The first reads find the mistakes as they were stored before their types were known.
+    return early ? { ...records, mistakes: records.mistakes.map((each) => ({ ...each, labels: [] })) } : records
+  })
+  return { store, release }
+}
+
+const typeChart = () => screen.queryByRole('region', { name: 'Blunders and mistakes by type' })
+
+it('reads again at once when the types are worked out, and keeps the charts by type back until then', async () => {
+  const { store, release } = await heldReads(1)
+  // The interval is long: the read after the update must not wait for it.
+  const element = (typesPending: boolean, revision: number) => (
+    <ProgressView store={store} active revision={revision} typesPending={typesPending} refreshIntervalMs={60_000} onShowView={() => {}} />
+  )
+  const view = render(element(true, 0))
+  await vi.waitFor(() => expect(release).toHaveLength(1))
+  release[0]()
+  await vi.waitFor(() => expect(blunders()).toBe(3))
+
+  view.rerender(element(false, 1))
+  expect(typeChart()).not.toBeInTheDocument()
+  expect(region('What goes wrong most').getByRole('status')).toHaveTextContent('Working out mistake types…')
+  await vi.waitFor(() => expect(release).toHaveLength(2))
+  expect(typeChart()).not.toBeInTheDocument()
+  release[1]()
+  await vi.waitFor(() => expect(typeChart()).toBeInTheDocument())
+  expect(bars('Blunders and mistakes by type')[0]).toEqual(['Missed capture', '3', '50%', '1 blunder'])
+  store.close()
+})
+
+it('does not trust a read that began before the types were worked out and ended after', async () => {
+  const { store, release } = await heldReads(1)
+  const element = (typesPending: boolean) => (
+    <ProgressView store={store} active revision={0} typesPending={typesPending} refreshIntervalMs={0} onShowView={() => {}} />
+  )
+  const view = render(element(true))
+  await vi.waitFor(() => expect(release).toHaveLength(1))
+  view.rerender(element(false))
+  release[0]()
+  await vi.waitFor(() => expect(blunders()).toBe(3))
+  expect(typeChart()).not.toBeInTheDocument()
+  await vi.waitFor(() => expect(release).toHaveLength(2))
+  release[1]()
+  await vi.waitFor(() => expect(typeChart()).toBeInTheDocument())
+  expect(bars('Blunders and mistakes by type')[0]).toEqual(['Missed capture', '3', '50%', '1 blunder'])
+  store.close()
+})
+
+it('says so when another try fails too, and gives the focus to the heading when one works', async () => {
+  await seed(gamesWithBlunders(2, () => 1))
+  const { store, rerender } = await renderView()
+  await vi.waitFor(() => expect(blunders()).toBe(2))
+  let fail!: () => void
+  const reads = vi
+    .spyOn(store, 'readStatsRecords')
+    .mockImplementation(() => new Promise((_resolve, reject) => (fail = () => reject(new Error('storage')))))
+  rerender({ revision: 1 })
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1))
+  fail()
+  const button = within(await screen.findByRole('alert')).getByRole('button', { name: 'Try again' })
+
+  for (const [number, words] of [[2, 'Tried again 1 time.'], [3, 'Tried again 2 times.']] as const) {
+    button.focus()
+    fireEvent.click(button)
+    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(number))
+    expect(screen.getByRole('alert')).toHaveTextContent('Trying again...')
+    fail()
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(words))
+    expect(screen.getByRole('alert')).toHaveTextContent('Your numbers still cannot be read.')
+    expect(button).toHaveFocus()
+  }
+
+  reads.mockRestore()
+  fireEvent.click(button)
+  await vi.waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+  expect(screen.getByRole('heading', { name: 'Progress' })).toHaveFocus()
   store.close()
 })
 

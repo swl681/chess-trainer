@@ -123,6 +123,14 @@ Done:
   `analyses` and `mistakes`) and shown under "Your mistakes": counts by
   severity and the latest 50. Only your own moves are flagged when the app
   knows which side you played, otherwise both sides' moves.
+- The two engine files have the same name but for the ending
+  (`build/engineFiles.ts`), so the script also finds the other file when it is
+  not told its address.
+- The page downloads the engine files itself and hands the WebAssembly file to
+  the worker (`src/lib/engine/download.ts`), because a worker that cannot load
+  it says nothing. A failed download is reported at once and names the
+  connection. A slow one is only given up when nothing arrives for 30
+  seconds. While it loads the screen says "Loading the chess engine...".
 - The engine is downloaded only when a game needs it. If it fails it is
   restarted once for that game. The run stops with a message only when the
   engine cannot be started or a fresh engine does not work either.
@@ -236,6 +244,10 @@ Done:
   game through again and a repeat reads only the keys of the stored records. A game
   whose drills cannot be built is counted and left alone, and a run that
   fails is reported on the Train screen with a button to try again.
+- A run of the analysis leads on to the training: when it ends, and during the
+  run as soon as finished games gave drills, "Start training" on the Games
+  screen opens a session. For this the card sync also runs during an analysis,
+  after every game until there is a drill and then at most every 15 seconds.
 - A session has up to 10 drills: reviews first, the most overdue in front,
   then at most 5 new ones. Three places are kept for new drills even when
   more reviews are due, two from 30 due reviews on and one from 60 on. Places
@@ -379,8 +391,9 @@ Done:
   time appear only from two full groups (20 dated analysed games); before
   that there is only a note with the number of games still needed.
 - A running analysis is named at the top, because the numbers still change.
-  A failed read can be tried again. While mistake types are worked out, the
-  charts by type and by game phase wait.
+  A failed read can be tried again, and a repeated failure says so. While
+  mistake types are worked out, the charts by type and by game phase wait, and
+  they go on waiting until a read that began after that work has arrived.
 - Titles say what a chart counts: blunders and mistakes, or blunders only.
 - Training uses the words of the Train view: what is due stands apart from
   the three groups (new, still being learned, well known) that add up to
@@ -448,6 +461,89 @@ Known limits:
   `backup.ts`. The compiler asks for it.
 - A restore in one tab while a drill of the same game is answered in another
   can lose one of the two results.
+
+### 8. Phone screens, installing and offline use
+
+- The app is usable on a phone upright and on its side, and with large text.
+- It can be put on the home screen and works without a connection.
+- Done when: checked in a browser at 390x844, 844x390, 740x360, 320x568 and
+  1100x800, at normal size and with twice the text size, and when the update
+  cases below were tried with two real builds.
+
+Done, screens:
+
+- On a short wide screen a drill has the board at the left, as high as the
+  screen, and everything else in a column beside it. The column scrolls and the
+  board stays. This is done in `src/index.css` alone, with `display: contents`
+  on the boxes around the board. The class `training` on `main` marks an open
+  drill.
+- With the text at 200 percent nothing is wider than a 390 px screen: tabs and
+  rows wrap, fields shrink, and tiles go to one column.
+- Fields have at least 16 px text, because an iPhone zooms in on smaller ones.
+  Buttons, fields, file choosers and tabs are at least 44 px high.
+- `build.target` is Safari 15.4, so the styles use `min-width` and `max-width`
+  and not the range syntax that iOS before 16.4 ignores.
+
+Done, installing and offline use:
+
+- `public/manifest.webmanifest`, the icons in `public/icons/` and the Apple tags
+  in `index.html` let a phone put the app on its home screen. All addresses are
+  relative, so this works in the subfolder. The PNG icons were rendered from
+  `public/favicon.svg`: with round corners for `icon-*`, full squares for the
+  maskable and the Apple one.
+- The service worker is written by hand (`src/pwa/sw.js`). The build
+  (`build/serviceWorker.ts`) puts in the version of the build and the SHA-256
+  of every file, and marks the page with the same version. The page's side is
+  `src/lib/appWorker.ts`. `npm run dev` has no service worker.
+- What it keeps: one cache for each build with the page and all its files,
+  filled as a whole during the install, and one cache with the engine files,
+  filled 5 seconds after a start or when the engine is first used (only then if
+  the browser asks to save data). Every file is checked against its hash. If one
+  is missing or of another build the install fails, nothing of it stays, and
+  the worker before it goes on. The next visit tries again.
+- What it answers: a page load goes to the network, past the browser's cache,
+  because GitHub Pages lets files be kept for 10 minutes. After 3 seconds, or
+  when that fails, the kept page is used. The page from the network is never
+  put into the cache, so a kept page always has the kept files of its own
+  build. Files of the app come from the cache first. Other origins, lichess.org
+  above all, and other folders are not touched.
+- Updates: with a connection every start shows the newest build at once, and
+  its worker takes over without a question. An app that stays open looks for a
+  new build at most once an hour when it comes to the front. Then "A new
+  version is ready" with a Reload button appears, but not during a drill, and
+  nothing is ever reloaded unasked. The files of earlier builds are deleted
+  when no other window is open that may need them.
+- On an iPhone or iPad one line on the Games screen says how to add the app to
+  the home screen, until it is closed. It also says to save a backup first,
+  because the app there keeps its own data as far as is known.
+
+The way out, if the service worker ever does harm: set the environment variable
+`SERVICE_WORKER=remove` for the build step in `.github/workflows/deploy.yml` and
+deploy. That build has a `sw.js` (`src/pwa/sw-remove.js`) that deletes the caches
+and unregisters itself, and a page that registers none. Browsers fetch it at the
+next visit. The games and the training are not touched. Keep that build online
+for as long as people may still come back with the old worker. Never just delete
+`sw.js`: some browsers would then go on with the old one.
+
+Tried in Chromium with real builds in a subfolder and `max-age=600`: the change
+from the version without a worker with stored games, a reload and a cold start
+without a connection, an analysis and a drill with the engine without a
+connection, a second build with the app open (also in two windows, and during a
+drill) and closed, a missing file during the first and the second install, a slow
+server, and the way out.
+
+Known limits:
+
+- A swipe that starts on a board that waits for a move does not scroll the
+  page, because it could be a move. Upright on a small phone, scroll beside or
+  below the board.
+- Tables with many columns still scroll sideways inside their panel.
+- Checked in Chromium only, not on a real iPhone. How Safari treats the update
+  and the data of an app on the home screen is not verified.
+- The first visit needs the connection for the whole page and until the engine is
+  kept. A browser may delete all of it when space runs low.
+- The change from the version without a service worker can show the old page for
+  up to 10 minutes, from the browser's own cache.
 
 ## Open decisions
 

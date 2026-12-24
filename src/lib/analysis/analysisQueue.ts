@@ -2,7 +2,8 @@ import type { GameStore } from '../store'
 import { analyseGame, DEFAULT_DEPTH, UnreadableGameError, type AnalysedGame } from './analyseGame'
 import { createYielder } from '../yieldToPage'
 import { mistakeDetailsForMoves, type Classifier } from './mistakeDetails'
-import type { Engine } from './types'
+import { EngineDownloadError } from '../engine/download'
+import type { Engine, EngineFactory } from './types'
 
 /** How many waiting games are read from storage at a time. */
 const BATCH_SIZE = 20
@@ -61,7 +62,7 @@ export interface QueueOptions {
    * Starts an engine. Called only when a game needs one, and a second time
    * when the first engine fails.
    */
-  createEngine: () => Promise<Engine>
+  createEngine: EngineFactory
   /**
    * Labels each flagged move. Mistakes are stored without labels when it is
    * absent, and a move it throws on is stored without labels too.
@@ -108,7 +109,8 @@ export interface QueueResult {
  * games after it, now or on later runs. A game that already had a good analysis
  * made with earlier rules keeps that one instead. If the check fails too, or the engine
  * cannot be started twice in a row, the engine is the problem: the run
- * rejects with an `EngineFailedError` and no game is marked.
+ * rejects with an `EngineFailedError` and no game is marked. A failed download
+ * of the engine is not tried a second time: the user is told at once.
  *
  * A game whose moves cannot be replayed is stored with an `error` and skipped
  * in the same way.
@@ -124,7 +126,7 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
   let engine: Engine | undefined
   const getEngine = async () => {
     try {
-      return (engine ??= await createEngine())
+      return (engine ??= await createEngine({ signal }))
     } catch (error) {
       throw new StartFailure(error)
     }
@@ -174,6 +176,8 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
             result = await analyse()
           } catch (error) {
             if (signal?.aborted || error instanceof UnreadableGameError) throw error
+            // Without a connection a second try only makes the user wait longer.
+            if (error instanceof StartFailure && error.cause instanceof EngineDownloadError) throw error
             // Anything else is the engine: a failed engine cannot recover, so
             // start a new one and give this game one more try.
             dropEngine()

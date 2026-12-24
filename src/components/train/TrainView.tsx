@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Engine } from '../../lib/analysis/types'
+import type { Engine, EngineFactory } from '../../lib/analysis/types'
 import type { GameStore } from '../../lib/store'
 import type { SyncResult } from '../../lib/training/cardSync'
 import { RETRY_MINUTES, isDue, review, summarise, type CardSummary } from '../../lib/training/scheduler'
@@ -35,7 +35,7 @@ interface Props {
   /** False while another screen is shown and this one is only kept in place. */
   active: boolean
   /** Starts the engine that judges moves. Called only when a move needs it. */
-  createEngine: () => Promise<Engine>
+  createEngine: EngineFactory
   /** All stored games. */
   total: number
   /** Stored games that have an analysis. */
@@ -45,6 +45,8 @@ interface Props {
   sync: SyncState
   /** How long a new drill ignores answers, in milliseconds. */
   answerGuardMs?: number
+  /** Counts up when the user asks for a session on another screen. An open session just goes on. */
+  startRequest?: number
   /** Called when the user asks for the card sync to be tried again. */
   onRetrySync: () => void
   /** Called when a drill session starts and when it ends. */
@@ -92,6 +94,7 @@ export function TrainView({
   analysing,
   sync,
   answerGuardMs,
+  startRequest = 0,
   onRetrySync,
   onSessionChange,
   onShowGames,
@@ -107,12 +110,18 @@ export function TrainView({
 
   // One engine for the session, started by the first move that needs it.
   const engine = useRef<Promise<Engine> | null>(null)
+  const [engineLoading, setEngineLoading] = useState(false)
   const getEngine = useCallback(() => {
     if (!engine.current) {
       const starting = createEngine()
       engine.current = starting
-      // A failed start is forgotten, so the next move tries again.
-      starting.catch(() => {
+      setEngineLoading(true)
+      const ended = () => {
+        if (engine.current === starting) setEngineLoading(false)
+      }
+      starting.then(ended, () => {
+        ended()
+        // A failed start is forgotten, so the next move tries again.
         if (engine.current === starting) engine.current = null
       })
     }
@@ -121,6 +130,7 @@ export function TrainView({
   const disposeEngine = useCallback(() => {
     const started = engine.current
     engine.current = null
+    setEngineLoading(false)
     started?.then(
       (instance) => instance.dispose(),
       () => {},
@@ -187,6 +197,13 @@ export function TrainView({
     }
   }
 
+  const seenRequest = useRef(startRequest)
+  useEffect(() => {
+    if (seenRequest.current === startRequest) return
+    seenRequest.current = startRequest
+    if (phase.kind === 'overview' || phase.kind === 'summary') queueMicrotask(() => void start())
+  })
+
   function finish() {
     disposeEngine()
     setPhase(answers.current.length > 0 ? { kind: 'summary', tally: tallySession(answers.current) } : { kind: 'overview' })
@@ -226,6 +243,7 @@ export function TrainView({
           number={phase.index + 1}
           total={phase.items.length}
           getEngine={getEngine}
+          engineLoading={engineLoading}
           onEngineFailed={disposeEngine}
           guardMs={answerGuardMs}
           onAnswer={(correct) => answered(item, correct)}
@@ -378,7 +396,7 @@ function NothingToTrain({ total, analysed, analysing, sync, onShowGames }: Nothi
       <p role="status">
         Your games are being analysed...
         {analysing.total > 0 && ` ${analysing.done.toLocaleString()} of ${count(analysing.total, 'game', 'games')} done.`}{' '}
-        Drills appear here when the analysis has finished.
+        Drills appear here as soon as a finished game gives some.
       </p>
     )
   } else if (analysed === 0) {

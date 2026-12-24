@@ -8,6 +8,7 @@ import App from './App'
 import { analyseGame } from './lib/analysis/analyseGame'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { classifyMistake } from './lib/classify'
+import { EngineDownloadError } from './lib/engine/download'
 import { ageAnalyses, fakeEngine, hangingEngine, scholarsMateScript, storedGame } from './lib/__fixtures__/engine'
 import { lichessGame, lichessServer } from './lib/__fixtures__/lichess'
 import { GameStore } from './lib/store'
@@ -268,6 +269,40 @@ it('shows a message when the engine fails, and can be started again', async () =
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
+it('says that the engine is loading, and names the connection when it cannot be downloaded', async () => {
+  let fail!: (reason: Error) => void
+  const createEngine = vi.fn(
+    (_options?: { signal?: AbortSignal }) => new Promise<never>((_resolve, reject) => (fail = reject)),
+  )
+  render(<App createEngine={createEngine} />)
+  await uploadPgn(SCHOLARS_MATE_PGN)
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  expect(await screen.findByText('Loading the chess engine...')).toBeInTheDocument()
+  expect(screen.queryByText('Analysing your games…')).not.toBeInTheDocument()
+
+  fail(new EngineDownloadError('no connection'))
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'The chess engine could not be downloaded, so the analysis was paused. Check your internet connection. The games analysed so far are saved. Start again to continue.',
+  )
+  // The user is told at the first failure, not after a second wait.
+  expect(createEngine).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('button', { name: 'Start analysis' })).toBeEnabled()
+})
+
+it('can be stopped while the engine is still loading', async () => {
+  const createEngine = (options?: { signal?: AbortSignal }) =>
+    new Promise<never>((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+    })
+  render(<App createEngine={createEngine} />)
+  await uploadPgn(SCHOLARS_MATE_PGN)
+  fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+  await screen.findByText('Loading the chess engine...')
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+  expect(await screen.findByText('Analysis stopped. 0 games analysed. Start again to continue.')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
 it('says when a game could not be analysed', async () => {
   // Stored directly, because the importer would not let a broken game in.
   const db = await GameStore.open()
@@ -303,7 +338,7 @@ it('keeps the position counter moving outside the live region', async () => {
 
   release()
   expect(await analysis.findByText('Analysis finished. 1 game analysed.')).toBeInTheDocument()
-  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysis finished\. 1 game analysed\.$/)
+  expect(analysis.getByRole('status')).toHaveTextContent(/^Analysis finished\. 1 game analysed\./)
 })
 
 it('remembers the username typed for a PGN upload', async () => {

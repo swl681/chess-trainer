@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { EngineFailedError, runAnalysisQueue, type QueueProgress, type QueueResult } from '../lib/analysis/analysisQueue'
 import type { Classifier } from '../lib/analysis/mistakeDetails'
-import type { Engine } from '../lib/analysis/types'
+import type { EngineFactory } from '../lib/analysis/types'
+import { EngineDownloadError } from '../lib/engine/download'
 import type { GameStore } from '../lib/store'
 
 /** While analysis runs, the rest of the screen is refreshed at most this often. */
@@ -20,6 +21,9 @@ function games(count: number): string {
 function errorMessage(error: unknown): string {
   const saved = 'The games analysed so far are saved.'
   if (error instanceof EngineFailedError) {
+    if (error.cause instanceof EngineDownloadError) {
+      return `The chess engine could not be downloaded, so the analysis was paused. Check your internet connection. ${saved} Start again to continue.`
+    }
     const what = error.phase === 'start' ? 'could not be started' : 'is not working'
     return `The chess engine ${what}, so the analysis was paused. ${saved} Start again to continue.`
   }
@@ -56,13 +60,19 @@ interface Props {
   /** Analysed games that are due to be analysed again, for example because the analysis was improved since. */
   outdated: number
   /** Starts the engine. */
-  createEngine: () => Promise<Engine>
+  createEngine: EngineFactory
   /** Labels each flagged move, when a classifier is available. */
   classify?: Classifier
   /** Called when stored analyses may have changed. */
   onChange: () => void
   /** Called when a run has ended, however it ended. */
   onDone?: () => void
+  /** How many drills could be practised now. Null while they are being counted or made. */
+  ready: number | null
+  /** Whether a drill session is open, so that training is continued and not started. */
+  inSession: boolean
+  /** Called when the user wants to train. */
+  onTrain: () => void
   /** Called with how far a run is each time a game is finished, and with null when the run ends. */
   onRunning?: (progress: { done: number; total: number } | null) => void
 }
@@ -79,10 +89,20 @@ export function AnalysisPanel({
   onChange,
   onDone,
   onRunning,
+  ready,
+  inSession,
+  onTrain,
 }: Props) {
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  /** The engine is being downloaded and started, and nothing else can go on meanwhile. */
+  const [loadingEngine, setLoadingEngine] = useState(false)
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
+  const ended = status.kind === 'done' || status.kind === 'error'
+  // A count that is under way during a run does not take the last one off the screen.
+  const [drills, setDrills] = useState(ready)
+  if (ready !== null && ready !== drills) setDrills(ready)
+  const known = running ? drills : ready
   const waiting = Math.max(0, total - analysed) + outdated
 
   // Leaving the screen stops the run. Finished games are already saved.
@@ -98,7 +118,14 @@ export function AnalysisPanel({
     try {
       const result = await runAnalysisQueue({
         store,
-        createEngine,
+        createEngine: async (options) => {
+          setLoadingEngine(true)
+          try {
+            return await createEngine(options)
+          } finally {
+            setLoadingEngine(false)
+          }
+        },
         classify,
         signal: controller.signal,
         onProgress: (progress) => {
@@ -163,7 +190,7 @@ export function AnalysisPanel({
         </>
       )}
       <div role="status" aria-live="polite">
-        {running && <p>Analysing your games…</p>}
+        {running && <p>{loadingEngine ? 'Loading the chess engine...' : 'Analysing your games…'}</p>}
         {status.kind === 'done' && (
           <p>
             {status.result.stopped ? 'Analysis stopped. ' : 'Analysis finished. '}
@@ -171,11 +198,25 @@ export function AnalysisPanel({
             {status.result.stopped && ' Start again to continue.'}
           </p>
         )}
+        {ended && known === null && <p>Preparing your drills...</p>}
+        {ended && known === 0 && <p>No drill is ready to practise right now. The Train screen says what you can do.</p>}
+        {ended && known !== null && known > 0 && <p>Your drills are ready.</p>}
+        {running && known !== null && known > 0 && (
+          <p>You can start training already. The analysis goes on meanwhile.</p>
+        )}
       </div>
       {status.kind === 'error' && (
         <p role="alert" className="error">
           {status.message}
         </p>
+      )}
+
+      {(running || ended) && known !== null && known > 0 && (
+        <div className="actions">
+          <button type="button" onClick={onTrain}>
+            {inSession ? 'Continue training' : 'Start training'}
+          </button>
+        </div>
       )}
 
       <p className="hint">

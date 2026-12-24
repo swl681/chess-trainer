@@ -1,6 +1,7 @@
 import { Chess } from 'chess.js'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Engine } from '../../lib/analysis/types'
+import { EngineDownloadError } from '../../lib/engine/download'
 import { matesInOne } from '../../lib/classify/board'
 import { legalMove } from '../../lib/training/drills'
 import { judgeFindBetterMove, judgeSafeOrBlunder, judgeSpotThreat } from '../../lib/training/judge'
@@ -25,6 +26,8 @@ interface Props {
   total: number
   /** Gives the engine used to judge moves. Called only when a move needs it. */
   getEngine: () => Promise<Engine>
+  /** True while the engine is being downloaded and started. */
+  engineLoading?: boolean
   /** Called when the engine failed on a move, so that the next move gets a new one. */
   onEngineFailed: () => void
   /**
@@ -46,6 +49,7 @@ export const ANSWER_GUARD_MS = 400
 interface KindProps<T> {
   drill: T
   getEngine: () => Promise<Engine>
+  engineLoading: boolean
   onEngineFailed: () => void
   /** False for a moment after the drill appeared: an answer given then is dropped. */
   accepts: () => boolean
@@ -62,6 +66,7 @@ interface KindProps<T> {
 function FindBetterMove({
   drill,
   getEngine,
+  engineLoading,
   onEngineFailed,
   accepts,
   onAnswer,
@@ -72,7 +77,7 @@ function FindBetterMove({
   const [judging, setJudging] = useState(false)
   const [answered, setAnswered] = useState(false)
   const [last, setLast] = useState<{ result: DrillResult; uci: Uci } | null>(null)
-  const [unchecked, setUnchecked] = useState(false)
+  const [unchecked, setUnchecked] = useState<false | 'engine' | 'download'>(false)
   const [resetKey, setResetKey] = useState(0)
   const abort = useRef<AbortController | null>(null)
   useEffect(() => () => abort.current?.abort(), [])
@@ -108,7 +113,7 @@ function FindBetterMove({
       // Without the engine the move can be neither accepted nor refused. The
       // engine may be broken for good, so the next move starts a new one.
       onEngineFailed()
-      setUnchecked(true)
+      setUnchecked(error instanceof EngineDownloadError ? 'download' : 'engine')
       setResetKey((key) => key + 1)
     } finally {
       setJudging(false)
@@ -144,7 +149,7 @@ function FindBetterMove({
           )}
         </div>
         <div role="status" aria-live="polite" className="drill-feedback">
-          {judging && <p>Checking your move...</p>}
+          {judging && <p>{engineLoading ? 'Loading the chess engine...' : 'Checking your move...'}</p>}
           {!judging && last && <p className={last.result.correct ? 'verdict-right' : 'verdict-wrong'}>{last.result.message}</p>}
           {!judging && last && !last.result.correct && (
             <p className="hint">Green arrow: the best move. Red arrow: yours. You can still play it on the board.</p>
@@ -152,8 +157,10 @@ function FindBetterMove({
         </div>
         {unchecked && (
           <p role="alert" className="error">
-            The chess engine could not check that move, so it does not count. Try the move again, try another one, or
-            skip this drill.
+            {unchecked === 'download'
+              ? 'The chess engine could not be downloaded, so that move does not count. Check your internet connection. '
+              : 'The chess engine could not check that move, so it does not count. '}
+            Try the move again, try another one, or skip this drill.
           </p>
         )}
         {answered && link}
@@ -288,6 +295,7 @@ export function DrillView({
   number,
   total,
   getEngine,
+  engineLoading = false,
   onEngineFailed,
   guardMs = ANSWER_GUARD_MS,
   onAnswer,
@@ -334,7 +342,7 @@ export function DrillView({
       </p>
     ) : null
 
-  const kindProps = { getEngine, onEngineFailed, accepts, onAnswer: answer, next, link, onSkip: onNext }
+  const kindProps = { getEngine, engineLoading, onEngineFailed, accepts, onAnswer: answer, next, link, onSkip: onNext }
   return (
     <div className="drill">
       <div className="drill-top">
