@@ -318,14 +318,24 @@ Done:
   move or the move from the game, and what the better move does. A reply that
   punishes the user's move is drawn as a blue arrow. Nothing of it is shown
   before the answer.
-- The reason does not use the stored labels or the engine. Each sentence is
-  worked out and checked on the board: mates by playing them, material by
-  going through all captures, promotions and answers to check, anywhere on the
-  board, and forks by trying every answer. A claim that cannot be shown within
-  150 positions is not made. When nothing can be said the text is "The engine
-  prefers Nd2 to your game move a3.", or nothing beyond the verdict.
-- The reason comes in the same announcement as the verdict. The slow parts are
-  worked out while the user is thinking.
+- The reason does not use the stored labels. Each sentence is worked out on
+  the board (captures, promotions and answers to check, anywhere on it; a
+  claim that needs more than 150 positions is not made) and then held against
+  the engine: the stored analysis for the game move and the best move, the
+  search the judge has just made for any other. A reply is named only when it
+  is the engine's own, and "wins" is said only when the material is still won
+  at the end of the engine's line and the evaluation agrees. Without a line, as
+  in an analysis from Lichess, it only says what a capture takes. No extra
+  search is made.
+- The game move is blamed only for what the move that was found avoids. When
+  the best move forces mate, only that is said. A threat is only named when the
+  user is not losing something first.
+- When nothing can be said the text is "The engine prefers Nd2 to your game
+  move a3.", or nothing beyond the verdict.
+- The verdict never waits for the reason. The slow parts are worked out while
+  the user is thinking, in stretches of about 10 ms and never while a finger is
+  down (`src/lib/slices.ts`). A reason that is not ready within 10 ms follows
+  the verdict and is announced on its own.
 - Only the first answer to a drill counts. The card is saved as soon as that
   answer is judged, so closing the page in the middle of a session loses
   nothing. A new drill takes no answer for the first 400 ms, and the answer
@@ -344,14 +354,14 @@ Done:
 
 Known limits:
 
-- The reasons see captures, checks and mate in at most two moves. A piece that
-  is won by captures but lost again to a quiet move, for example to a pin, is
-  still called won. In 28 real games every reason passed an independent check.
-  Of 762 replies named for all possible wrong moves, Stockfish at depth 10
-  found 8 clearly weaker than the best reply. None of them answered a move
-  that was played in a game.
+- The reasons are as good as a search of depth 10. A deeper one sometimes
+  finds that a piece said to be won or out of danger is lost again.
 - About one in five "find the better move" drills has no reason: the best move
-  is an even trade or a quiet move whose point is deeper.
+  is an even trade or a quiet move whose point is deeper. The reply to a wrong
+  move is often not named, because the engine has a better one that cannot be
+  put in a sentence.
+- "Spot the threat" says what the threat takes, not that it wins it: no engine
+  has looked at that position.
 - A reload ends the session. The drills that were not answered stay due.
 - One session of 10 a day cannot show 20 new drills a week and also keep up
   with their reviews: at 80 percent right, a drill asks for about a dozen

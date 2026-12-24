@@ -2,7 +2,7 @@
  * Shared types for the trainer. The board, the review scheduler and the
  * drills are built separately against these.
  */
-import type { MistakeLabel } from '../analysis/types'
+import type { MistakeLabel, PositionEval } from '../analysis/types'
 
 export type DrillKind = 'find-better-move' | 'spot-threat' | 'safe-or-blunder'
 
@@ -23,6 +23,12 @@ interface DrillBase {
   labels: MistakeLabel[]
 }
 
+/** What the analysis said before and after a move. */
+export interface MoveEvals {
+  before: PositionEval
+  after: PositionEval
+}
+
 /** The user's own position before a mistake: find a better move than the one played. */
 export interface FindBetterMoveDrill extends DrillBase {
   kind: 'find-better-move'
@@ -33,6 +39,8 @@ export interface FindBetterMoveDrill extends DrillBase {
   playedSan: string
   /** The engine's best move. */
   bestUci: Uci
+  /** The stored evaluations before and after the move played, for the explanation. */
+  evals?: MoveEvals
 }
 
 /**
@@ -61,6 +69,8 @@ export interface SafeOrBlunderDrill extends DrillBase {
   isBlunder: boolean
   /** The opponent's reply that punishes the move. Present when `isBlunder`. */
   refutationUci?: Uci
+  /** The stored evaluations before and after the move, for the explanation. */
+  evals?: MoveEvals
 }
 
 export type Drill = FindBetterMoveDrill | SpotThreatDrill | SafeOrBlunderDrill
@@ -101,4 +111,9 @@ export interface DrillResult {
   message: string
   /** A move to show on the board as the answer or the refutation, when there is one. */
   showUci?: Uci
+  /**
+   * The engine's evaluations after the attempt and after the best move, when
+   * the attempt had to be searched.
+   */
+  searched?: { attempt: PositionEval; best: PositionEval }
 }

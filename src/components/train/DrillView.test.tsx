@@ -1,12 +1,12 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { Chess } from 'chess.js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { Engine } from '../../lib/analysis/types'
+import type { Engine, PositionEval } from '../../lib/analysis/types'
 import { scandinavian } from '../../lib/training/drillFixtures'
 import { buildDrills } from '../../lib/training/drills'
 import { newCard } from '../../lib/training/scheduler'
 import type { SessionItem } from '../../lib/training/session'
-import type { DrillKind, FindBetterMoveDrill } from '../../lib/training/types'
+import type { Drill, DrillKind, FindBetterMoveDrill } from '../../lib/training/types'
 import { ANSWER_GUARD_MS, DrillView } from './DrillView'
 
 function item(kind: DrillKind, ply: number): SessionItem {
@@ -185,7 +185,7 @@ it('says that a piece was not saved, and what would have saved it', async () => 
   show('find-better-move', 24, 0)
   await act(async () => play('a3'))
   const lines = feedback()
-  expect(lines[1]).toBe('a3 does not save your bishop on c4: bxc4 wins it, and taking back does not help. Bb3 gets the bishop out of danger.')
+  expect(lines[1]).toBe('a3 does not save your bishop on c4: bxc4 wins it, and taking back does not help. Bb3 moves the bishop that was attacked.')
 })
 
 it('says what the threat does, after the answer only', () => {
@@ -194,7 +194,7 @@ it('says what the threat does, after the answer only', () => {
   play('h6')
   expect(feedback().slice(0, 2)).toEqual([
     'Not quite. The threat was bxc4.',
-    'bxc4 wins your bishop, and taking back does not help.',
+    'bxc4 takes your bishop with a pawn.',
   ])
 })
 
@@ -214,9 +214,12 @@ it('says why a safe move was safe', () => {
   expect(feedback()[1]).toBe('After h3 your opponent has no mate in one and no capture that wins anything.')
 })
 
-it('has the reason ready before the answer, and shows nothing of it', async () => {
+it.each([
+  ['safe-or-blunder', 20],
+  ['find-better-move', 20],
+] as const)('works the reason out ahead, and shows nothing of it: %s', async (kind, ply) => {
   const works = vi.spyOn(Chess.prototype, 'moves')
-  show('safe-or-blunder', 20, 0)
+  show(kind, ply, 0)
   works.mockClear()
   await act(async () => vi.advanceTimersByTimeAsync(5000))
   expect(works).toHaveBeenCalled()
@@ -224,22 +227,158 @@ it('has the reason ready before the answer, and shows nothing of it', async () =
   works.mockRestore()
 })
 
-it('explains a move that the engine refused, and works on it while the engine searches', async () => {
-  let answer: (evaluation: { cp: number }) => void = () => {}
-  const evaluate = vi.fn(() => new Promise<{ cp: number }>((resolve) => (answer = resolve)))
-  show('find-better-move', 20, 0, async () => ({ evaluate, dispose: vi.fn() }))
-  await act(async () => play('Bh6'))
-  expect(feedback()).toEqual(['Checking your move...'])
+it('does no work ahead while a finger is down', async () => {
   const works = vi.spyOn(Chess.prototype, 'moves')
-  await act(async () => vi.advanceTimersByTimeAsync(100))
+  show('find-better-move', 20, 0)
+  fireEvent.pointerDown(document.body)
+  works.mockClear()
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(works).not.toHaveBeenCalled()
+  fireEvent.pointerUp(document.body)
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
   expect(works).toHaveBeenCalled()
   works.mockRestore()
-  expect(feedback()).toEqual(['Checking your move...'])
+})
 
-  await act(async () => answer({ cp: -300 }))
-  await act(async () => answer({ cp: 20 }))
+/** An engine that answers each search when it is told to. */
+function manualEngine() {
+  const waiting: ((evaluation: PositionEval) => void)[] = []
+  const evaluate = () => new Promise<PositionEval>((resolve) => waiting.push(resolve))
+  return {
+    getEngine: async (): Promise<Engine> => ({ evaluate, dispose: () => {} }),
+    answer: (evaluation: PositionEval) => act(async () => waiting.shift()!(evaluation)),
+  }
+}
+
+it('explains a move that the engine refused with the reply that the engine found', async () => {
+  const engine = manualEngine()
+  show('find-better-move', 20, 0, engine.getEngine)
+  await act(async () => play('Bh6'))
+  expect(feedback()).toEqual(['Checking your move...'])
+  await engine.answer({ cp: -300, best: 'g7h6', pv: ['g7h6'] })
+  await engine.answer({ cp: 20 })
+  await act(async () => vi.advanceTimersByTimeAsync(1000))
   expect(feedback().slice(0, 2)).toEqual([
     'Not quite. The best move was O-O-O.',
     'After Bh6, gxh6 wins your bishop for free.',
   ])
+
+  // The next move is judged: nothing of the last one is left.
+  await act(async () => play('a3'))
+  expect(feedback()).toEqual(['Checking your move...'])
+  // Another reply is better, so no capture is named and no reply is drawn.
+  await engine.answer({ cp: -300, best: 'b8d7', pv: ['b8d7'] })
+  await engine.answer({ cp: 20 })
+  await act(async () => vi.advanceTimersByTimeAsync(1000))
+  expect(feedback().join(' ')).not.toMatch(/After a3|Blue arrow/)
+})
+
+it('shows the verdict first when the reason takes longer', async () => {
+  // Each look at the clock is a long time later, so one stretch of work is one step.
+  let clock = 0
+  const slow = vi.spyOn(performance, 'now').mockImplementation(() => (clock += 1000))
+  show('safe-or-blunder', 20, 0)
+  fireEvent.click(screen.getByRole('button', { name: 'Blunder' }))
+  expect(feedback()).toEqual(['Correct. It loses to Qxf4.'])
+  // The reason makes the message longer, so it is brought into view again.
+  const scroll = vi.fn()
+  HTMLElement.prototype.scrollIntoView = scroll
+  await act(async () => vi.advanceTimersByTimeAsync(20_000))
+  expect(feedback()[1]).toBe('After Bf4, Qxf4 wins your bishop for free.')
+  expect(scroll).toHaveBeenCalledWith({ block: 'nearest' })
+  Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  slow.mockRestore()
+})
+
+it.each([
+  ['safe-or-blunder', 20],
+  ['find-better-move', 20],
+  ['spot-threat', 24],
+] as const)('adds the reason to the announcement without repeating the verdict: %s', (kind, ply) => {
+  show(kind, ply, 0)
+  expect(screen.getByRole('status')).toHaveAttribute('aria-atomic', 'false')
+})
+
+function showDrill(drill: Drill, moves: string) {
+  const base = item('find-better-move', 20)
+  render(
+    <DrillView
+      item={{ drill, game: { ...base.game, moves }, card: newCard(drill, 0) }}
+      number={1}
+      total={1}
+      getEngine={vi.fn()}
+      onEngineFailed={vi.fn()}
+      guardMs={0}
+      onAnswer={vi.fn()}
+      onNext={vi.fn()}
+      onEnd={vi.fn()}
+    />,
+  )
+}
+
+it('explains the threat that the user found, not the first one', async () => {
+  // The rook can take the knight, and the pawn the bishop.
+  const fen = '3r2k1/5ppp/8/2p5/1B6/3N4/5PPP/6K1'
+  showDrill(
+    {
+      kind: 'spot-threat',
+      id: 'spot-threat:g:0',
+      gameId: 'g',
+      ply: 0,
+      orientation: 'white',
+      labels: [],
+      fen: `${fen} w - - 0 1`,
+      threatFen: `${fen} b - - 0 1`,
+      threats: ['d8d3', 'c5b4'],
+    },
+    '',
+  )
+  await act(async () => play('cxb4'))
+  expect(feedback()[1]).toBe('cxb4 takes your bishop with a pawn.')
+})
+
+it('knows the capture just before the drill, so that taking back is not called a win', async () => {
+  const chess = new Chess()
+  for (const san of ['e4', 'd5', 'exd5']) chess.move(san)
+  showDrill(
+    {
+      kind: 'find-better-move',
+      id: 'find-better-move:g:3',
+      gameId: 'g',
+      ply: 3,
+      orientation: 'black',
+      labels: [],
+      fen: chess.fen(),
+      playedUci: 'a7a6',
+      playedSan: 'a6',
+      bestUci: 'd8d5',
+    },
+    'e4 d5 exd5 a6',
+  )
+  await act(async () => play('Qxd5'))
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(feedback()[1]).toBe('Qxd5 takes back on d5.')
+})
+
+it('knows it for a safe move as well', async () => {
+  const chess = new Chess()
+  for (const san of ['Nf3', 'Nc6', 'Nc3', 'Nd4', 'e3', 'Nxf3+']) chess.move(san)
+  showDrill(
+    {
+      kind: 'safe-or-blunder',
+      id: 'safe-or-blunder:g:6',
+      gameId: 'g',
+      ply: 6,
+      orientation: 'white',
+      labels: [],
+      fen: chess.fen(),
+      candidateUci: 'd1f3',
+      candidateSan: 'Qxf3',
+      isBlunder: false,
+    },
+    'Nf3 Nc6 Nc3 Nd4 e3 Nxf3+ Qxf3',
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Safe' }))
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(feedback()[1]).toBe('Qxf3 takes back on f3.')
 })

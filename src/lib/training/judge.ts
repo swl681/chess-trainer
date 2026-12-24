@@ -122,12 +122,13 @@ export async function judgeFindBetterMove(
   const afterAttempt = await evaluateAfter(attempt, engine, depth, signal)
   const afterBest = await evaluateAfter(best, engine, depth, signal)
   if (signal?.aborted) throw abortError()
+  const searched = { attempt: afterAttempt, best: afterBest }
   // In both positions the opponent is to move. The mate rules are those of
   // `findMistakes`: winning chance alone cannot tell a mate from a big edge.
   const mateAfterAttempt = forcedMateFor(afterAttempt, opponent)
   const mateAfterBest = forcedMateFor(afterBest, opponent)
   if (mateAfterAttempt === opponent && mateAfterBest !== opponent) {
-    return wrong(`That allows mate. The best move was ${bestSan}.`)
+    return { ...wrong(`That allows mate. The best move was ${bestSan}.`), searched }
   }
   // After the best move the user needs one move fewer than before it. Only a
   // short mate has to be found, as in `findBetterMoveDrills`: a mate in two
@@ -136,13 +137,13 @@ export async function judgeFindBetterMove(
   const movesLeft = Math.abs(afterBest.mate ?? Infinity)
   const shortMate = movesLeft <= SHORT_MATE_MOVES - 1 && best.san.endsWith('+')
   if (mateAfterBest === user && mateAfterAttempt !== user && shortMate) {
-    return wrong(`That lets the mate slip. The best move was ${bestSan}.`)
+    return { ...wrong(`That lets the mate slip. The best move was ${bestSan}.`), searched }
   }
   const loss = winChance(afterBest, user, opponent) - winChance(afterAttempt, user, opponent)
   if (loss < margin) {
-    return { correct: true, message: `Good, that also works. The engine's choice was ${bestSan}.` }
+    return { correct: true, message: `Good, that also works. The engine's choice was ${bestSan}.`, searched }
   }
-  return notQuite
+  return { ...notQuite, searched }
 }
 
 /**

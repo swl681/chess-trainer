@@ -6,12 +6,46 @@ import { legals, scandinavian, scholars } from './drillFixtures'
 import { buildDrills } from './drills'
 import {
   type CaptureBefore,
-  captureBefore,
-  explainSafeOrBlunder,
-  explainSpotThreat,
-  findBetterMoveExplainer,
+  type Explanation,
+  captureBefore as captureBeforeWork,
+  explainSafeOrBlunder as explainSafeOrBlunderWork,
+  explainSpotThreat as explainSpotThreatWork,
+  findBetterMoveExplainer as makeExplainer,
 } from './explain'
+import type { PositionEval } from '../analysis/types'
+import { type Work, runNow } from '../slices'
 import type { Drill, FindBetterMoveDrill, SafeOrBlunderDrill, SpotThreatDrill } from './types'
+
+/** The explainer with its work done at once. */
+function findBetterMoveExplainer(drill: FindBetterMoveDrill, last?: () => CaptureBefore | undefined) {
+  // eslint-disable-next-line require-yield
+  const find = function* (): Work<CaptureBefore | undefined> {
+    return last?.()
+  }
+  const explainer = makeExplainer(drill, last && find)
+  return {
+    prepare: () => runNow(explainer.prepare()),
+    explain: (attempt: string, correct: boolean, searched?: { attempt: PositionEval; best: PositionEval }): Explanation =>
+      runNow(explainer.explain(attempt, { correct, searched })),
+  }
+}
+
+const captureBefore = (moves: string, ply: number) => runNow(captureBeforeWork(moves, ply))
+const explainSpotThreat = (drill: SpotThreatDrill, threat: string) => runNow(explainSpotThreatWork(drill, threat))
+const explainSafeOrBlunder = (drill: SafeOrBlunderDrill, last?: CaptureBefore) => {
+  // eslint-disable-next-line require-yield
+  const find = function* (): Work<CaptureBefore | undefined> {
+    return last
+  }
+  return runNow(explainSafeOrBlunderWork(drill, last && find))
+}
+
+/** An evaluation for the user, with the moves that follow in SAN when they are known. */
+function value(fen: string, cp: number, line?: string): PositionEval {
+  const chess = new Chess(fen)
+  const pv = line?.split(' ').map((san) => play(chess, san).lan)
+  return { cp: cp || 0, ...(pv ? { best: pv[0], pv } : {}) }
+}
 
 /** Turns the squares in a text around: "Nf3" becomes "Nf6". */
 function flipRanks(text: string): string {
@@ -31,6 +65,12 @@ function mirror(fen: string): string {
   return [swapped.split('/').reverse().join('/'), turn === 'w' ? 'b' : 'w', order, flipRanks(enPassant), ...rest].join(' ')
 }
 
+function fenAfter(fen: string, san: string): string {
+  const chess = legalPosition(fen)
+  play(chess, san)
+  return chess.fen()
+}
+
 function uci(fen: string, san: string): string {
   return play(legalPosition(fen), san).lan
 }
@@ -47,7 +87,18 @@ function betterMove(fen: string, played: string, best: string): FindBetterMoveDr
     playedUci: uci(fen, played),
     playedSan: played,
     bestUci: uci(fen, best),
+    // The best move is good, and the game move is a blunder whose refutation
+    // was not kept, as in an analysis from Lichess.
+    evals: { before: value(fen, forUser(fen, GOOD), best), after: value(fen, forUser(fen, -900)) },
   }
+}
+
+/** Centipawns for the user in a position that is worth all the material that is won in it. */
+const GOOD = 900
+
+/** Turns centipawns for the user into centipawns for White, who may be the opponent. */
+function forUser(fen: string, cp: number): number {
+  return fen.includes(' w ') ? cp : -cp
 }
 
 /** The text after finding the best move, and the explanation of a wrong attempt (the game move by default). */
@@ -55,7 +106,10 @@ function explain(fen: string, played: string, best: string, attempt = played, la
   const explainer = findBetterMoveExplainer(betterMove(fen, played, best), () => last)
   return {
     right: explainer.explain(uci(fen, best), true).text,
-    wrong: explainer.explain(uci(fen, attempt), false),
+    wrong: explainer.explain(uci(fen, attempt), false, {
+      attempt: value(fen, forUser(fen, -900)),
+      best: value(fen, forUser(fen, GOOD)),
+    }),
   }
 }
 
@@ -119,14 +173,17 @@ describe('mate', () => {
   both(
     'says that a check forces mate when every answer allows it',
     { fen: '5r1k/6pp/7N/8/8/1Q6/6PP/6K1 w - - 0 1', played: 'h3', best: 'Qg8+' },
-    { wrong: 'h3 does not save your knight on h6: gxh6 wins it for free. Qg8+ forces checkmate on the next move.' },
+    {
+      right: 'Qg8+ forces checkmate on the next move.',
+      wrong: 'Qg8+ forces checkmate on the next move.',
+    },
   )
 
   both(
     'does not say so when one answer escapes',
     // The bishop can take the queen, and then the rook still guards f7.
     { fen: '5r1k/6pb/7N/8/8/1Q6/6PP/6K1 w - - 0 1', played: 'h3', best: 'Qg8+' },
-    { right: 'Your game move h3 does not save your knight on h6: gxh6 wins it for free.' },
+    { right: 'The engine prefers Qg8+ to your game move h3.' },
   )
 
   both(
@@ -196,13 +253,13 @@ describe('a piece that can be taken', () => {
   both(
     'does not call a piece safe on a square where it can be taken',
     { fen: '2r3k1/5ppp/4p3/8/2B5/8/1P3PPP/6K1 w - - 0 1', played: 'h3', best: 'Bd5' },
-    { right: 'Your game move h3 does not save your bishop on c4: Rxc4 wins it for free.' },
+    { right: 'The engine prefers Bd5 to your game move h3.' },
   )
   both(
     'does not call a piece safe because its loss was not proven',
     // After Nf6 the queen still takes the rook, and Black then wins a knight elsewhere.
     { fen: 'rn1qkbnr/2p1pp2/pp6/3N2pQ/1P5P/4P1P1/P1PP1P2/R1B1KbN1 b Qkq - 0 8', played: 'a5', best: 'Nf6' },
-    { right: 'Your game move a5 does not save your rook on h8: Qxh8 wins it for free.' },
+    { right: 'The engine prefers Nf6 to your game move a5.' },
   )
 
   both(
@@ -232,7 +289,7 @@ describe('a piece that can be taken, near misses', () => {
     'does not say that a piece is safe when it is only bait',
     // Rxc4 would leave the rook on d8 to White, but nothing guards the bishop.
     { fen: '2rr2k1/5pp1/7p/8/2B5/8/1P3PPP/5RK1 w - - 0 1', played: 'h3', best: 'Rd1' },
-    { right: 'Your game move h3 does not save your bishop on c4: Rxc4 wins it for free.' },
+    { right: 'The engine prefers Rd1 to your game move h3.' },
   )
   both(
     'says nothing when what is left on the board cannot win',
@@ -250,7 +307,7 @@ describe('stopping mate, near misses', () => {
   both(
     'the mate is still there',
     { fen: '4r1k1/5ppp/8/8/8/8/R4PPP/6K1 w - - 0 1', played: 'Ra7', best: 'Rb2' },
-    { right: 'After your game move Ra7, Re1 is checkmate.' },
+    { right: 'The engine prefers Rb2 to your game move Ra7.' },
   )
 })
 
@@ -277,7 +334,7 @@ describe('the wrong attempt of the user', () => {
   it('that is right is explained itself', () => {
     const position = '6k1/8/8/b7/8/8/3R1PPP/R5K1 w - - 0 1'
     const explainer = findBetterMoveExplainer(betterMove(position, 'h3', 'Rd8+'))
-    expect(explainer.explain('a1a5', true).text).toBe(
+    expect(explainer.explain('a1a5', true, { attempt: value(position, 1500, 'Rxa5 Kf7'), best: value(position, GOOD) }).text).toBe(
       'Your game move h3 does not save your rook on d2: Bxd2 wins it for free. Rxa5 wins a bishop for free.',
     )
   })
@@ -344,7 +401,7 @@ describe('what the best move wins', () => {
   it('calls a recapture taking back, not a win', () => {
     const fen = '6k1/5ppp/8/3b4/8/8/5PPP/3Q2K1 w - - 0 1'
     expect(explain(fen, 'h3', 'Qxd5', 'h3', { to: 'd5', lost: 'n' }).right).toBe(
-      'Qxd5 takes back: a bishop for the knight you just lost.',
+      'Qxd5 takes back on d5.',
     )
     expect(explain(fen, 'h3', 'Qxd5', 'h3', { to: 'a1', lost: 'n' }).right).toBe('Qxd5 wins a bishop for free.')
     const trade = '6k1/2p5/3r4/8/4N3/8/5PPP/6K1 w - - 0 1'
@@ -399,9 +456,9 @@ describe('attacks', () => {
     { right: 'The engine prefers Nc7+ to your game move h3.' },
   )
   both(
-    'a fork by the opponent',
+    'no fork by the opponent that the engine did not name',
     { fen: '6k1/8/8/8/3n4/8/6PP/R3K3 w - - 0 1', played: 'h3', best: 'Kd2' },
-    { wrong: 'After h3, Nc2+ attacks your king and your rook at once.', reply: 'd4c2' },
+    { wrong: '', reply: '' },
   )
   both(
     'an attack on the queen',
@@ -453,15 +510,14 @@ describe('the threat', () => {
   it('says what it wins', () => {
     const drill = drillsOf(scandinavian()).find((each) => each.kind === 'spot-threat')
     if (drill?.kind !== 'spot-threat') throw new Error('No threat drill')
-    expect(explainSpotThreat(drill, 'b5c4').text).toBe('bxc4 wins your bishop, and taking back does not help.')
+    expect(explainSpotThreat(drill, 'b5c4').text).toBe('bxc4 takes your bishop with a pawn.')
   })
   it('says that it is mate', () => {
     expect(threat('4r1k1/5ppp/8/8/8/8/R4PPP/6K1 b - - 0 1', 'Re1#')).toBe('Re1 is checkmate.')
   })
-  it('only says what is taken when the win cannot be shown', () => {
-    expect(threat('r5k1/5ppp/8/8/N7/8/6B1/6K1 b - - 0 1', 'Rxa4')).toBe('Rxa4 wins your knight for free.')
-    // Here the queen takes the bishop on h4 in return.
-    expect(threat('r5k1/5ppp/8/8/N6b/8/5PP1/4Q1K1 b - - 0 1', 'Rxa4')).toBe('Rxa4 takes your knight on a4.')
+  it('only says what is taken, because no engine has looked at it', () => {
+    expect(threat('r5k1/5ppp/8/8/N7/8/6B1/6K1 b - - 0 1', 'Rxa4')).toBe('Rxa4 takes your knight, and nothing can take back.')
+    expect(threat('r5k1/5ppp/8/3b4/B7/1P6/6P1/6K1 b - - 0 1', 'Rxa4')).toBe('Rxa4 takes your bishop.')
   })
 })
 
@@ -478,6 +534,7 @@ describe('safe or blunder', () => {
     candidateSan: san,
     isBlunder: refutation !== undefined,
     ...(refutation ? { refutationUci: refutation } : {}),
+    evals: { before: value(fen, 0), after: value(fen, forUser(fen, refutation ? -900 : 0)) },
   })
   const attacked = '2r3k1/5ppp/8/8/2B5/8/1P3PPP/6K1 w - - 0 1'
 
@@ -506,6 +563,266 @@ describe('safe or blunder', () => {
   })
 })
 
+/** What is said about a wrong attempt when the engine expects these moves after it. */
+function attempted(fen: string, attempt: string, cp: number, line?: string, extra: PositionEval = {}, best?: string) {
+  const other = [best, ...new Chess(fen).moves()].filter((san) => san !== undefined && san !== attempt) as string[]
+  const drill = { ...betterMove(fen, other[1], other[0]), evals: undefined }
+  const chess = legalPosition(fen)
+  const lan = play(chess, attempt).lan
+  return findBetterMoveExplainer(drill).explain(lan, false, {
+    attempt: { ...value(chess.fen(), forUser(fen, cp), line), ...extra },
+    best: value(fen, 0),
+  })
+}
+
+describe('the reply is the one the engine expects', () => {
+  const hung = 'kn6/8/8/2p5/8/8/2N5/K7 w - - 0 1'
+
+  it('names it when the material is still lost at the end of the line', () => {
+    expect(attempted(hung, 'Nd4', -300, 'cxd4 Kb2 Nc6')).toEqual({
+      text: 'After Nd4, cxd4 wins your knight for free.',
+      replyUci: 'c5d4',
+    })
+  })
+  it('names no capture when the engine has something better', () => {
+    expect(attempted(hung, 'Nd4', -300, 'Kb7')).toEqual({ text: '' })
+  })
+  it('names no capture that is answered by a quiet move', () => {
+    // At the end the knight on a5 is taken in return.
+    expect(attempted(hung, 'Nd4', -900, 'cxd4 Kb2 Nc6 Kb3 Na5+ Ka4 d3 Kxa5')).toEqual({ text: '' })
+  })
+  it('lets a pawn come back only when the evaluation speaks for the whole loss', () => {
+    const line = 'cxd4 Kb2 d3 Kc3 d2 Kxd2'
+    expect(attempted(hung, 'Nd4', -300, line).replyUci).toBe('c5d4')
+    expect(attempted(hung, 'Nd4', -150, line)).toEqual({ text: '' })
+  })
+  it('says nothing when the engine sees no harm in the move', () => {
+    expect(attempted(hung, 'Nd4', -40, 'cxd4')).toEqual({ text: '' })
+    expect(attempted(hung, 'Nd4', 0, 'cxd4', { cp: undefined, mate: 9 })).toEqual({ text: '' })
+  })
+  it('names no loss that the evaluation does not know of', () => {
+    // The user is a rook up here, so losing the knight does not explain +10.
+    const fen = 'kn6/8/8/2p5/8/8/2N5/K6R w - - 0 1'
+    expect(attempted(fen, 'Nd4', -300, 'cxd4 Rh2').replyUci).toBe('c5d4')
+    const drill = { ...betterMove(fen, 'Nd4', 'Ne3') }
+    const evals = { before: { cp: 2000 }, after: value(fenAfter(fen, 'Nd4'), 1000, 'cxd4 Rh2') }
+    expect(findBetterMoveExplainer({ ...drill, evals }).explain('c2d4', false).replyUci).toBeUndefined()
+  })
+  it('says nothing went wrong in a bad position that did not get worse', () => {
+    const drill = betterMove(hung, 'Nd4', 'Ne3')
+    const after = value(fenAfter(hung, 'Nd4'), -630, 'cxd4 Kb2 Nc6')
+    const explained = (cp: number) =>
+      findBetterMoveExplainer({ ...drill, evals: { before: { cp }, after } }).explain('c2d4', false).replyUci
+    expect(explained(-600)).toBeUndefined()
+    expect(explained(-300)).toBe('c5d4')
+  })
+  it('says nothing about material without any evaluation', () => {
+    const drill = { ...betterMove(hung, 'Nd4', 'Ne3'), evals: undefined }
+    expect(findBetterMoveExplainer(drill).explain('c2d4', false)).toEqual({ text: '' })
+  })
+  it('without a line needs an evaluation that fits the loss', () => {
+    expect(attempted(hung, 'Nd4', -200).replyUci).toBe('c5d4')
+    expect(attempted(hung, 'Nd4', -150)).toEqual({ text: '' })
+  })
+  it('says when a longer mate was found, and not what is lost on the way', () => {
+    expect(attempted(hung, 'Nd4', 0, 'cxd4', { cp: undefined, mate: -5 })).toEqual({
+      text: 'After Nd4, cxd4 leads to a forced checkmate.',
+      replyUci: 'c5d4',
+    })
+  })
+  it('names a fork at the end of which material is lost', () => {
+    const fen = '6k1/8/8/8/3n4/8/6PP/R3K3 w - - 0 1'
+    expect(attempted(fen, 'h3', -500, 'Nc2+ Kd2 Nxa1', {}, 'Kd2').text).toBe(
+      'After h3, Nc2+ attacks your king and your rook at once.',
+    )
+    expect(attempted(fen, 'h3', -500, 'Nc2+ Kd2 Nb4', {}, 'Kd2').text).toBe('')
+  })
+  it('does not count a capture that leaves the user stalemated', () => {
+    expect(attempted('2q4k/8/8/8/8/8/8/K3N3 w - - 0 1', 'Nc2', -900)).toEqual({ text: '' })
+  })
+  it('makes no claim when the captures are too many to go through', () => {
+    // Qxc1 may win a bishop, but the search ends before that is certain.
+    const fen = 'rbn1k1B1/pp1b4/n7/1Pq1pp1p/3PP3/P4P1P/RB2K3/1N4NR w q - 1 26'
+    expect(attempted(fen, 'Bc1', -900)).toEqual({ text: '' })
+  })
+})
+
+describe('the game move is only blamed for what the found move avoids', () => {
+  const fen = '2r3k1/5ppp/8/8/2B5/8/1P3PPP/6K1 w - - 0 1'
+  const found = (san: string) =>
+    findBetterMoveExplainer(betterMove(fen, 'h3', 'Bb3')).explain(uci(fen, san), true, {
+      attempt: value(fen, 0),
+      best: value(fen, 0),
+    }).text
+
+  it('blames it when the found move saves the piece', () => {
+    expect(found('b3')).toBe(
+      'Your game move h3 does not save your bishop on c4: Rxc4 wins it for free. b3 protects the bishop on c4.',
+    )
+  })
+  it('does not when the piece can still be taken', () => {
+    expect(found('g3')).not.toContain('game move')
+  })
+  it('does not when a check only puts the loss off', () => {
+    const checking = '2r3k1/5pp1/8/6N1/2B5/3B4/5PPP/6K1 w - - 0 1'
+    const text = findBetterMoveExplainer(betterMove(checking, 'h3', 'Bb3')).explain('d3h7', true, {
+      attempt: value(checking, 0),
+      best: value(checking, 0),
+    }).text
+    expect(text).not.toContain('game move')
+  })
+  it('does not when a check only puts a fork off', () => {
+    const forked = '6k1/8/8/1B6/3n4/8/6PP/R3K3 w - - 0 1'
+    const drill = betterMove(forked, 'h3', 'Kd2')
+    const evals = { before: value(forked, GOOD), after: value(fenAfter(forked, 'h3'), -300, 'Nc2+ Kd2 Nxa1') }
+    const blamed = (san: string) =>
+      findBetterMoveExplainer({ ...drill, evals }).explain(uci(forked, san), true, {
+        attempt: value(forked, 0),
+        best: value(forked, 0),
+      }).text
+    expect(blamed('Kf2')).toContain('After your game move h3, Nc2+ attacks your king and your rook at once.')
+    expect(blamed('Bc4+')).not.toContain('game move')
+  })
+  it('does not blame it for a mate that the found move allows too', () => {
+    const mated = '4r1k1/5ppp/8/8/8/8/R4PPP/6K1 w - - 0 1'
+    const explainer = findBetterMoveExplainer(betterMove(mated, 'Ra7', 'h3'))
+    const text = explainer.explain('a2b2', true, { attempt: value(mated, 0), best: value(mated, 0) }).text
+    expect(text).not.toContain('game move')
+  })
+})
+
+/** What is said about the best move when the engine expects these moves, which start with it. */
+function praised(fen: string, played: string, line: string, cp = GOOD, game = -300): string {
+  const best = line.split(' ')[0]
+  const drill = betterMove(fen, played, best)
+  const after = value(fen, forUser(fen, game))
+  return findBetterMoveExplainer({ ...drill, evals: { before: value(fen, forUser(fen, cp), line), after } }).explain(drill.bestUci, true).text
+}
+
+describe('the best move and the line after it', () => {
+  it('says "wins" only when the line agrees, and otherwise what is taken', () => {
+    const fen = '6k1/5pp1/7p/3b4/8/8/5PPP/3Q2K1 w - - 0 1'
+    expect(praised(fen, 'h3', 'Qxd5 Kh8')).toBe('Qxd5 wins a bishop for free.')
+    const drill = betterMove(fen, 'h3', 'Qxd5')
+    const silent = { ...drill, evals: { before: { cp: GOOD }, after: { cp: 0 } } }
+    expect(findBetterMoveExplainer(silent).explain(drill.bestUci, true).text).toBe(
+      'Qxd5 takes a bishop, and nothing can take back.',
+    )
+  })
+  it('keeps the word when a pawn comes back and the evaluation speaks for the whole gain', () => {
+    const fen = '5bk1/5pp1/7p/3b4/8/8/1P3PPP/3Q2K1 w - - 0 1'
+    const line = 'Qxd5 Bd6 h3 Be5 g3 Bxb2'
+    expect(praised(fen, 'h3', line)).toBe('Qxd5 wins a bishop for free.')
+    expect(praised(fen, 'h3', line, GOOD, GOOD - 100)).toBe('Qxd5 takes a bishop, and nothing can take back.')
+  })
+  it('puts a danger that was ended before a new threat', () => {
+    // The knight leaves the pawn's square and attacks the queen from the new one.
+    const fen = '3q2k1/5ppp/8/1p6/N7/8/5PPP/6K1 w - - 0 1'
+    expect(praised(fen, 'Nc3', 'Nc5 Qe7 Nd3')).toBe('Nc5 gets the knight out of danger.')
+  })
+  it('does not call a piece out of danger that the line shows is caught', () => {
+    const fen = '2r3k1/p4ppp/8/8/2B5/8/1P3PPP/6K1 w - - 0 1'
+    expect(praised(fen, 'g3', 'Bb3 a5 h3 a4 h4 axb3')).not.toContain('out of danger')
+    expect(praised(fen, 'g3', 'Bb3 a5 h3 a4 Ba2')).toContain('Bb3 gets the bishop out of danger.')
+  })
+  it('does not trust a line that the evaluation speaks against', () => {
+    const fen = '6k1/5pp1/7p/3b4/8/8/5PPP/3Q2K1 w - - 0 1'
+    expect(praised(fen, 'h3', 'Qxd5 Kh8', 300)).toBe('Qxd5 takes a bishop, and nothing can take back.')
+    const attacked = '2r3k1/p4ppp/8/8/2B5/8/1P3PPP/6K1 w - - 0 1'
+    expect(praised(attacked, 'g3', 'Bb3 a5 h3 a4 Ba2', -700, -900)).toContain('Bb3 moves the bishop that was attacked.')
+  })
+  it('claims less about it when there is no line', () => {
+    const fen = '2r3k1/p4ppp/8/8/2B5/8/1P3PPP/6K1 w - - 0 1'
+    const drill = betterMove(fen, 'g3', 'Bb3')
+    const silent = { ...drill, evals: { before: { cp: 0 }, after: { cp: -300 } } }
+    expect(findBetterMoveExplainer(silent).explain(drill.bestUci, true).text).toContain(
+      'Bb3 moves the bishop that was attacked.',
+    )
+    // A capture says more by itself.
+    const pawn = '2r3k1/p4ppp/8/1p6/2B5/8/1P3PPP/6K1 w - - 0 1'
+    const taking = { ...betterMove(pawn, 'g3', 'Bxb5'), evals: silent.evals }
+    expect(findBetterMoveExplainer(taking).explain('c4b5', true).text).not.toContain('moves the')
+  })
+  it('names no threat while the opponent takes something first', () => {
+    expect(praised('6k1/5ppp/8/1p6/N7/8/5PPP/5RK1 w - - 0 1', 'h3', 'Rd1')).not.toContain('threatens')
+    // Here no capture is there yet, but the line loses the knight.
+    const later = '6k1/5ppb/7p/8/8/N7/5PPP/5RK1 w - - 0 1'
+    expect(praised(later, 'h3', 'Rd1 Be4 Nc2 Bxc2')).not.toContain('threatens')
+    expect(praised(later, 'h3', 'Rd1 Bf5 h3')).toBe('Rd1 threatens Rd8, which would be checkmate.')
+  })
+  it('leads with a forced mate, whatever else the game move lost', () => {
+    expect(praised('5r1k/6pp/7N/p7/8/1Q6/6PP/6K1 w - - 0 1', 'Qb4', 'Qg8+ Rxg8 Nf7#')).toBe(
+      'Qg8+ forces checkmate on the next move.',
+    )
+  })
+  it('says that an attacked piece without a safe square is won', () => {
+    const trapped = '6k1/5ppp/8/P7/n2P4/8/1P3PPP/1NB3K1 w - - 0 1'
+    expect(praised(trapped, 'h3', 'b3 Nb6 axb6')).toBe('b3 wins the knight on a4: it has no safe square.')
+    // Without the knight on b1 it gets away to c3.
+    const free = '6k1/5ppp/8/P7/n2P4/8/1P3PPP/2B3K1 w - - 0 1'
+    expect(praised(free, 'h3', 'b3 Nc3')).toBe('b3 attacks the knight on a4.')
+    // One proof is not enough: the line may be a bad one, and the board does not show quiet answers.
+    expect(praised(free, 'h3', 'b3 h6 bxa4')).toBe('b3 attacks the knight on a4.')
+    expect(praised(trapped, 'h3', 'b3 Nb6 g3 Nd7')).toBe('b3 attacks the knight on a4.')
+  })
+  it('takes the line as proof of a fork that one answer could have softened', () => {
+    const fen = '6k1/5ppp/2N5/8/2b3b1/8/5PPP/6K1 w - - 0 1'
+    expect(praised(fen, 'h4', 'Ne5 h6 Nxg4')).toBe('Ne5 attacks two bishops at once.')
+  })
+  it('names no fork by a piece that is simply taken, whatever the line says', () => {
+    const fen = 'rb2k3/8/8/3N4/8/8/7P/4K3 w q - 0 1'
+    expect(praised(fen, 'Ne3', 'Nc7+ Kd7 Nxa8')).not.toContain('at once')
+  })
+  it('says nothing about a move after which the engine sees a mate against the user', () => {
+    const fen = '6k1/5pp1/7p/3b4/8/8/5PPP/3Q2K1 w - - 0 1'
+    const text = findBetterMoveExplainer(betterMove(fen, 'h3', 'Qd4')).explain('d1d5', true, {
+      attempt: { mate: -4 },
+      best: value(fen, 0),
+    }).text
+    expect(text).not.toContain('Qxd5')
+  })
+})
+
+describe('safe moves that take something', () => {
+  const safe = (fen: string, san: string, line?: string, last?: CaptureBefore, cp = GOOD) => {
+    const after = legalPosition(fen)
+    const move = play(after, san)
+    const drill: SafeOrBlunderDrill = {
+      kind: 'safe-or-blunder',
+      id: 'safe-or-blunder:g:0',
+      gameId: 'g',
+      ply: 0,
+      orientation: 'white',
+      labels: [],
+      fen,
+      candidateUci: move.lan,
+      candidateSan: san,
+      isBlunder: false,
+      evals: { before: value(fen, 0), after: value(after.fen(), cp, line) },
+    }
+    return explainSafeOrBlunder(drill, last).text
+  }
+  const exchange = '6k1/2p5/3r4/8/4N3/8/5PPP/6K1 w - - 0 1'
+
+  it('says what such a move wins, and not that it is an even trade', () => {
+    expect(safe(exchange, 'Nxd6', 'cxd6 h3')).toBe('Nxd6 wins a rook for a knight.')
+  })
+  it('does not when the evaluation says that something is wrong with it', () => {
+    expect(safe(exchange, 'Nxd6', 'cxd6 h3', undefined, -300)).not.toContain('wins')
+  })
+  it('calls taking back just that', () => {
+    expect(safe(exchange, 'Nxd6', 'cxd6 h3', { to: 'd6', lost: 'r' })).toBe('Nxd6 takes back on d6.')
+  })
+  it('says nothing when the line loses something', () => {
+    expect(safe('6k1/5ppb/7p/8/8/N7/5PPP/5RK1 w - - 0 1', 'Rd1', 'Be4 Nc2 Bxc2')).toBe('')
+    const trade = 'k7/8/4p3/3b4/8/7N/6B1/K7 w - - 0 1'
+    expect(safe(trade, 'Bxd5+', 'exd5 Kb2')).toBe('Bxd5+ is an even trade at worst.')
+    // The knight is left hanging: more than an even trade.
+    expect(safe('k7/8/4p3/3b3p/8/7N/6B1/K6R w - - 0 1', 'Bxd5+', 'Kb8 Bxe6')).toBe('')
+    expect(safe(trade, 'Bxd5+', 'exd5 Kb2 d4 Ng1 d3 Nh3 d2 Nf4 d1=Q')).toBe('')
+  })
+})
+
 describe('real games', () => {
   it.each([
     ['scandinavian', scandinavian()],
@@ -529,8 +846,7 @@ describe('real games', () => {
     for (const drill of drillsOf(scandinavian())) {
       if (drill.kind !== 'find-better-move') continue
       const prepared = findBetterMoveExplainer(drill)
-      prepared.prepare.forEach((part) => part())
-      prepared.consider(drill.playedUci)
+      prepared.prepare()
       expect(prepared.explain(drill.playedUci, false)).toEqual(
         findBetterMoveExplainer(drill).explain(drill.playedUci, false),
       )

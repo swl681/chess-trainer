@@ -276,6 +276,7 @@ function findBetterMove(
       playedUci: mistake.uci,
       playedSan: mistake.san,
       bestUci: uciOf(best),
+      evals: { before: mistake.evalBefore, after: mistake.evalAfter },
     }
     if (validateDrill(drill) === null) found.push({ drill, best, kept })
   }
@@ -522,6 +523,7 @@ function safeOrBlunder(
       candidateSan: mistake.san,
       isBlunder: true,
       refutationUci,
+      evals: { before: mistake.evalBefore, after: mistake.evalAfter },
     })
   }
   const validBlunders = valid(blunders)
@@ -554,6 +556,7 @@ function safeOrBlunder(
         candidateUci: move.uci,
         candidateSan: move.san,
         isBlunder: false,
+        evals: { before: usable.evals[move.ply], after: usable.evals[move.ply + 1] },
       }
       if (validateDrill(drill) === null) safe.push(drill)
     }

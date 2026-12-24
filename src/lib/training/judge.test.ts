@@ -126,12 +126,12 @@ describe('judgeFindBetterMove', () => {
     // Black is lost after the best move too, so the winning chance is 0 either way.
     const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
       judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
-    expect(await judge(black, 'd7d6', { cp: 1000 }, { mate: 1 })).toEqual({
+    expect(await judge(black, 'd7d6', { cp: 1000 }, { mate: 1 })).toMatchObject({
       correct: false,
       message: 'That allows mate. The best move was g6.',
       showUci: 'g7g6',
     })
-    expect(await judge(white, 'd2e3', { cp: -1000 }, { mate: -1 })).toEqual({
+    expect(await judge(white, 'd2e3', { cp: -1000 }, { mate: -1 })).toMatchObject({
       correct: false,
       message: 'That allows mate. The best move was O-O-O.',
       showUci: 'e1c1',
@@ -164,12 +164,12 @@ describe('judgeFindBetterMove', () => {
     const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
       judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
     // One more move to mate after the best move: a mate in two from the drill's position.
-    expect(await judge(blackCheck, 'd7d6', { mate: -1 }, { cp: -900 })).toEqual({
+    expect(await judge(blackCheck, 'd7d6', { mate: -1 }, { cp: -900 })).toMatchObject({
       correct: false,
       message: 'That lets the mate slip. The best move was Qh4+.',
       showUci: 'd8h4',
     })
-    expect(await judge(whiteCheck, 'd2e3', { mate: 1 }, { cp: 900 })).toEqual({
+    expect(await judge(whiteCheck, 'd2e3', { mate: 1 }, { cp: 900 })).toMatchObject({
       correct: false,
       message: 'That lets the mate slip. The best move was Qxe6+.',
       showUci: 'e2e6',
@@ -186,11 +186,11 @@ describe('judgeFindBetterMove', () => {
     const judge = (drill: FindBetterMoveDrill, attempt: string, best: PositionEval, tried: PositionEval) =>
       judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
     // Castling long and g6 give no check. No drill is built for such a mate, and no move is refused for it.
-    expect(await judge(white, 'd2e3', { mate: 1 }, { cp: 900 })).toEqual({
+    expect(await judge(white, 'd2e3', { mate: 1 }, { cp: 900 })).toMatchObject({
       correct: true,
       message: "Good, that also works. The engine's choice was O-O-O.",
     })
-    expect(await judge(black, 'd7d6', { mate: -1 }, { cp: -900 })).toEqual({
+    expect(await judge(black, 'd7d6', { mate: -1 }, { cp: -900 })).toMatchObject({
       correct: true,
       message: "Good, that also works. The engine's choice was g6.",
     })
@@ -203,21 +203,21 @@ describe('judgeFindBetterMove', () => {
       judgeFindBetterMove(drill, attempt, scripted(drill.fen, { [attempt]: tried, [drill.bestUci]: best }))
     // Two or more moves to mate after the best move: a mate in three or more.
     for (const mate of [2, 3, 9]) {
-      expect(await judge(white, 'd2e3', { mate }, { cp: 900 })).toEqual({
+      expect(await judge(white, 'd2e3', { mate }, { cp: 900 })).toMatchObject({
         correct: true,
         message: "Good, that also works. The engine's choice was O-O-O.",
       })
-      expect(await judge(black, 'd7d6', { mate: -mate }, { cp: -900 })).toEqual({
+      expect(await judge(black, 'd7d6', { mate: -mate }, { cp: -900 })).toMatchObject({
         correct: true,
         message: "Good, that also works. The engine's choice was g6.",
       })
       // A move that throws most of the win away is still wrong, by the margin and without the mate message.
-      expect(await judge(white, 'd2e3', { mate }, { cp: 200 })).toEqual({
+      expect(await judge(white, 'd2e3', { mate }, { cp: 200 })).toMatchObject({
         correct: false,
         message: 'Not quite. The best move was O-O-O.',
         showUci: 'e1c1',
       })
-      expect(await judge(black, 'd7d6', { mate: -mate }, { cp: -200 })).toEqual({
+      expect(await judge(black, 'd7d6', { mate: -mate }, { cp: -200 })).toMatchObject({
         correct: false,
         message: 'Not quite. The best move was g6.',
         showUci: 'g7g6',
@@ -249,7 +249,7 @@ describe('judgeFindBetterMove', () => {
     expect(validateDrill(drill)).toBeNull()
     expect(new Chess(after(drill.fen, 'g4g6')).isStalemate()).toBe(true)
     const engine = scripted(drill.fen, { g4d4: { cp: 900 } })
-    expect(await judgeFindBetterMove(drill, 'g4g6', engine)).toEqual({
+    expect(await judgeFindBetterMove(drill, 'g4g6', engine)).toMatchObject({
       correct: false,
       message: 'Not quite. The best move was Qd4+.',
       showUci: 'g4d4',
@@ -280,16 +280,24 @@ describe('judgeFindBetterMove', () => {
     expect(deeper.calls.map((call) => call.depth)).toEqual([14, 14])
   })
 
+  it('passes on what the engine found, for the explanation', async () => {
+    const attempt = { cp: -400, best: 'd8d7', pv: ['d8d7'] }
+    const best = { cp: 20 }
+    const engine = scripted(white.fen, { d2e3: attempt, e1c1: best })
+    expect((await judgeFindBetterMove(white, 'd2e3', engine)).searched).toMatchObject({ attempt, best })
+    expect((await judgeFindBetterMove(white, 'd2e3')).searched).toBeUndefined()
+  })
+
   it('judges another move by the winning chance of White when the user is White', async () => {
     const judge = (attemptCp: number) =>
       judgeFindBetterMove(white, 'd2e3', scripted(white.fen, { d2e3: { cp: attemptCp }, e1c1: { cp: 20 } }))
     const good = { correct: true, message: "Good, that also works. The engine's choice was O-O-O." }
     const bad = { correct: false, message: 'Not quite. The best move was O-O-O.', showUci: 'e1c1' }
-    expect(await judge(20)).toEqual(good)
-    expect(await judge(0)).toEqual(good)
-    expect(await judge(400)).toEqual(good)
-    expect(await judge(-400)).toEqual(bad)
-    expect(await judge(-100)).toEqual(bad)
+    expect(await judge(20)).toMatchObject(good)
+    expect(await judge(0)).toMatchObject(good)
+    expect(await judge(400)).toMatchObject(good)
+    expect(await judge(-400)).toMatchObject(bad)
+    expect(await judge(-100)).toMatchObject(bad)
   })
 
   it('judges another move by the winning chance of Black when the user is Black', async () => {
@@ -298,11 +306,11 @@ describe('judgeFindBetterMove', () => {
       judgeFindBetterMove(black, 'd8e7', scripted(black.fen, { d8e7: { cp: attemptCp }, g7g6: { cp: 10 } }))
     const good = { correct: true, message: "Good, that also works. The engine's choice was g6." }
     const bad = { correct: false, message: 'Not quite. The best move was g6.', showUci: 'g7g6' }
-    expect(await judge(10)).toEqual(good)
-    expect(await judge(30)).toEqual(good)
-    expect(await judge(-400)).toEqual(good)
-    expect(await judge(400)).toEqual(bad)
-    expect(await judge(120)).toEqual(bad)
+    expect(await judge(10)).toMatchObject(good)
+    expect(await judge(30)).toMatchObject(good)
+    expect(await judge(-400)).toMatchObject(good)
+    expect(await judge(400)).toMatchObject(bad)
+    expect(await judge(120)).toMatchObject(bad)
   })
 
   it('reads mates for the right side', async () => {

@@ -125,12 +125,14 @@ describe('findBetterMoveDrills', () => {
         bestUci: 'c4b3',
       },
     ]
-    expect(findBetterMoveDrills(game, mistakes)).toEqual(expected)
+    expect(findBetterMoveDrills(game, mistakes)).toMatchObject(expected)
+    // What the analysis said before and after the move, for the explanation.
+    expect(findBetterMoveDrills(game, mistakes)[0].evals).toEqual({ before: { cp: 20, best: 'e1a1' }, after: { cp: -350, best: 'c7f4' } })
   })
 
   it('builds drills for Black as the user', () => {
     const { game, mistakes } = scholars()
-    expect(findBetterMoveDrills(game, mistakes)).toEqual([
+    expect(findBetterMoveDrills(game, mistakes)).toMatchObject([
       {
         kind: 'find-better-move',
         id: 'find-better-move:scholar1:5',
@@ -605,7 +607,7 @@ describe('safeOrBlunderDrills', () => {
         refutationUci: 'c7f4',
       },
     ]
-    expect(safeDrills(game, analysis, mistakes)).toEqual(expected)
+    expect(safeDrills(game, analysis, mistakes)).toMatchObject(expected)
   })
 
   it('finds the refutation of a hung piece without the engine', () => {
@@ -618,7 +620,7 @@ describe('safeOrBlunderDrills', () => {
 
   it('finds a mate in one without the engine', () => {
     const base = withEval(scholars(), 6, undefined)
-    expect(safeDrills(base.game, base.analysis, base.mistakes)).toEqual([
+    expect(safeDrills(base.game, base.analysis, base.mistakes)).toMatchObject([
       {
         kind: 'safe-or-blunder',
         id: 'safe-or-blunder:scholar1:5',

@@ -10,7 +10,6 @@ import {
   explainSafeOrBlunder,
   explainSpotThreat,
   findBetterMoveExplainer,
-  once,
 } from '../../lib/training/explain'
 import { judgeFindBetterMove, judgeSafeOrBlunder, judgeSpotThreat } from '../../lib/training/judge'
 import type { SessionItem } from '../../lib/training/session'
@@ -21,6 +20,7 @@ import type {
   SpotThreatDrill,
   Uci,
 } from '../../lib/training/types'
+import { type Work, runInSlices, shared, tryNow } from '../../lib/slices'
 import { Board, type BoardArrow } from '../board/Board'
 
 /** The one line shown above the board where the user is about to choose a move. */
@@ -51,11 +51,8 @@ interface Props {
   onEnd: () => void
 }
 
-/** The pause before each part of an explanation that is worked out ahead, in milliseconds. */
+/** The pause before an explanation is worked out ahead, in milliseconds. */
 const PREPARE_MS = 300
-
-/** How long the engine gets to start on a move before the move is explained, in milliseconds. */
-const CONSIDER_MS = 30
 
 /** How long a new drill ignores answers, in milliseconds. */
 export const ANSWER_GUARD_MS = 400
@@ -80,19 +77,76 @@ interface KindProps<T> {
 }
 
 /**
- * Runs the parts of an explanation that do not depend on the answer while the
- * user is thinking, one at a time, so that the verdict does not wait for them.
+ * Does the slow parts of an explanation while the user is thinking, in short
+ * stretches and never while a finger or a mouse button is down, so that the
+ * board stays smooth.
  */
-function usePrepared(parts: readonly (() => void)[]) {
+function usePrepared(work: () => Work<unknown>) {
   useEffect(() => {
-    const timers = parts.map((part, index) => setTimeout(part, PREPARE_MS * (index + 1)))
-    return () => timers.forEach(clearTimeout)
-  }, [parts])
+    const abort = new AbortController()
+    const { signal } = abort
+    let down = false
+    const press = () => (down = true)
+    const release = () => (down = false)
+    addEventListener('pointerdown', press, { capture: true, passive: true, signal })
+    for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, release, { capture: true, signal })
+    const timer = setTimeout(() => {
+      // Without the preparation the explanation only comes a little later.
+      runInSlices(work(), { signal, held: () => down }).catch(() => {})
+    }, PREPARE_MS)
+    return () => {
+      clearTimeout(timer)
+      abort.abort()
+    }
+  }, [work])
 }
 
-/** The reason for the verdict, below it. Nothing when there is none to give. */
-function Reason({ text }: { text: string }) {
-  return text ? <p className="drill-reason">{text}</p> : null
+/**
+ * The explanation of an answer. One that is ready, or nearly, is there with the
+ * verdict. The verdict does not wait for one that takes longer: that follows.
+ */
+function useExplanation(): [Explanation | undefined, (work: Work<Explanation>) => void] {
+  const [why, setWhy] = useState<Explanation>()
+  const running = useRef<AbortController | null>(null)
+  useEffect(() => () => running.current?.abort(), [])
+  function explain(work: Work<Explanation>) {
+    running.current?.abort()
+    const nothing = { text: '' }
+    try {
+      const ready = tryNow(work)
+      setWhy(ready?.value)
+      if (ready) return
+      const abort = new AbortController()
+      running.current = abort
+      runInSlices(work, { signal: abort.signal }).then(setWhy, () => setWhy(nothing))
+    } catch {
+      // An answer counts without a reason too.
+      setWhy(nothing)
+    }
+  }
+  return [why, explain]
+}
+
+/**
+ * What follows the verdict: the reason, when there is one to give, and what
+ * the board shows. Both come together, so that nothing moves in between.
+ */
+function Explained({ text, children }: { text: string; children?: ReactNode }) {
+  const start = useRef<HTMLDivElement>(null)
+  // It may come after the verdict was brought into view, and makes that part longer.
+  useEffect(() => bringIntoView(start.current), [])
+  return (
+    <div ref={start}>
+      {text && <p className="drill-reason">{text}</p>}
+      {children && <p className="hint">{children}</p>}
+    </div>
+  )
+}
+
+/** On a small screen the message below the button is brought into view with it. */
+function bringIntoView(element: Element | null) {
+  const side = element?.closest('.drill-side')
+  if (side && typeof side.scrollIntoView === 'function') side.scrollIntoView({ block: 'nearest' })
 }
 
 function FindBetterMove({
@@ -109,7 +163,8 @@ function FindBetterMove({
 }: KindProps<FindBetterMoveDrill>) {
   const [judging, setJudging] = useState(false)
   const [answered, setAnswered] = useState(false)
-  const [last, setLast] = useState<{ result: DrillResult; uci: Uci; why: Explanation } | null>(null)
+  const [last, setLast] = useState<{ result: DrillResult; uci: Uci } | null>(null)
+  const [why, explain] = useExplanation()
   const [unchecked, setUnchecked] = useState<false | 'engine' | 'download'>(false)
   const [resetKey, setResetKey] = useState(0)
   const abort = useRef<AbortController | null>(null)
@@ -128,11 +183,7 @@ function FindBetterMove({
     if (quick.correct || uci === drill.playedUci || matesInOne(new Chess(drill.fen)).length > 0) return quick
     const controller = new AbortController()
     abort.current = controller
-    const judged = judgeFindBetterMove(drill, uci, await getEngine(), { signal: controller.signal })
-    // The engine works on its own thread, so the reason is worked out next to
-    // it, once the search has started.
-    const timer = setTimeout(() => explainer.consider(uci), CONSIDER_MS)
-    return judged.finally(() => clearTimeout(timer))
+    return judgeFindBetterMove(drill, uci, await getEngine(), { signal: controller.signal })
   }
 
   async function attempt(uci: Uci) {
@@ -145,7 +196,8 @@ function FindBetterMove({
     setUnchecked(false)
     try {
       const result = await judge(uci)
-      setLast({ result, uci, why: explainer.explain(uci, result.correct) })
+      setLast({ result, uci })
+      explain(explainer.explain(uci, result))
       setAnswered(true)
       onAnswer(result.correct)
       // A wrong move is taken back, so the arrows show on the position itself.
@@ -162,7 +214,7 @@ function FindBetterMove({
     }
   }
 
-  const reply = last?.why.replyUci
+  const reply = why?.replyUci
   const arrows: BoardArrow[] =
     last && !last.result.correct
       ? [
@@ -192,15 +244,18 @@ function FindBetterMove({
             </button>
           )}
         </div>
-        <div role="status" aria-live="polite" className="drill-feedback">
+        <div role="status" aria-live="polite" aria-atomic="false" className="drill-feedback">
           {judging && <p>{engineLoading ? 'Loading the chess engine...' : 'Checking your move...'}</p>}
           {!judging && last && <p className={last.result.correct ? 'verdict-right' : 'verdict-wrong'}>{last.result.message}</p>}
-          {!judging && last && <Reason text={last.why.text} />}
-          {!judging && last && !last.result.correct && (
-            <p className="hint">
-              Green arrow: the best move. Red arrow: yours.{reply && ' Blue arrow: the reply.'} You can still play the
-              best move.
-            </p>
+          {!judging && last && why && (
+            <Explained text={why.text}>
+              {!last.result.correct && (
+                <>
+                  Green arrow: the best move. Red arrow: yours.{reply && ' Blue arrow: the reply.'} You can still play
+                  the best move.
+                </>
+              )}
+            </Explained>
           )}
         </div>
         {unchecked && (
@@ -218,7 +273,8 @@ function FindBetterMove({
 }
 
 function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThreatDrill>) {
-  const [answer, setAnswer] = useState<{ result: DrillResult; uci: Uci; why: Explanation } | null>(null)
+  const [answer, setAnswer] = useState<{ result: DrillResult; uci: Uci } | null>(null)
+  const [why, explain] = useExplanation()
   const [resetKey, setResetKey] = useState(0)
 
   function attempt(uci: Uci) {
@@ -226,7 +282,8 @@ function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThre
     setResetKey((key) => key + 1)
     if (!accepts()) return
     const result = judgeSpotThreat(drill, uci)
-    setAnswer({ result, uci, why: explainSpotThreat(drill, result.showUci ?? uci) })
+    setAnswer({ result, uci })
+    explain(explainSpotThreat(drill, result.showUci ?? uci))
     onAnswer(result.correct)
   }
 
@@ -249,14 +306,15 @@ function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThre
       />
       <div className="drill-side">
         <div className="drill-actions">{next}</div>
-        <div role="status" aria-live="polite" className="drill-feedback">
+        <div role="status" aria-live="polite" aria-atomic="false" className="drill-feedback">
           {answer && (
             <>
               <p className={answer.result.correct ? 'verdict-right' : 'verdict-wrong'}>{answer.result.message}</p>
-              <Reason text={answer.why.text} />
-              <p className="hint">
-                Red arrow: the threat. In the game it was your move here, so you had one move to deal with it.
-              </p>
+              {why && (
+                <Explained text={why.text}>
+                  Red arrow: the threat. In the game it was your move here, so you had one move to deal with it.
+                </Explained>
+              )}
             </>
           )}
         </div>
@@ -266,9 +324,10 @@ function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThre
   )
 }
 
-function SafeOrBlunder({ drill, accepts, onAnswer, next, link }: KindProps<SafeOrBlunderDrill>) {
+function SafeOrBlunder({ drill, moves, accepts, onAnswer, next, link }: KindProps<SafeOrBlunderDrill>) {
   const [result, setResult] = useState<DrillResult | null>(null)
-  const explanation = useMemo(() => [once(() => explainSafeOrBlunder(drill).text)], [drill])
+  const [why, explain] = useExplanation()
+  const explanation = useMemo(() => shared(() => explainSafeOrBlunder(drill, () => captureBefore(moves, drill.ply))), [drill, moves])
   usePrepared(explanation)
   const played = useMemo(() => legalMove(new Chess(drill.fen), drill.candidateUci), [drill])
 
@@ -276,6 +335,7 @@ function SafeOrBlunder({ drill, accepts, onAnswer, next, link }: KindProps<SafeO
     if (!accepts()) return
     const judged = judgeSafeOrBlunder(drill, choice)
     setResult(judged)
+    explain(explanation())
     onAnswer(judged.correct)
   }
 
@@ -316,13 +376,12 @@ function SafeOrBlunder({ drill, accepts, onAnswer, next, link }: KindProps<SafeO
           )}
           {next}
         </div>
-        <div role="status" aria-live="polite" className="drill-feedback">
+        <div role="status" aria-live="polite" aria-atomic="false" className="drill-feedback">
           {result && <p className={result.correct ? 'verdict-right' : 'verdict-wrong'}>{result.message}</p>}
-          {result && <Reason text={explanation[0]()} />}
-          {refuted && (
-            <p className="hint">
-              The board shows the position after {drill.candidateSan}. Red arrow: the reply.
-            </p>
+          {result && why && (
+            <Explained text={why.text}>
+              {refuted && <>The board shows the position after {drill.candidateSan}. Red arrow: the reply.</>}
+            </Explained>
           )}
         </div>
         {result && link}
@@ -369,9 +428,7 @@ export function DrillView({
   useEffect(() => {
     if (!answered) return
     nextButton.current?.focus()
-    // The message sits below the button. On a small screen it is brought into view with it.
-    const side = nextButton.current?.closest('.drill-side')
-    if (side && typeof side.scrollIntoView === 'function') side.scrollIntoView({ block: 'nearest' })
+    bringIntoView(nextButton.current)
   }, [answered])
 
   function answer(correct: boolean) {
