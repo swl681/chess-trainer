@@ -55,6 +55,27 @@ export interface ImportSummary {
   skipped: number
   /** Games that could not be read. */
   failed: number
+  /** Games stored earlier whose side was unknown and is known now. Absent when there are none. */
+  sidesSet?: number
+  /** Uploaded games for which the side of the user is not known. Absent when there are none. */
+  sideUnknown?: number
 }
 
 export const emptySummary = (): ImportSummary => ({ added: 0, duplicates: 0, skipped: 0, failed: 0 })
+
+/** Whether two move lists are the same moves. Check and mate signs do not count. */
+export function sameMoves(a: string, b: string): boolean {
+  return a === b || a.replace(/[+#]/g, '') === b.replace(/[+#]/g, '')
+}
+
+/**
+ * Whose game it is: the Lichess username it was imported for, or for an
+ * upload the player on the user's side. `key` is lowercased and the same for
+ * both, `name` is for display. Null when the side is not known.
+ */
+export function gameOwner(game: StoredGame): { key: string; name: string } | null {
+  const player = game.userColor && game[game.userColor].name
+  const key = game.importedFor ?? player?.toLowerCase()
+  if (key === undefined) return null
+  return { key, name: player?.toLowerCase() === key ? player : key }
+}

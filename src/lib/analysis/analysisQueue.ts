@@ -109,6 +109,9 @@ export interface QueueResult {
  * A game whose moves cannot be replayed is stored with an `error` and skipped
  * in the same way.
  *
+ * A game that is removed or replaced while it is analysed is not saved and
+ * not counted. A new copy is analysed in its turn.
+ *
  * Resolves when no games are left or the signal aborts. Rejects on an engine
  * failure as described, or with the storage error when saving fails.
  */
@@ -192,20 +195,25 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
           }
         }
 
+        let saved: boolean
         if (result) {
           // Classifying is slow work on the main thread, so the page gets a
           // turn in between. A game is saved whole or, when stopped here, not at all.
           const mistakes = await mistakeDetailsForMoves(game, result.mistakes, { classify, pause, signal })
           if (mistakes === null) break
-          await store.saveAnalysis(result.analysis, game.playedAt, mistakes)
+          saved = await store.saveAnalysis(result.analysis, game.playedAt, mistakes, game)
         } else {
-          await store.saveAnalysis(
+          saved = await store.saveAnalysis(
             { gameId: game.id, source: 'engine', evals: [], analysedAt: Date.now(), error: failure },
             game.playedAt,
             [],
+            game,
           )
-          skipped++
+          if (saved) skipped++
         }
+        // The game was removed or replaced meanwhile. The list is read again,
+        // because the same can be true of the games after it.
+        if (!saved) break
         done++
         report()
       }

@@ -118,7 +118,8 @@ export function ProgressView({
             : `Your ${whole(games.sideUnknown)} analysed games do not say which side you played, so your mistakes cannot be told from your opponents\u2019.`}
         </p>
         <p>
-          Import your games with your Lichess username on {gamesLink}, or enter it there before you upload PGN files.
+          To fix it, type your name on {gamesLink} as it appears in the files and upload them again, or import the games
+          with your Lichess username.
         </p>
       </>
     )

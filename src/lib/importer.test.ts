@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { lichessGame, lichessServer, ndjsonFetch } from './__fixtures__/lichess'
 import type { ImportSummary } from './game'
 import { importFromLichess, importFromPgn } from './importer'
+import { toStoredGame } from './lichess'
 import { GameStore } from './store'
 
 let store: GameStore
@@ -143,6 +144,30 @@ describe('importFromLichess', () => {
     })
   })
 
+  it('fetches a gap left by a restored backup, and forgets it only when all of it arrived', async () => {
+    const account = games(40)
+    const run = (breakAfter?: number) =>
+      importFromLichess({ store, username: 'TestUser', mode: 'latest', fetchImpl: lichessServer(account, [], breakAfter) })
+    const stored = async () => (await store.listGames()).length
+    // This device has the oldest 10 games, the backup the newest 10.
+    await importFromLichess({ store, username: 'TestUser', mode: 'latest', fetchImpl: lichessServer(account.slice(0, 10)) })
+    await store.restore({
+      exportedAt: 1,
+      settings: {},
+      games: account.slice(30).map((raw) => ({ game: toStoredGame(raw, 'TestUser')!, mistakes: [], cards: [] })),
+    })
+    expect(await stored()).toBe(20)
+    expect(await store.listImportGaps('TestUser')).toEqual([{ user: 'testuser', since: 1010, until: 1029 }])
+
+    await expect(run(5)).rejects.toMatchObject({ kind: 'network' })
+    expect(await stored()).toBe(25)
+    expect(await store.listImportGaps('testuser')).toHaveLength(1)
+
+    expect(await run()).toMatchObject({ added: 15, duplicates: 5 })
+    expect(await stored()).toBe(40)
+    expect(await store.listImportGaps('testuser')).toEqual([])
+  })
+
   it('saves in batches and reports progress', async () => {
     const progress: ImportSummary[] = []
     await importFromLichess({
@@ -199,7 +224,21 @@ describe('importFromPgn', () => {
 
   it('adds nothing when the same file is imported again', async () => {
     await importFromPgn(store, file)
-    expect(await importFromPgn(store, file)).toEqual({ added: 0, duplicates: 2, skipped: 1, failed: 1 })
+    expect(await importFromPgn(store, file)).toEqual({ added: 0, duplicates: 2, skipped: 1, failed: 1, sideUnknown: 2 })
     expect(await store.countGames()).toBe(2)
+  })
+
+  it('says for how many games the side is not known, and sets it when the name is right', async () => {
+    const more = `${file}\n\n[White "Alice"]\n[Black "Bob"]\n\n1. c4 c5 *`
+    expect(await importFromPgn(store, more, 'Typo')).toMatchObject({ added: 3, sideUnknown: 3 })
+    expect(await importFromPgn(store, more, 'testuser')).toEqual({
+      added: 0,
+      duplicates: 3,
+      skipped: 1,
+      failed: 1,
+      sidesSet: 2,
+      sideUnknown: 1,
+    })
+    expect((await store.listGames()).map((game) => game.userColor)).toEqual(['black', 'white', undefined])
   })
 })

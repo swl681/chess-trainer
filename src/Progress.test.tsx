@@ -215,7 +215,9 @@ it('explains it when the side of the user is unknown in every analysed game', as
     ),
   ).toBeInTheDocument()
   expect(
-    paragraphs('Import your games with your Lichess username on Games, or enter it there before you upload PGN files.'),
+    paragraphs(
+      'To fix it, type your name on Games as it appears in the files and upload them again, or import the games with your Lichess username.',
+    ),
   ).toHaveLength(1)
   expect(screen.queryByRole('heading', { name: 'Key numbers' })).not.toBeInTheDocument()
 })

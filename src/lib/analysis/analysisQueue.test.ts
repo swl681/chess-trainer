@@ -437,4 +437,66 @@ describe('runAnalysisQueue', () => {
     expect(engines[0].disposed).toBe(true)
     expect(await store.countAnalysedGames()).toBe(0)
   })
+
+  it('does not save or count games that are removed while the run is going', async () => {
+    await store.addGames(GAMES.map((game) => ({ ...game, importedFor: 'wrong' })))
+    await store.addGames([storedGame({ id: 'kept', playedAt: 1, importedFor: 'right' })])
+    let removed = false
+    const { engines, createEngine } = factory()
+    const result = await runAnalysisQueue({
+      store,
+      createEngine: async () => {
+        await createEngine()
+        const engine = fakeEngine(async (fen, call) => {
+          // In the middle of the second game.
+          if (call === 10 && !removed) {
+            removed = true
+            await store.removeOwner('wrong')
+          }
+          return scholarsMateScript(fen)
+        })
+        engines.push(engine)
+        return engine
+      },
+    })
+
+    expect(result).toEqual({ done: 2, skipped: 0, stopped: false })
+    expect((await store.listKeys()).analysed).toEqual(['kept'])
+    expect((await store.listMistakes()).map((mistake) => mistake.gameId)).toEqual(['kept'])
+    // Two whole games and the one that was removed under way, not the third removed game.
+    expect(engines[1].calls).toHaveLength(21)
+  })
+
+  it('analyses the new copy when a game is replaced while it is analysed', async () => {
+    await store.addGames([{ ...GAMES[0], source: 'pgn' }])
+    const { createEngine } = factory()
+    let replaced = false
+    const progress: QueueProgress[] = []
+    const result = await runAnalysisQueue({
+      store,
+      createEngine,
+      onProgress: (update) => {
+        progress.push(update)
+        if (update.current?.position !== 3 || replaced) return
+        replaced = true
+        void store.addGames([{ ...GAMES[0], userColor: 'black', evals: scholarsMateEvals() }])
+      },
+    })
+    expect(result).toEqual({ done: 1, skipped: 0, stopped: false })
+    expect(progress.at(-1)).toEqual({ done: 1, total: 1, skipped: 0 })
+    expect(await store.getAnalysis('old')).toMatchObject({ source: 'lichess' })
+  })
+
+  it('does not count a removed game as one that could not be analysed', async () => {
+    await store.addGames([storedGame({ id: 'broken', moves: 'e4 Qh7', importedFor: 'wrong' })])
+    const result = await runAnalysisQueue({
+      store,
+      createEngine: factory().createEngine,
+      onProgress: (update) => {
+        if (update.current) void store.removeOwner('wrong')
+      },
+    })
+    expect(result).toEqual({ done: 0, skipped: 0, stopped: false })
+    expect(await store.countAnalysedGames()).toBe(0)
+  })
 })

@@ -389,7 +389,7 @@ function NothingToTrain({ total, analysed, analysing, sync, onShowGames }: Nothi
     message =
       'The app does not know which side you played in your analysed games, so it cannot make drills from them. ' +
       'This happens with uploaded PGN files when no username was typed in, or when it matches neither player. ' +
-      'Import the games with your Lichess username on the Games screen to fix it. Uploading the same files again does not change them.'
+      'To fix it, type your name on the Games screen as it appears in the files and upload them again, or import the games with your Lichess username.'
   } else {
     message =
       analysed < total
