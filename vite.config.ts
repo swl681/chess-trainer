@@ -16,6 +16,8 @@ export default defineConfig({
   // SERVICE_WORKER=remove makes a build that takes the service worker away again, see docs/PLAN.md.
   plugins: [react(), serviceWorker({ remove: process.env.SERVICE_WORKER === 'remove' })],
   test: {
+    // The drill tests replay whole games, about 2 s each on an idle machine.
+    testTimeout: 20_000,
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
   },

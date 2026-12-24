@@ -300,6 +300,19 @@ Done:
 - Safe or blunder: the move is drawn as an arrow and the user answers with
   one of two buttons. A blunder is then shown as played, with the reply that
   punishes it.
+- After an answer the feedback gives the reason in one or two short sentences
+  (`src/lib/training/explain.ts`): what goes wrong after the user's own wrong
+  move or the move from the game, and what the better move does. A reply that
+  punishes the user's move is drawn as a blue arrow. Nothing of it is shown
+  before the answer.
+- The reason does not use the stored labels or the engine. Each sentence is
+  worked out and checked on the board: mates by playing them, material by
+  going through all captures, promotions and answers to check, anywhere on the
+  board, and forks by trying every answer. A claim that cannot be shown within
+  150 positions is not made. When nothing can be said the text is "The engine
+  prefers Nd2 to your game move a3.", or nothing beyond the verdict.
+- The reason comes in the same announcement as the verdict. The slow parts are
+  worked out while the user is thinking.
 - Only the first answer to a drill counts. The card is saved as soon as that
   answer is judged, so closing the page in the middle of a session loses
   nothing. A new drill takes no answer for the first 400 ms, and the answer
@@ -318,6 +331,14 @@ Done:
 
 Known limits:
 
+- The reasons see captures, checks and mate in at most two moves. A piece that
+  is won by captures but lost again to a quiet move, for example to a pin, is
+  still called won. In 28 real games every reason passed an independent check.
+  Of 762 replies named for all possible wrong moves, Stockfish at depth 10
+  found 8 clearly weaker than the best reply. None of them answered a move
+  that was played in a game.
+- About one in five "find the better move" drills has no reason: the best move
+  is an even trade or a quiet move whose point is deeper.
 - A reload ends the session. The drills that were not answered stay due.
 - One session of 10 a day cannot show 20 new drills a week and also keep up
   with their reviews: at 80 percent right, a drill asks for about a dozen

@@ -4,6 +4,14 @@ import type { Engine } from '../../lib/analysis/types'
 import { EngineDownloadError } from '../../lib/engine/download'
 import { matesInOne } from '../../lib/classify/board'
 import { legalMove } from '../../lib/training/drills'
+import {
+  type Explanation,
+  captureBefore,
+  explainSafeOrBlunder,
+  explainSpotThreat,
+  findBetterMoveExplainer,
+  once,
+} from '../../lib/training/explain'
 import { judgeFindBetterMove, judgeSafeOrBlunder, judgeSpotThreat } from '../../lib/training/judge'
 import type { SessionItem } from '../../lib/training/session'
 import type {
@@ -43,11 +51,19 @@ interface Props {
   onEnd: () => void
 }
 
+/** The pause before each part of an explanation that is worked out ahead, in milliseconds. */
+const PREPARE_MS = 300
+
+/** How long the engine gets to start on a move before the move is explained, in milliseconds. */
+const CONSIDER_MS = 30
+
 /** How long a new drill ignores answers, in milliseconds. */
 export const ANSWER_GUARD_MS = 400
 
 interface KindProps<T> {
   drill: T
+  /** The moves of the game in SAN. */
+  moves: string
   getEngine: () => Promise<Engine>
   engineLoading: boolean
   onEngineFailed: () => void
@@ -63,8 +79,25 @@ interface KindProps<T> {
   onSkip: () => void
 }
 
+/**
+ * Runs the parts of an explanation that do not depend on the answer while the
+ * user is thinking, one at a time, so that the verdict does not wait for them.
+ */
+function usePrepared(parts: readonly (() => void)[]) {
+  useEffect(() => {
+    const timers = parts.map((part, index) => setTimeout(part, PREPARE_MS * (index + 1)))
+    return () => timers.forEach(clearTimeout)
+  }, [parts])
+}
+
+/** The reason for the verdict, below it. Nothing when there is none to give. */
+function Reason({ text }: { text: string }) {
+  return text ? <p className="drill-reason">{text}</p> : null
+}
+
 function FindBetterMove({
   drill,
+  moves,
   getEngine,
   engineLoading,
   onEngineFailed,
@@ -76,11 +109,16 @@ function FindBetterMove({
 }: KindProps<FindBetterMoveDrill>) {
   const [judging, setJudging] = useState(false)
   const [answered, setAnswered] = useState(false)
-  const [last, setLast] = useState<{ result: DrillResult; uci: Uci } | null>(null)
+  const [last, setLast] = useState<{ result: DrillResult; uci: Uci; why: Explanation } | null>(null)
   const [unchecked, setUnchecked] = useState<false | 'engine' | 'download'>(false)
   const [resetKey, setResetKey] = useState(0)
   const abort = useRef<AbortController | null>(null)
   useEffect(() => () => abort.current?.abort(), [])
+  const explainer = useMemo(
+    () => findBetterMoveExplainer(drill, () => captureBefore(moves, drill.ply)),
+    [drill, moves],
+  )
+  usePrepared(explainer.prepare)
   const solved = last?.result.correct === true
 
   async function judge(uci: Uci): Promise<DrillResult> {
@@ -90,7 +128,11 @@ function FindBetterMove({
     if (quick.correct || uci === drill.playedUci || matesInOne(new Chess(drill.fen)).length > 0) return quick
     const controller = new AbortController()
     abort.current = controller
-    return judgeFindBetterMove(drill, uci, await getEngine(), { signal: controller.signal })
+    const judged = judgeFindBetterMove(drill, uci, await getEngine(), { signal: controller.signal })
+    // The engine works on its own thread, so the reason is worked out next to
+    // it, once the search has started.
+    const timer = setTimeout(() => explainer.consider(uci), CONSIDER_MS)
+    return judged.finally(() => clearTimeout(timer))
   }
 
   async function attempt(uci: Uci) {
@@ -103,7 +145,7 @@ function FindBetterMove({
     setUnchecked(false)
     try {
       const result = await judge(uci)
-      setLast({ result, uci })
+      setLast({ result, uci, why: explainer.explain(uci, result.correct) })
       setAnswered(true)
       onAnswer(result.correct)
       // A wrong move is taken back, so the arrows show on the position itself.
@@ -120,11 +162,13 @@ function FindBetterMove({
     }
   }
 
+  const reply = last?.why.replyUci
   const arrows: BoardArrow[] =
     last && !last.result.correct
       ? [
           { uci: last.result.showUci ?? drill.bestUci, tone: 'good', label: 'the best move' },
           { uci: last.uci, tone: 'bad', label: 'your move' },
+          ...(reply ? [{ uci: reply, tone: 'neutral' as const, label: 'the reply to your move' }] : []),
         ]
       : []
 
@@ -151,8 +195,12 @@ function FindBetterMove({
         <div role="status" aria-live="polite" className="drill-feedback">
           {judging && <p>{engineLoading ? 'Loading the chess engine...' : 'Checking your move...'}</p>}
           {!judging && last && <p className={last.result.correct ? 'verdict-right' : 'verdict-wrong'}>{last.result.message}</p>}
+          {!judging && last && <Reason text={last.why.text} />}
           {!judging && last && !last.result.correct && (
-            <p className="hint">Green arrow: the best move. Red arrow: yours. You can still play it on the board.</p>
+            <p className="hint">
+              Green arrow: the best move. Red arrow: yours.{reply && ' Blue arrow: the reply.'} You can still play the
+              best move.
+            </p>
           )}
         </div>
         {unchecked && (
@@ -170,7 +218,7 @@ function FindBetterMove({
 }
 
 function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThreatDrill>) {
-  const [answer, setAnswer] = useState<{ result: DrillResult; uci: Uci } | null>(null)
+  const [answer, setAnswer] = useState<{ result: DrillResult; uci: Uci; why: Explanation } | null>(null)
   const [resetKey, setResetKey] = useState(0)
 
   function attempt(uci: Uci) {
@@ -178,7 +226,7 @@ function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThre
     setResetKey((key) => key + 1)
     if (!accepts()) return
     const result = judgeSpotThreat(drill, uci)
-    setAnswer({ result, uci })
+    setAnswer({ result, uci, why: explainSpotThreat(drill, result.showUci ?? uci) })
     onAnswer(result.correct)
   }
 
@@ -205,6 +253,7 @@ function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThre
           {answer && (
             <>
               <p className={answer.result.correct ? 'verdict-right' : 'verdict-wrong'}>{answer.result.message}</p>
+              <Reason text={answer.why.text} />
               <p className="hint">
                 Red arrow: the threat. In the game it was your move here, so you had one move to deal with it.
               </p>
@@ -219,6 +268,8 @@ function SpotThreat({ drill, accepts, onAnswer, next, link }: KindProps<SpotThre
 
 function SafeOrBlunder({ drill, accepts, onAnswer, next, link }: KindProps<SafeOrBlunderDrill>) {
   const [result, setResult] = useState<DrillResult | null>(null)
+  const explanation = useMemo(() => [once(() => explainSafeOrBlunder(drill).text)], [drill])
+  usePrepared(explanation)
   const played = useMemo(() => legalMove(new Chess(drill.fen), drill.candidateUci), [drill])
 
   function answer(choice: 'safe' | 'blunder') {
@@ -267,6 +318,7 @@ function SafeOrBlunder({ drill, accepts, onAnswer, next, link }: KindProps<SafeO
         </div>
         <div role="status" aria-live="polite" className="drill-feedback">
           {result && <p className={result.correct ? 'verdict-right' : 'verdict-wrong'}>{result.message}</p>}
+          {result && <Reason text={explanation[0]()} />}
           {refuted && (
             <p className="hint">
               The board shows the position after {drill.candidateSan}. Red arrow: the reply.
@@ -342,7 +394,17 @@ export function DrillView({
       </p>
     ) : null
 
-  const kindProps = { getEngine, engineLoading, onEngineFailed, accepts, onAnswer: answer, next, link, onSkip: onNext }
+  const kindProps = {
+    moves: game.moves,
+    getEngine,
+    engineLoading,
+    onEngineFailed,
+    accepts,
+    onAnswer: answer,
+    next,
+    link,
+    onSkip: onNext,
+  }
   return (
     <div className="drill">
       <div className="drill-top">
