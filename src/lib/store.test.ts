@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { openDB, type IDBPDatabase } from 'idb'
+import { ageAnalyses } from './__fixtures__/engine'
 import type { FlaggedMove, GameAnalysis, Severity } from './analysis/types'
 import { ANALYSIS_RULES } from './analysis/rules'
 import type { StoredGame } from './game'
@@ -265,6 +266,19 @@ describe('GameStore analyses', () => {
     expect(await store.listUnanalysedGames()).toEqual([game('b', 200), game('d', 0)])
     expect((await store.listUnanalysedGames(1)).map((g) => g.id)).toEqual(['b'])
     expect(await store.countAnalysedGames()).toBe(2)
+  })
+
+  it('lists games without an analysis before those due to be analysed again', async () => {
+    // Newest first the ids are c, b, a, d.
+    await store.saveAnalysis(analysis('c'), 300, [])
+    await store.saveAnalysis(analysis('a'), 100, [])
+    await ageAnalyses()
+    const listed = async (limit?: number) => (await store.listUnanalysedGames(limit)).map((g) => g.id)
+    expect(await listed()).toEqual(['b', 'd', 'c', 'a'])
+    expect(await listed(1)).toEqual(['b'])
+    expect(await listed(3)).toEqual(['b', 'd', 'c'])
+    await store.saveAnalysis(analysis('c'), 300, [])
+    expect(await listed()).toEqual(['b', 'd', 'a'])
   })
 
   it('counts a game that could not be read as analysed and as failed', async () => {
@@ -750,7 +764,15 @@ describe('GameStore cards', () => {
       failed: ['b'],
       mistakes: ['a:10', 'a:4'],
       cards: ['find-better-move:a:4', 'spot-threat:a:4'],
+      analysedAt: new Map([
+        ['a', 1],
+        ['b', 1],
+      ]),
     })
+    // An analysis made with earlier rules is there, but not as an up-to-date one.
+    await ageAnalyses()
+    await store.saveAnalysis({ ...analysis('b'), analysedAt: 7 }, 2, [])
+    expect(await store.listKeys()).toMatchObject({ analysed: ['a', 'b'], analysedAt: new Map([['b', 7]]) })
   })
 
   it('deletes cards by id and leaves the others of the game', async () => {

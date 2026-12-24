@@ -5,7 +5,7 @@ import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import RealApp from './App'
 import { ProgressView } from './components/dashboard/ProgressView'
-import { fakeEngine, hangingEngine, scholarsMateScript } from './lib/__fixtures__/engine'
+import { ageAnalyses, fakeEngine, hangingEngine, scholarsMateScript } from './lib/__fixtures__/engine'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { DAY_MS, analysis, card, game, gamesWithBlunders, mistake, sevenGames } from './lib/stats/testHelpers'
 import type { StatsSource } from './lib/stats'
@@ -803,4 +803,28 @@ it('mentions a running analysis when Progress is opened from the app', async () 
     expect(paragraphs(/^Analysis is running: 0 of 2 games so far\. Your numbers appear here as games are finished\.$/)).toHaveLength(1),
   )
   expect(document.body.textContent).not.toMatch(/None of your 2 games is analysed yet/)
+})
+
+it('says when the numbers rest on an earlier analysis, before and during the new one', async () => {
+  const { game: played, analysis: stored, mistakes } = scandinavian()
+  await withStore(async (store) => {
+    await store.addGames([played])
+    await store.saveAnalysis(stored, played.playedAt, mistakes)
+    await store.setSetting(DETAILS_SETTING, DETAILS_VERSION)
+  })
+  await ageAnalyses()
+  await openProgress(<TestApp createEngine={async () => hangingEngine()} />)
+  const status = () => within(screen.getByRole('region', { name: 'Progress' })).getByRole('status')
+  expect(status()).toHaveTextContent(
+    /^These numbers rest in part on an earlier analysis\. Start the analysis on Games to check 1 game again\.$/,
+  )
+
+  fireEvent.click(within(status()).getByRole('link', { name: 'Games' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Start analysis' }))
+  fireEvent.click(within(screen.getByRole('navigation', { name: 'Views' })).getByRole('link', { name: 'Progress' }))
+  await vi.waitFor(() =>
+    expect(status()).toHaveTextContent(
+      /^Your games are being checked again with an improved analysis\. These numbers will change\.$/,
+    ),
+  )
 })

@@ -1031,3 +1031,39 @@ describe('validateDrill', () => {
     expect(validateDrill({ ...safe, labels: ['hung-piece'] })).toMatch(/safe move has labels/)
   })
 })
+
+describe('a missed mate in one with a slower mate left', () => {
+  /** White has Qxf7# from move 4 on, and the engine names no best move. */
+  const missed = (moves: string, evals: Parameters<typeof drillFixture>[3]) =>
+    drillFixture('missed01', `e4 e5 Qh5 Nc6 Bc4 Nf6 ${moves}`, 'white', evals)
+
+  it('gives a drill that asks for the mate', () => {
+    const fixture = missed('d3 g6', { 5: { cp: 20, best: 'g7g6' }, 6: { mate: 1 }, 7: { mate: 4 }, 8: { mate: 4 } })
+    const drills = findBetterMoveDrills(fixture.game, fixture.mistakes)
+    expect(drills).toHaveLength(1)
+    expect(drills[0]).toMatchObject({ ply: 6, playedSan: 'd3', bestUci: 'h5f7' })
+    expect(drills[0].labels).toContain('missed-mate')
+  })
+
+  it('gives one drill when the same mate was missed twice in a row', () => {
+    const evals = { 5: { mate: 1 }, 6: { mate: 1 }, 7: { mate: 4 }, 8: { mate: 1 }, 9: { mate: 4 } }
+    const fixture = missed('d3 a6 a3', evals)
+    const user = fixture.mistakes.filter((mistake) => mistake.color === 'w')
+    expect(user.map((mistake) => [mistake.ply, mistake.missedMate])).toEqual([
+      [6, true],
+      [8, true],
+    ])
+    expect(plies(findBetterMoveDrills(fixture.game, user))).toEqual([6])
+  })
+
+  it('is not shown as a blunder with a refutation, because the win was still forced', () => {
+    // Qg6 also leaves the queen to be taken.
+    const blunders = (after: { mate: number } | { cp: number }) => {
+      const fixture = missed('Qg6 hxg6', { 5: { mate: 1 }, 6: { mate: 1 }, 7: after, 8: after })
+      expect(fixture.mistakes.find((mistake) => mistake.ply === 6)?.labels).toContain('hung-piece')
+      return plies(safeOrBlunderDrills(fixture.game, fixture.analysis, fixture.mistakes))
+    }
+    expect(blunders({ mate: 4 })).toEqual([])
+    expect(blunders({ cp: -800 })).toEqual([6])
+  })
+})

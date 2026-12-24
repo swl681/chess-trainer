@@ -1,3 +1,4 @@
+import { openDB } from 'idb'
 import type { Engine, EvaluateOptions, PositionEval } from '../analysis/types'
 import type { MoveEval, StoredGame } from '../game'
 
@@ -47,6 +48,8 @@ export function scholarsMateScript(fen: string): PositionEval {
 export interface FakeEngine extends Engine {
   /** Every search that was started, in order. */
   calls: { fen: string; depth: number }[]
+  /** For each `newGame`, how many searches had been started before it. */
+  newGames: number[]
   disposed: boolean
 }
 
@@ -64,7 +67,12 @@ export function fakeEngine(
 ): FakeEngine {
   const engine: FakeEngine = {
     calls: [],
+    newGames: [],
     disposed: false,
+    async newGame({ signal } = {}) {
+      if (signal?.aborted) throw abortError()
+      engine.newGames.push(engine.calls.length)
+    },
     async evaluate(fen: string, { depth, signal }: EvaluateOptions) {
       if (engine.disposed) throw new Error('Engine was disposed')
       if (signal?.aborted) throw abortError()
@@ -84,6 +92,7 @@ export function fakeEngine(
 export function hangingEngine(): FakeEngine {
   const engine: FakeEngine = {
     calls: [],
+    newGames: [],
     disposed: false,
     evaluate(fen: string, { depth, signal }: EvaluateOptions) {
       engine.calls.push({ fen, depth })
@@ -97,4 +106,11 @@ export function hangingEngine(): FakeEngine {
     },
   }
   return engine
+}
+
+/** Makes every stored analysis look as if it was made before the rules were recorded. */
+export async function ageAnalyses(): Promise<void> {
+  const db = await openDB('chess-trainer')
+  for (const { rules: _rules, ...analysis } of await db.getAll('analyses')) await db.put('analyses', analysis)
+  db.close()
 }

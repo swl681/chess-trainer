@@ -531,3 +531,74 @@ describe('worker failure', () => {
     expect(worker.terminated).toBe(true)
   })
 })
+
+describe('newGame', () => {
+  it('sends ucinewgame and isready, and resolves on readyok', async () => {
+    const { worker, engine } = await startEngine()
+    worker.answersHandshake = false
+    let done = false
+    const pending = engine.newGame!().then(() => (done = true))
+    expect(worker.commands.slice(2)).toEqual(['ucinewgame', 'isready'])
+    await settle()
+    expect(done).toBe(false)
+    worker.emit('readyok')
+    await pending
+    expect(done).toBe(true)
+  })
+
+  it('takes its turn between the searches', async () => {
+    const { worker, engine } = await startEngine()
+    worker.answersHandshake = false
+    const first = engine.evaluate(START, { depth: 3 })
+    const cleared = engine.newGame!()
+    const second = engine.evaluate(BLACK_UP_A_QUEEN, { depth: 3 })
+    expect(worker.commands.slice(2)).toEqual([`position fen ${START}`, 'go depth 3'])
+
+    worker.emit('bestmove e2e4')
+    await first
+    expect(worker.commands.slice(4)).toEqual(['ucinewgame', 'isready'])
+    worker.emit('readyok')
+    await cleared
+    expect(worker.commands.slice(6)).toEqual([`position fen ${BLACK_UP_A_QUEEN}`, 'go depth 3'])
+    worker.emit('info depth 3 score cp 900 pv e7e5', 'bestmove e7e5')
+    expect(await second).toMatchObject({ cp: -900 })
+  })
+
+  it('is dropped from the queue when aborted before its turn', async () => {
+    const { worker, engine } = await startEngine()
+    const controller = new AbortController()
+    const search = engine.evaluate(START, { depth: 3 })
+    const cleared = engine.newGame!({ signal: controller.signal })
+    controller.abort()
+    await expect(cleared).rejects.toMatchObject({ name: 'AbortError' })
+    worker.emit('bestmove e2e4')
+    await search
+    expect(worker.commands).not.toContain('ucinewgame')
+    await expect(engine.newGame!({ signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  it('holds back the next search until readyok when aborted while the engine clears', async () => {
+    const { worker, engine } = await startEngine()
+    worker.answersHandshake = false
+    const controller = new AbortController()
+    const cleared = engine.newGame!({ signal: controller.signal })
+    const search = engine.evaluate(START, { depth: 3 })
+    controller.abort()
+    await expect(cleared).rejects.toMatchObject({ name: 'AbortError' })
+    // There is nothing to stop, and `stop` must not hit the search that follows.
+    expect(worker.commands.slice(2)).toEqual(['ucinewgame', 'isready'])
+    worker.emit('readyok')
+    expect(worker.commands.slice(4)).toEqual([`position fen ${START}`, 'go depth 3'])
+    worker.emit('bestmove e2e4')
+    expect(await search).toMatchObject({ best: 'e2e4' })
+  })
+
+  it('rejects when the engine is disposed, during and after', async () => {
+    const { worker, engine } = await startEngine()
+    worker.answersHandshake = false
+    const cleared = engine.newGame!()
+    engine.dispose()
+    await expect(cleared).rejects.toThrow('disposed')
+    await expect(engine.newGame!()).rejects.toThrow('disposed')
+  })
+})

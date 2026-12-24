@@ -234,3 +234,26 @@ describe('analyseGame', () => {
     expect(getEngine).not.toHaveBeenCalled()
   })
 })
+
+describe('analyseGame and what the engine remembers', () => {
+  it('makes the engine forget earlier games once, before the first search', async () => {
+    const engine = fakeEngine(scholarsMateScript)
+    await engine.evaluate('other', { depth: 1 })
+    await analyseGame(storedGame(), { getEngine: () => engine })
+    expect(engine.newGames).toEqual([1])
+  })
+
+  it('does so too when only the final position is searched', async () => {
+    const engine = fakeEngine()
+    const game = storedGame({ moves: 'e4 e5 Nf3', evals: [{ cp: 20 }, { cp: 25 }] })
+    await analyseGame(game, { getEngine: () => engine })
+    expect(engine.newGames).toEqual([0])
+    expect(engine.calls).toHaveLength(1)
+  })
+
+  it('works with an engine that has nothing to forget', async () => {
+    const { newGame: _newGame, ...engine } = fakeEngine(scholarsMateScript)
+    const { mistakes } = await analyseGame(storedGame(), { getEngine: () => engine })
+    expect(mistakes).toHaveLength(1)
+  })
+})

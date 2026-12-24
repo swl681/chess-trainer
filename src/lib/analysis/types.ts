@@ -33,6 +33,14 @@ export interface Engine {
    * DOMException when the signal aborts.
    */
   evaluate(fen: string, options: EvaluateOptions): Promise<PositionEval>
+  /**
+   * Makes the engine forget everything it learned from earlier searches, so
+   * that the searches after it give the same results as on a new engine.
+   * Runs in turn with the searches, in the order the calls were made. Rejects
+   * with an `AbortError` DOMException when the signal aborts. Absent on an
+   * engine that remembers nothing.
+   */
+  newGame?(options?: { signal?: AbortSignal }): Promise<void>
   /** Stops the engine and frees its resources. */
   dispose(): void
 }
@@ -68,12 +76,18 @@ export interface FlaggedMove {
   fenAfter: string
   evalBefore: PositionEval
   evalAfter: PositionEval
-  /** The engine's best move from `fenBefore`, in UCI notation, when known. */
+  /**
+   * The engine's best move from `fenBefore`, in UCI notation, when known. For
+   * a missed mate in one, a move that mates.
+   */
   bestMove?: string
   /** How much of the mover's winning chance the move gave up, from 0 to 1. */
   winChanceLoss: number
   severity: Severity
-  /** The mover had a forced mate before the move and no longer has one. */
+  /**
+   * The mover had a mate in one and did not play it, or had a longer forced
+   * mate and no longer has one.
+   */
   missedMate: boolean
   /** The move let the opponent force mate when they could not before. */
   allowedMate: boolean

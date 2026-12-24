@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ageAnalyses,
   fakeEngine,
   scholarsMateEvals,
   scholarsMateScript,
@@ -10,6 +11,7 @@ import {
   type FakeEngine,
 } from '../__fixtures__/engine'
 import { GameStore } from '../store'
+import { newCard } from '../training/scheduler'
 import { EngineFailedError, runAnalysisQueue, type QueueProgress } from './analysisQueue'
 import type { FlaggedMove, MistakeLabel, PositionEval } from './types'
 
@@ -436,5 +438,87 @@ describe('runAnalysisQueue', () => {
     await expect(runAnalysisQueue({ store, createEngine })).rejects.toMatchObject({ name: 'QuotaExceededError' })
     expect(engines[0].disposed).toBe(true)
     expect(await store.countAnalysedGames()).toBe(0)
+  })
+})
+
+describe('runAnalysisQueue with analyses made by earlier rules', () => {
+  it('starts every game with an engine that has forgotten the others', async () => {
+    await store.addGames(GAMES)
+    const { engines, createEngine } = factory()
+    await runAnalysisQueue({ store, createEngine })
+    expect(engines).toHaveLength(1)
+    expect(engines[0].newGames).toEqual([0, 7, 14])
+  })
+
+  it('checks those games again after the games that have no analysis, and counts them all', async () => {
+    await store.addGames(GAMES.slice(1))
+    await runAnalysisQueue({ store, createEngine: factory().createEngine })
+    await ageAnalyses()
+    await store.addGames([GAMES[0]])
+    expect(await store.countOutdatedAnalyses()).toBe(2)
+
+    const order: string[] = []
+    const totals = new Set<number>()
+    const result = await runAnalysisQueue({
+      store,
+      createEngine: factory().createEngine,
+      onProgress: ({ total, current }) => {
+        totals.add(total)
+        if (current && order.at(-1) !== current.gameId) order.push(current.gameId)
+      },
+    })
+
+    expect(order).toEqual(['old', 'new', 'mid'])
+    expect([...totals]).toEqual([3])
+    expect(result).toEqual({ done: 3, skipped: 0, stopped: false })
+    expect(await store.countOutdatedAnalyses()).toBe(0)
+  })
+
+  it('counts games to check again beyond the batch that is read at a time', async () => {
+    const evals = scholarsMateEvals()
+    await store.addGames(Array.from({ length: 25 }, (_, index) => storedGame({ id: `g${index}`, playedAt: index, evals })))
+    const { createEngine } = factory()
+    await runAnalysisQueue({ store, createEngine })
+    await ageAnalyses()
+    const totals = new Set<number>()
+    await runAnalysisQueue({ store, createEngine, onProgress: ({ total }) => totals.add(total) })
+    expect([...totals]).toEqual([25])
+  })
+
+  it('tries a game that failed once more, and only once', async () => {
+    await store.addGames([GAMES[0], storedGame({ id: 'broken', playedAt: 250, moves: 'e4 e5 Qh7' })])
+    for (const id of ['old', 'broken']) {
+      await store.saveAnalysis({ gameId: id, source: 'engine', evals: [], analysedAt: 1, error: 'broken' }, 0, [])
+    }
+    await ageAnalyses()
+
+    const { createEngine } = factory()
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 2, skipped: 1, stopped: false })
+    expect((await store.getAnalysis('old'))?.error).toBeUndefined()
+    expect(await store.listGameMistakes('old')).toHaveLength(1)
+    expect((await store.getAnalysis('broken'))?.error).toContain('cannot be replayed')
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 0, skipped: 0, stopped: false })
+  })
+
+  it('keeps the earlier analysis and the cards of a game that cannot be checked again', async () => {
+    await store.addGames([GAMES[0]])
+    await runAnalysisQueue({ store, createEngine: factory().createEngine })
+    const earlier = await store.getAnalysis('old')
+    const mistakes = await store.listGameMistakes('old')
+    const card = { ...newCard({ id: 'find-better-move:old:5', kind: 'find-better-move', gameId: 'old', ply: 5 }, 1), reviews: 3 }
+    await store.putCards([card])
+    await ageAnalyses()
+
+    // Two engines fail on the game, and a third one works.
+    const { createEngine } = factory((_fen, _call, engineNumber) => {
+      if (engineNumber < 3) throw new Error('Engine worker failed')
+      return { cp: 0 }
+    })
+    expect(await runAnalysisQueue({ store, createEngine })).toEqual({ done: 1, skipped: 1, stopped: false })
+
+    expect(await store.getAnalysis('old')).toEqual(earlier)
+    expect(await store.listGameMistakes('old')).toEqual(mistakes)
+    expect(await store.listCards()).toEqual([card])
+    expect(await store.listUnanalysedGames()).toEqual([])
   })
 })

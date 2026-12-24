@@ -78,6 +78,9 @@ function hasPlaceholderFinalEval(game: StoredGame, moves: PlayedMove[]): boolean
  * after the other. A final position with no legal moves is not sent to the
  * engine: checkmate is `{ mate: 0 }` and stalemate is `{}`.
  *
+ * The engine is told to forget earlier games before its first search, so the
+ * result depends on this game alone and not on what was analysed before it.
+ *
  * Only the user's moves are flagged when `game.userColor` is known. Both
  * sides' moves are flagged otherwise.
  *
@@ -99,9 +102,13 @@ export async function analyseGame(game: StoredGame, options: AnalyseGameOptions 
 
   let engine: Engine | undefined
   const search = async (fen: string): Promise<PositionEval> => {
-    engine ??= await getEngine!()
-    // The engine may have been starting while the caller gave up.
-    if (signal?.aborted) throw abortError()
+    if (!engine) {
+      engine = await getEngine!()
+      // The engine may have been starting while the caller gave up.
+      if (signal?.aborted) throw abortError()
+      // What the engine remembers of other games would change the result.
+      await engine.newGame?.({ signal })
+    }
     return engine.evaluate(fen, { depth, signal })
   }
 

@@ -23,6 +23,8 @@ interface Stored {
   total: number
   analysed: number
   failed: number
+  /** Analysed games that are due to be analysed again. */
+  outdated: number
   mistakes: StoredMistake[]
   counts: SeverityCounts
 }
@@ -32,20 +34,22 @@ const NOTHING_STORED: Stored = {
   total: 0,
   analysed: 0,
   failed: 0,
+  outdated: 0,
   mistakes: [],
   counts: { blunder: 0, mistake: 0, inaccuracy: 0 },
 }
 
 async function load(db: GameStore): Promise<Stored> {
-  const [games, total, analysed, failed, mistakes, counts] = await Promise.all([
+  const [games, total, analysed, failed, outdated, mistakes, counts] = await Promise.all([
     db.listGames(SHOWN),
     db.countGames(),
     db.countAnalysedGames(),
     db.countFailedAnalyses(),
+    db.countOutdatedAnalyses(),
     db.listMistakes(MISTAKES_SHOWN),
     db.countMistakesBySeverity(),
   ])
-  return { games, total, analysed, failed, mistakes, counts }
+  return { games, total, analysed, failed, outdated, mistakes, counts }
 }
 
 /** While old mistakes are brought up to date, the screen is refreshed at most this often. */
@@ -347,6 +351,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             total={total}
             analysed={stored.analysed}
             failed={stored.failed}
+            outdated={stored.outdated}
             createEngine={createEngine}
             classify={classify}
             onChange={refresh}
@@ -371,6 +376,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
             revision={refreshes + sync.version}
             typesPending={typesPending}
             analysing={analysing !== null}
+            outdated={stored.outdated}
             refreshIntervalMs={progressRefreshMs}
             onShowView={showView}
           />

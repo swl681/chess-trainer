@@ -8,7 +8,7 @@ import App from './App'
 import { analyseGame } from './lib/analysis/analyseGame'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { classifyMistake } from './lib/classify'
-import { fakeEngine, hangingEngine, scholarsMateScript, storedGame } from './lib/__fixtures__/engine'
+import { ageAnalyses, fakeEngine, hangingEngine, scholarsMateScript, storedGame } from './lib/__fixtures__/engine'
 import { lichessGame, ndjsonFetch } from './lib/__fixtures__/lichess'
 import { GameStore } from './lib/store'
 
@@ -513,4 +513,52 @@ it('shows the types another tab worked out while this one waited', async () => {
 
   await typesWorkedOut()
   expect(mistakeTypes()).toEqual(['Missed pin', 'Missed pin'])
+})
+
+it('says how many games will be checked again, and does so with the usual button', async () => {
+  const db = await GameStore.open()
+  await db.addGames([
+    storedGame({ id: 'one', userColor: 'black' }),
+    storedGame({ id: 'two', userColor: 'black' }),
+    storedGame({ id: 'new', userColor: 'black' }),
+  ])
+  for (const id of ['one', 'two']) {
+    const { analysis, mistakes } = await analyseGame(storedGame({ id, userColor: 'black' }), {
+      getEngine: () => fakeEngine(scholarsMateScript),
+    })
+    await db.saveAnalysis(analysis, 1, mistakes.map((flagged) => ({ ...flagged, labels: [] })))
+  }
+  db.close()
+  await ageAnalyses()
+  render(<App createEngine={async () => fakeEngine(scholarsMateScript)} />)
+
+  const analysis = within(await screen.findByRole('region', { name: 'Analyse games' }))
+  expect(await analysis.findByText('2 of 3 games analysed.')).toBeInTheDocument()
+  expect(
+    analysis.getByText(
+      'The analysis has been improved, so 2 games will be checked again when you start it. Until then the earlier results and your drills stay in use.',
+    ),
+  ).toBeInTheDocument()
+
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+  expect(await analysis.findByText('Analysis finished. 3 games analysed.')).toBeInTheDocument()
+  expect(await analysis.findByText('3 of 3 games analysed. Nothing left to do.')).toBeInTheDocument()
+  expect(analysis.queryByText(/checked again/)).not.toBeInTheDocument()
+  expect(analysis.getByRole('button', { name: 'Start analysis' })).toBeDisabled()
+})
+
+it('can start when every game is analysed but some are due to be checked again', async () => {
+  const db = await GameStore.open()
+  const game = storedGame({ userColor: 'black' })
+  await db.addGames([game])
+  await db.saveAnalysis({ gameId: game.id, source: 'engine', evals: [], analysedAt: 1 }, 1, [])
+  db.close()
+  await ageAnalyses()
+  render(<App createEngine={async () => hangingEngine()} />)
+
+  const analysis = within(await screen.findByRole('region', { name: 'Analyse games' }))
+  expect(await analysis.findByText('1 of 1 game analysed.')).toBeInTheDocument()
+  fireEvent.click(analysis.getByRole('button', { name: 'Start analysis' }))
+  expect(await analysis.findByText(/^Game 1 of 1/)).toBeInTheDocument()
+  expect(analysis.getByText(/so 1 game will be checked again\. Until then/)).toBeInTheDocument()
 })

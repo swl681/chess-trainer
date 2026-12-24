@@ -53,6 +53,8 @@ interface Props {
   analysed: number
   /** Stored games that could not be analysed. */
   failed: number
+  /** Analysed games that are due to be analysed again, because the analysis was improved since. */
+  outdated: number
   /** Starts the engine. */
   createEngine: () => Promise<Engine>
   /** Labels each flagged move, when a classifier is available. */
@@ -66,11 +68,22 @@ interface Props {
 }
 
 /** Runs the analysis of the stored games and shows how far it is. */
-export function AnalysisPanel({ store, total, analysed, failed, createEngine, classify, onChange, onDone, onRunning }: Props) {
+export function AnalysisPanel({
+  store,
+  total,
+  analysed,
+  failed,
+  outdated,
+  createEngine,
+  classify,
+  onChange,
+  onDone,
+  onRunning,
+}: Props) {
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
-  const waiting = Math.max(0, total - analysed)
+  const waiting = Math.max(0, total - analysed) + outdated
 
   // Leaving the screen stops the run. Finished games are already saved.
   useEffect(() => () => abort.current?.abort(), [])
@@ -118,6 +131,12 @@ export function AnalysisPanel({ store, total, analysed, failed, createEngine, cl
           : `${analysed.toLocaleString()} of ${games(total)} analysed${waiting === 0 ? '. Nothing left to do' : ''}.`}
         {failed > 0 && ` ${games(failed)} could not be analysed and ${failed === 1 ? 'was' : 'were'} skipped.`}
       </p>
+      {outdated > 0 && (
+        <p>
+          The analysis has been improved, so {games(outdated)} will be checked again
+          {running ? '' : ' when you start it'}. Until then the earlier results and your drills stay in use.
+        </p>
+      )}
 
       <div className="actions">
         <button type="button" disabled={running || waiting === 0} onClick={() => void start()}>

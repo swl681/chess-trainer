@@ -1,7 +1,10 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ageAnalyses, fakeEngine, scholarsMateScript, storedGame } from '../__fixtures__/engine'
+import { runAnalysisQueue } from '../analysis/analysisQueue'
 import { DETAILS_SETTING } from '../analysis/backfill'
+import { classifyMistake } from '../classify'
 import { GameStore } from '../store'
 import { SYNC_SETTING, SYNC_VERSION, syncCards } from './cardSync'
 import { type DrillFixture, legals, scandinavian, scholars, scotch } from './drillFixtures'
@@ -178,11 +181,6 @@ describe('syncCards', () => {
     await syncCards(store)
     const mistakes = vi.spyOn(store, 'listGameMistakes')
 
-    // The same moves flagged again: nothing to do, and no record is read.
-    await store.saveAnalysis({ ...fixture.analysis, analysedAt: fixture.analysis.analysedAt + 1 }, 0, fixture.mistakes)
-    expect(await syncCards(store)).toMatchObject({ created: 0, deleted: 0 })
-    expect(mistakes).not.toHaveBeenCalled()
-
     // One flagged move more, on a move without a card: the cards are as they
     // were, and the game is gone through again all the same.
     const cardsBefore = await cardIds()
@@ -207,6 +205,55 @@ describe('syncCards', () => {
     expect(await cardIds()).toEqual(
       [...buildDrills(fixture.game, fixture.analysis, fewer).map((drill) => drill.id), ...drillIds(scotch())].sort(),
     )
+  })
+
+  it('goes through a game again when a new analysis flags the same moves with other best moves or labels', async () => {
+    const fixture = scandinavian()
+    await seed(fixture, scotch())
+    await ageAnalyses()
+    await syncCards(store)
+    const before = await cardIds()
+    const id = 'find-better-move:scandi01:20'
+    expect(before).toContain(id)
+    const trained = review((await store.getCard('find-better-move:scandi01:24'))!, true, 2000)
+    await store.putCards([trained])
+    const build = vi.fn(buildDrills)
+    expect(await syncCards(store, { build })).toMatchObject({ created: 0, deleted: 0 })
+    expect(build).not.toHaveBeenCalled()
+
+    // The same plies, but move 20 has no best move any more and so no such drill.
+    const changed = fixture.mistakes.map((mistake) => (mistake.ply === 20 ? { ...mistake, bestMove: undefined } : mistake))
+    await store.saveAnalysis({ ...fixture.analysis, analysedAt: 7 }, 0, changed)
+    expect(await cardIds()).toEqual(before)
+    await syncCards(store, { build })
+    expect(build).toHaveBeenCalledTimes(1)
+    expect(await cardIds()).toEqual(before.filter((each) => each !== id))
+    expect(await store.getCard(trained.id)).toEqual(trained)
+
+    // And back again.
+    await store.saveAnalysis({ ...fixture.analysis, analysedAt: 8 }, 0, fixture.mistakes)
+    await syncCards(store, { build })
+    expect(await cardIds()).toEqual(before)
+    await syncCards(store, { build })
+    expect(build).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a trained card when the game is analysed again and the same move is flagged', async () => {
+    const game = storedGame({ userColor: 'black' })
+    await store.addGames([game])
+    const analyse = () =>
+      runAnalysisQueue({ store, createEngine: async () => fakeEngine(scholarsMateScript), classify: classifyMistake })
+    await analyse()
+    await syncCards(store, { now: () => 1000 })
+    const [first, ...others] = await store.listCards()
+    const trained = review(first, true, 2000)
+    await store.putCards([trained])
+    await ageAnalyses()
+
+    expect(await analyse()).toMatchObject({ done: 1, skipped: 0 })
+    expect(await syncCards(store, { now: () => 3000 })).toMatchObject({ trainable: 1, created: 0, deleted: 0 })
+
+    expect(await store.listCards()).toEqual([trained, ...others])
   })
 
   it('goes through every game again when the mistake labels get a new version', async () => {

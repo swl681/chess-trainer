@@ -86,6 +86,23 @@ Done:
   engine cannot be started or a fresh engine does not work either.
 - A game that is replaced by its Lichess copy on a later import loses its old
   analysis and is analysed again.
+- A mate in one that was not played is always a missed mate and at least a
+  mistake, even when a slower mate remains. A longer mate counts as missed
+  only when no forced mate is left. Lichess names no best move for a mate in
+  one that became a slower mate, so the mating move is then taken from the
+  board.
+- The result of a game depends on that game alone. The engine is sent
+  `ucinewgame` before each game, which clears its hash table (about 6 ms).
+  Measured with 28 real games in Chromium, analysed in one order and in the
+  reverse order: all evaluations and mistakes were identical. Without the
+  command the evaluations of all 22 games searched by the engine differed.
+- Every analysis records the rules it was made with
+  (`src/lib/analysis/rules.ts`). When the rules change, games analysed
+  earlier are due again: the Games screen says how many, and the Start button
+  checks them after the games that have no analysis yet. Until its turn comes
+  a game keeps its results and its drills, and Progress says that the numbers
+  rest in part on an earlier analysis. A game that failed gets one more try.
+  A game that had a good analysis and cannot be checked again keeps it.
 
 Known limits:
 
@@ -96,9 +113,9 @@ Known limits:
   that move wrongly.
 - A game that cannot be analysed (its moves cannot be replayed, or the engine
   fails on it twice while a fresh engine still works) is stored as analysed
-  with an error and skipped for good.
-- Stored analyses are not redone when the depth or the thresholds change, and
-  there is no button to analyse a game again yet.
+  with an error and skipped until the analysis rules change.
+- Stored analyses are redone only when `ANALYSIS_RULES` is raised. There is no
+  button to analyse a single game again.
 - Analysis runs only while the page is open, and two tabs analysing at the
   same time would do the same work twice.
 
@@ -169,8 +186,9 @@ Done:
   card without a drill is deleted, and no other card is touched. This runs in
   the background when Train opens, when an analysis run ends and when old
   mistakes got new labels, but not while a drill session is on the screen.
-  Games that were gone through are remembered with their flagged moves and
-  their cards, so a repeat reads only the keys of the stored records. A game
+  Games that were gone through are remembered with the time of their
+  analysis, their flagged moves and their cards, so a new analysis sends its
+  game through again and a repeat reads only the keys of the stored records. A game
   whose drills cannot be built is counted and left alone, and a run that
   fails is reported on the Train screen with a button to try again.
 - A session has up to 10 drills, at most 5 of them new, picked from all due
@@ -185,6 +203,10 @@ Done:
   missed mate in two that starts with a check. And the same kind of piece to
   the same square again within 8 plies of an earlier drill of the game gives
   none.
+- The engine that judges moves also forgets earlier searches before each
+  verdict, so the same answer to the same drill always gets the same one.
+- A missed mate in one after which a slower mate remains gives no "safe or
+  blunder" drill, because nothing refutes the move.
 - A move is offered as a safe move only when the user was not in check, had
   more than one legal move, and made no mistake or blunder on the next two
   moves.
@@ -222,9 +244,6 @@ Known limits:
   about 50 ms on a desktop computer (18 real games, measured in Node), and a
   phone is several times slower. The page gets a turn between two games, not
   within one.
-- A game that is analysed again is only gone through again when other moves
-  are flagged or its cards changed, not when the same moves got other
-  evaluations.
 - A game uploaded as PGN without a matching username has no known side and
   gives no drills. Uploading the file again does not change the stored game.
   Importing the same game by Lichess username does.
@@ -233,8 +252,9 @@ Known limits:
   measurement.
 - A labelled mistake with a quiet best move still gives a drill. The labels
   are patterns, so some of these teach little.
-- Next to a missed mate in one, or in two starting with a check, a move that
-  keeps no forced mate at all is judged wrong even when it wins easily.
+- When there is a mate in one, only a move that mates is right. Next to a
+  mate in two starting with a check, a move that keeps no forced mate at all
+  is judged wrong even when it wins easily.
 - The rule that leaves out an only move as a safe move is not tested on its
   own: in the test games an only move is always an answer to a check.
 - The message after a wrong move names the best move, so "try again" is

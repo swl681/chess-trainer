@@ -232,9 +232,37 @@ describe('findMistakes: mates', () => {
     expect(findMistakes(moves, [{ mate: 1 }, { cp: 400 }])[0].severity).toBe('blunder')
   })
 
-  it('does not flag a slower mate as missed', () => {
+  it('flags a mate in one that was not played, even when a slower mate remains', () => {
+    const white = moveFrom('6k1/5ppp/8/8/8/8/5PPP/R2Q2K1 w - - 0 1', 'Qd2')
+    const [missed, ...rest] = findMistakes(white, [{ mate: 1, best: 'a1a8' }, { mate: 3 }])
+    expect(rest).toEqual([])
+    expect(missed).toMatchObject({ severity: 'mistake', missedMate: true, allowedMate: false, bestMove: 'a1a8' })
+    expect(missed.winChanceLoss).toBe(0)
+
+    const black = moveFrom('r2q2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1', 'Qd7')
+    expect(findMistakes(black, [{ mate: -1, best: 'a8a1' }, { mate: -2 }])).toMatchObject([
+      { severity: 'mistake', missedMate: true, bestMove: 'a8a1' },
+    ])
+  })
+
+  it('names a mating move when a missed mate in one came without a best move', () => {
+    // Lichess names no best move here, because the game is still won.
     const moves = moveFrom('6k1/5ppp/8/8/8/8/5PPP/R2Q2K1 w - - 0 1', 'Qd2')
-    expect(findMistakes(moves, [{ mate: 1 }, { mate: 3 }])).toEqual([])
+    // Both Ra8 and Qd8 mate.
+    expect(findMistakes(moves, [{ mate: 1 }, { mate: 3 }])[0].bestMove).toBe('a1a8')
+    expect(findMistakes(moves, [{ mate: 1, best: 'd1d8' }, { mate: 3 }])[0].bestMove).toBe('d1d8')
+    // Nothing is made up for a longer mate.
+    expect(findMistakes(moves, [{ mate: 2 }, { cp: 0 }])[0].bestMove).toBeUndefined()
+  })
+
+  it('does not flag a longer mate that got slower', () => {
+    const moves = moveFrom('6k1/5ppp/8/8/8/8/5PPP/R2Q2K1 w - - 0 1', 'Qd2')
+    expect(findMistakes(moves, [{ mate: 2 }, { mate: 5 }])).toEqual([])
+  })
+
+  it('does not flag another mate in one than the best move', () => {
+    const moves = moveFrom('6k1/5ppp/8/8/8/8/5PPP/R2Q2K1 w - - 0 1', 'Qd8#')
+    expect(findMistakes(moves, [{ mate: 1, best: 'a1a8' }, { mate: 0 }])).toEqual([])
   })
 
   it('does not flag delivering checkmate', () => {
