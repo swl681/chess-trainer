@@ -7,6 +7,7 @@ import {
   SESSION_NEW_LIMIT,
   SESSION_SIZE,
   createDrillLoader,
+  loadDueCards,
   planSession,
   tallySession,
   untilText,
@@ -170,7 +171,7 @@ export function TrainView({
     try {
       await saving.current
       const now = Date.now()
-      const items = await planSession(await store.listDueCards(now), now, createDrillLoader(store))
+      const items = await planSession(await loadDueCards(store, now), now, createDrillLoader(store))
       answers.current = []
       if (items.length > 0) {
         setPhase({ kind: 'session', items, index: 0 })
@@ -203,8 +204,9 @@ export function TrainView({
     answers.current.push({ kind: item.drill.kind, correct })
     saving.current = saving.current
       .then(() => store.getCard(item.card.id))
+      // The stored card and not the one the session began with: another tab may have answered it since.
       // A card that was deleted meanwhile, because its drill no longer exists, stays deleted.
-      .then((stored) => (stored ? store.putCards([review(item.card, correct, Date.now())]) : undefined))
+      .then((stored) => (stored ? store.putCards([review(stored, correct, Date.now())]) : undefined))
       .catch(() => {
         setFailure('That answer could not be saved, so this drill will come back as if it was not answered.')
       })
@@ -286,7 +288,7 @@ export function TrainView({
               <strong>{summary.due.toLocaleString()}</strong> to review now
             </li>
             <li>
-              <strong>{summary.new.toLocaleString()}</strong> new
+              <strong>{summary.new.toLocaleString()}</strong> new in reserve
             </li>
             <li>
               <strong>{summary.learning.toLocaleString()}</strong> still being learned
@@ -304,6 +306,8 @@ export function TrainView({
               </div>
               <p className="hint">
                 A session has up to {SESSION_SIZE} drills from your own games, at most {SESSION_NEW_LIMIT} of them new.
+                {summary.new > 0 &&
+                  ' New drills from your newest games come first. There is no need to get through all of the new ones.'}
               </p>
             </>
           ) : (

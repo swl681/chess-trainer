@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { MistakeLabel } from '../analysis/types'
 import { GameStore } from '../store'
 import { scandinavian, scholars } from './drillFixtures'
 import { buildDrills } from './drills'
@@ -8,8 +9,11 @@ import { newCard, review } from './scheduler'
 import {
   SESSION_GAME_LIMIT,
   SESSION_NEW_LIMIT,
+  SESSION_NEW_RESERVE,
   SESSION_SIZE,
   createDrillLoader,
+  loadDueCards,
+  newPlaces,
   planSession,
   tallySession,
   untilText,
@@ -41,6 +45,63 @@ describe('planSession', () => {
   it('has the default size and limit of new cards', () => {
     expect(SESSION_SIZE).toBe(10)
     expect(SESSION_NEW_LIMIT).toBe(5)
+    expect(SESSION_NEW_RESERVE).toBe(3)
+  })
+
+  it('keeps three places for new cards when more reviews are due than fit', async () => {
+    const reviews = Array.from({ length: 12 }, (_, n) => overdue('spot-threat', `old${n}`, 4, 20 - n))
+    const cards = [...reviews, ...Array.from({ length: 8 }, (_, n) => fresh('find-better-move', `new${n}`, 2))]
+
+    expect(ids(await planSession(cards, NOW, loaderWithout()))).toEqual([
+      ...reviews.slice(0, 7).map((card) => card.id),
+      ...[0, 1, 2].map((n) => `find-better-move:new${n}:2`),
+    ])
+  })
+
+  it('gives the places that new cards leave empty back to the reviews', async () => {
+    const reviews = Array.from({ length: 12 }, (_, n) => overdue('spot-threat', `old${n}`, 4, 20 - n))
+    const cards = [...reviews, fresh('find-better-move', 'new0', 2), fresh('find-better-move', 'new1', 2)]
+
+    // One of the two new cards has no drill, so nine places are left.
+    expect(ids(await planSession(cards, NOW, loaderWithout('find-better-move:new0:2')))).toEqual([
+      ...reviews.slice(0, 9).map((card) => card.id),
+      'find-better-move:new1:2',
+    ])
+  })
+
+  it('keeps fewer places for new cards while many reviews are due, but always one', async () => {
+    expect([0, 29, 30, 59, 60, 5000].map((due) => newPlaces(due))).toEqual([3, 3, 2, 2, 1, 1])
+    expect(newPlaces(5000, 0)).toBe(0)
+    const newCards = Array.from({ length: 8 }, (_, n) => fresh('find-better-move', `new${n}`, 2))
+    const newIn = async (reviews: number) => {
+      const due = Array.from({ length: reviews }, (_, n) => overdue('spot-threat', `old${n}`, 4, n))
+      const session = await planSession([...due, ...newCards], NOW, loaderWithout())
+      expect(session).toHaveLength(10)
+      return session.filter((item) => item.card.reviews === 0).length
+    }
+    expect(await newIn(29)).toBe(3)
+    expect(await newIn(30)).toBe(2)
+    expect(await newIn(400)).toBe(1)
+  })
+
+  it('takes missed mates, then missed captures first among the cards of one kind from one game', async () => {
+    const labels: Record<number, MistakeLabel[]> = {
+      10: [],
+      12: ['hung-piece'],
+      14: ['hung-piece', 'missed-capture'],
+      16: ['missed-mate'],
+    }
+    const plain = loaderWithout()
+    const load: DrillLoader = async (card) => {
+      const loaded = await plain(card)
+      return loaded && { ...loaded, drill: { ...loaded.drill, labels: labels[card.ply] } }
+    }
+    const cards = [10, 12, 14, 16].map((ply) => fresh('find-better-move', 'a', ply))
+
+    const session = await planSession(cards, NOW, load, { gameLimit: 4 })
+
+    expect(session.map((item) => item.card.ply)).toEqual([16, 14, 12, 10])
+    expect(session.map((item) => item.drill.id)).toEqual(ids(session))
   })
 
   it('takes at most ten cards, the most overdue first', async () => {
@@ -92,12 +153,12 @@ describe('planSession', () => {
     const session = await planSession(cards, NOW, loaderWithout())
 
     // The first card of a position stays, the others wait for a later session.
-    expect(ids(session)).toEqual(['find-better-move:a:20', 'find-better-move:a:24', 'safe-or-blunder:b:20'])
+    expect(ids(session)).toEqual(['find-better-move:a:20', 'safe-or-blunder:b:20', 'find-better-move:a:24'])
     // With room for more of one game, the same position is still used once.
     expect(ids(await planSession(cards, NOW, loaderWithout(), { gameLimit: 9 }))).toEqual([
       'find-better-move:a:20',
-      'find-better-move:a:24',
       'safe-or-blunder:b:20',
+      'find-better-move:a:24',
     ])
   })
 
@@ -175,6 +236,116 @@ describe('planSession', () => {
 
   it('gives an empty session when nothing is due', async () => {
     expect(await planSession([], NOW, loaderWithout())).toEqual([])
+  })
+})
+
+/** Pseudo-random numbers from 0 to 1, the same ones every time. */
+function randomNumbers(seed: number): () => number {
+  let state = seed
+  return () => (state = (state * 16_807) % 2_147_483_647) / 2_147_483_647
+}
+
+/**
+ * One session a day for `days` days, 80 percent of the answers right. There
+ * are `start` cards of older games at first, and every seventh day brings
+ * `weekly` cards of six games played in the week before.
+ */
+async function practise({ start, weekly, days }: { start: number; weekly: number; days: number }) {
+  const DAY = 86_400_000
+  const KINDS: DrillKind[] = ['find-better-move', 'safe-or-blunder', 'spot-threat', 'find-better-move', 'safe-or-blunder']
+  const random = randomNumbers(7)
+  const load = loaderWithout()
+  const cards = new Map<string, ReviewCard>()
+  const add = (count: number, games: number, name: string, now: number, span: number) => {
+    for (let n = 0; n < count; n++) {
+      const gameId = `${name}-${n % games}`
+      const kind = KINDS[n % KINDS.length]
+      const ply = 10 + 2 * Math.floor(n / games)
+      const id = `${kind}:${gameId}:${ply}`
+      cards.set(id, newCard({ id, kind, gameId, ply }, now, now - (((n % games) + 0.5) / games) * span))
+    }
+  }
+  const begin = 1000 * DAY
+  add(start, Math.ceil(start / 4), 'old', begin, 300 * DAY)
+  const imported = new Map<string, number>()
+  const wait: number[] = []
+  let mostDue = 0
+  for (let day = 0; day < days; day++) {
+    const now = begin + day * DAY
+    if (day > 0 && day % 7 === 0) {
+      add(weekly, 6, `week${day}`, now, 7 * DAY)
+      for (const card of cards.values()) if (card.createdAt === now) imported.set(card.id, day)
+    }
+    const due = [...cards.values()].filter((card) => card.dueAt <= now)
+    mostDue = Math.max(mostDue, due.filter((card) => card.reviews > 0).length)
+    for (const { card } of await planSession(due, now, load)) {
+      if (card.reviews === 0 && imported.has(card.id)) wait.push(day - imported.get(card.id)!)
+      cards.set(card.id, review(card, random() < 0.8, now))
+    }
+  }
+  // Only imports that had a full week to come up are counted.
+  const counted = [...imported.values()].filter((day) => day + 7 <= days).length
+  return { shownInAWeek: wait.filter((each) => each < 7).length / counted, mostDue }
+}
+
+describe('three months of daily sessions', () => {
+  it.each([60, 400])('shows the mistakes of new games within a week, with %i older cards waiting', async (start) => {
+    const { shownInAWeek, mostDue } = await practise({ start, weekly: 10, days: 90 })
+    expect(shownInAWeek).toBeGreaterThan(0.75)
+    expect(mostDue).toBeLessThan(100)
+  })
+
+  it('shows half of them, and keeps the reviews in bounds, when more come in than fit', async () => {
+    const { shownInAWeek, mostDue } = await practise({ start: 400, weekly: 20, days: 90 })
+    expect(shownInAWeek).toBeGreaterThan(0.45)
+    expect(mostDue).toBeLessThan(100)
+  })
+})
+
+describe('loadDueCards', () => {
+  let store: GameStore
+
+  beforeEach(async () => {
+    globalThis.indexedDB = new IDBFactory()
+    store = await GameStore.open()
+  })
+
+  afterEach(() => {
+    store.close()
+    vi.restoreAllMocks()
+  })
+
+  it('looks up the date of the game for new cards that lack it, and writes nothing', async () => {
+    const { game } = scandinavian()
+    await store.addGames([game, { ...game, id: 'undated', playedAt: 0 }])
+    const cards = [
+      fresh('find-better-move', 'gone', 2),
+      fresh('find-better-move', 'scandi01', 2),
+      fresh('find-better-move', 'undated', 2),
+      { ...fresh('spot-threat', 'scandi01', 2), playedAt: 77 },
+      overdue('safe-or-blunder', 'scandi01', 2, 1),
+    ]
+    await store.putCards(cards)
+
+    const due = await loadDueCards(store, NOW)
+
+    const dates = Object.fromEntries(due.map((card) => [card.id, card.playedAt]))
+    expect(dates).toEqual({
+      'find-better-move:gone:2': 0,
+      'find-better-move:scandi01:2': game.playedAt,
+      'find-better-move:undated:2': 0,
+      'spot-threat:scandi01:2': 77,
+      'safe-or-blunder:scandi01:2': undefined,
+    })
+    expect(await store.listCards()).toEqual([...cards].sort((a, b) => (a.id < b.id ? -1 : 1)))
+  })
+
+  it('does not look when every new card has a date', async () => {
+    await store.putCards([{ ...fresh('spot-threat', 'a', 2), playedAt: 0 }, overdue('spot-threat', 'b', 2, 1)])
+    const dates = vi.spyOn(store, 'listGameDates')
+
+    expect(await loadDueCards(store, NOW)).toHaveLength(2)
+    expect(dates).not.toHaveBeenCalled()
   })
 })
 

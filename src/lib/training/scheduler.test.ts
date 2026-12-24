@@ -7,10 +7,11 @@ import {
   MIN_EASE,
   RETRY_MINUTES,
   START_EASE,
+  dueReviews,
   isDue,
   isNew,
   newCard,
-  pickSession,
+  nextNewCard,
   review,
   summarise,
 } from './scheduler'
@@ -62,6 +63,15 @@ describe('newCard', () => {
     expect(Object.keys(newCard(drill, T0)).sort()).toEqual(
       ['createdAt', 'dueAt', 'ease', 'gameId', 'id', 'intervalDays', 'kind', 'lapses', 'ply', 'reviews', 'streak'].sort(),
     )
+  })
+})
+
+describe('newCard with the date of its game', () => {
+  it('keeps the date, also when it is not known', () => {
+    const drill = { id: 'x', kind: 'spot-threat' as const, gameId: 'g', ply: 3 }
+    expect(newCard(drill, T0, T0 - DAY).playedAt).toBe(T0 - DAY)
+    expect(newCard(drill, T0, 0).playedAt).toBe(0)
+    expect(review(newCard(drill, T0, T0 - DAY), true, T0).playedAt).toBe(T0 - DAY)
   })
 })
 
@@ -260,127 +270,108 @@ describe('isDue', () => {
   })
 })
 
-describe('pickSession', () => {
-  const ids = (cards: ReviewCard[]) => cards.map((card) => card.id)
+const ids = (cards: ReviewCard[]) => cards.map((card) => card.id)
 
-  it('puts the most overdue cards first', () => {
+describe('dueReviews', () => {
+  it('puts the most overdue cards first and leaves out what is not due', () => {
     const cards = [
       seen('b', { dueAt: T0 - DAY }),
       seen('later', { dueAt: T0 + 1 }),
       seen('c', { dueAt: T0 }),
       seen('a', { dueAt: T0 - 3 * DAY }),
     ]
-    expect(ids(pickSession(cards, T0, { size: 10 }))).toEqual(['a', 'b', 'c'])
+    expect(ids(dueReviews(cards, T0))).toEqual(['a', 'b', 'c'])
+    expect(dueReviews([], T0)).toEqual([])
   })
 
   it('orders cards due at the same moment by id, whatever order they arrive in', () => {
     const cards = [seen('m'), seen('B'), seen('z'), seen('a')].map((card) => ({ ...card, dueAt: T0 - DAY }))
-    const expected = ['B', 'a', 'm', 'z']
-    expect(ids(pickSession(cards, T0, { size: 10 }))).toEqual(expected)
-    expect(ids(pickSession([...cards].reverse(), T0, { size: 10 }))).toEqual(expected)
-  })
-
-  it('puts overdue cards before new ones, however old the new ones are', () => {
-    const cards = [fresh('find-better-move', 'old', 1, T0 - 30 * DAY), seen('a', { dueAt: T0 })]
-    expect(ids(pickSession(cards, T0, { size: 10 }))).toEqual(['a', 'find-better-move:old:1'])
-  })
-
-  it('does not pick cards that are not due', () => {
-    const waiting = review(fresh(), false, T0)
-    const fromTheFuture = fresh('spot-threat', 'g', 1, T0 + DAY)
-    expect(pickSession([waiting, fromTheFuture], T0 + 9 * MINUTE, { size: 10 })).toEqual([])
-    expect(pickSession([waiting, fromTheFuture], T0 + 10 * MINUTE, { size: 10 })).toEqual([waiting])
-  })
-
-  it('stops at the size of the session', () => {
-    const cards = [
-      seen('a', { dueAt: T0 - 3 }),
-      seen('b', { dueAt: T0 - 2 }),
-      seen('c', { dueAt: T0 - 1 }),
-      fresh('find-better-move', 'g', 1),
-      fresh('find-better-move', 'g', 2),
-    ]
-    expect(ids(pickSession(cards, T0, { size: 2 }))).toEqual(['a', 'b'])
-    expect(ids(pickSession(cards, T0, { size: 4 }))).toEqual(['a', 'b', 'c', 'find-better-move:g:1'])
-    expect(pickSession(cards, T0, { size: 0 })).toEqual([])
-    expect(pickSession(cards, T0, { size: 100 })).toHaveLength(5)
-  })
-
-  it('limits the new cards and not the overdue ones', () => {
-    const cards = [
-      seen('a', { dueAt: T0 - 3 }),
-      seen('b', { dueAt: T0 - 2 }),
-      seen('c', { dueAt: T0 - 1 }),
-      fresh('find-better-move', 'g', 1),
-      fresh('find-better-move', 'g', 2),
-      fresh('find-better-move', 'g', 3),
-    ]
-    expect(ids(pickSession(cards, T0, { size: 10, newLimit: 2 }))).toEqual([
-      'a',
-      'b',
-      'c',
-      'find-better-move:g:1',
-      'find-better-move:g:2',
-    ])
-    expect(ids(pickSession(cards, T0, { size: 10, newLimit: 0 }))).toEqual(['a', 'b', 'c'])
-    // The size of the session still wins over the limit for new cards.
-    expect(ids(pickSession(cards, T0, { size: 4, newLimit: 2 }))).toEqual(['a', 'b', 'c', 'find-better-move:g:1'])
-    // Without a limit, new cards fill the session.
-    expect(pickSession(cards, T0, { size: 10 })).toHaveLength(6)
-  })
-
-  it('takes new cards oldest first, then by game and ply', () => {
-    const cards = [
-      fresh('find-better-move', 'g2', 4, T0 - DAY),
-      fresh('find-better-move', 'g1', 20, T0 - DAY),
-      fresh('find-better-move', 'g1', 3, T0 - DAY),
-      fresh('find-better-move', 'g3', 1, T0 - 2 * DAY),
-    ]
-    const expected = ['find-better-move:g3:1', 'find-better-move:g1:3', 'find-better-move:g1:20', 'find-better-move:g2:4']
-    expect(ids(pickSession(cards, T0, { size: 10 }))).toEqual(expected)
-    expect(ids(pickSession([...cards].reverse(), T0, { size: 10 }))).toEqual(expected)
-  })
-
-  it('lets the kinds of new cards take turns', () => {
-    const cards = [
-      fresh('safe-or-blunder', 'g', 1),
-      fresh('safe-or-blunder', 'g', 2),
-      fresh('find-better-move', 'g', 1),
-      fresh('find-better-move', 'g', 2),
-      fresh('find-better-move', 'g', 3),
-      fresh('find-better-move', 'g', 4),
-      fresh('spot-threat', 'g', 3),
-    ]
-    const expected = [
-      'find-better-move:g:1',
-      'spot-threat:g:3',
-      'safe-or-blunder:g:1',
-      'find-better-move:g:2',
-      'safe-or-blunder:g:2',
-      'find-better-move:g:3',
-      'find-better-move:g:4',
-    ]
-    expect(ids(pickSession(cards, T0, { size: 10 }))).toEqual(expected)
-    expect(ids(pickSession([...cards].reverse(), T0, { size: 10 }))).toEqual(expected)
-    // The limit cuts the interleaved order, so a short session still mixes kinds.
-    expect(ids(pickSession(cards, T0, { size: 10, newLimit: 3 }))).toEqual(expected.slice(0, 3))
-  })
-
-  it('counts a card that was answered wrongly as overdue, not as new', () => {
-    const failed = review(fresh('spot-threat', 'g', 9), false, T0)
-    const cards = [fresh('find-better-move', 'g', 1), failed]
-    expect(ids(pickSession(cards, T0 + 20 * MINUTE, { size: 10, newLimit: 0 }))).toEqual(['spot-threat:g:9'])
-  })
-
-  it('does not change the cards it is given', () => {
-    const cards = [seen('b', { dueAt: T0 - 1 }), seen('a', { dueAt: T0 - 2 }), fresh()]
     const before = structuredClone(cards)
-    pickSession(cards, T0, { size: 10 })
+    expect(ids(dueReviews(cards, T0))).toEqual(['B', 'a', 'm', 'z'])
+    expect(ids(dueReviews([...cards].reverse(), T0))).toEqual(['B', 'a', 'm', 'z'])
     expect(cards).toEqual(before)
   })
 
-  it('returns nothing for no cards', () => {
-    expect(pickSession([], T0, { size: 10 })).toEqual([])
+  it('counts a card that was answered wrongly as a review, and a new card not', () => {
+    const failed = review(fresh('spot-threat', 'g', 9), false, T0)
+    const cards = [fresh('find-better-move', 'g', 1), failed]
+    expect(dueReviews(cards, T0 + 9 * MINUTE)).toEqual([])
+    expect(dueReviews(cards, T0 + 10 * MINUTE)).toEqual([failed])
+  })
+})
+
+describe('nextNewCard', () => {
+  /** A new card of a game played `days` days ago. The cards of older games were made last. */
+  const played = (days: number, kind: DrillKind = 'find-better-move', gameId = `d${days}`, ply = 7) =>
+    newCard({ id: `${kind}:${gameId}:${ply}`, kind, gameId, ply }, T0 - DAY + days, T0 - days * DAY)
+
+  /** Takes the cards one after the other. */
+  function order(cards: ReviewCard[]): string[] {
+    const taken: ReviewCard[] = []
+    for (;;) {
+      const next = nextNewCard(
+        cards.filter((card) => !taken.includes(card)),
+        T0,
+        taken,
+      )
+      if (!next) return ids(taken)
+      taken.push(next)
+    }
+  }
+
+  it('takes the newest game first and games without a date last', () => {
+    const undated = fresh('find-better-move', 'undated', 1)
+    const zero = { ...fresh('find-better-move', 'zero', 1), playedAt: 0 }
+    const cards = [undated, played(400), played(2), zero, played(0), played(30), played(3)]
+    const expected = ['d0:7', 'd2:7', 'd3:7', 'd30:7', 'd400:7', 'undated:1', 'zero:1'].map((id) => `find-better-move:${id}`)
+    expect(order(cards)).toEqual(expected)
+    expect(order([...cards].reverse())).toEqual(expected)
+  })
+
+  it('orders cards of games with the same date by game, then ply', () => {
+    const cards = [['g2', 4], ['g1', 20], ['g1', 3]].map(([game, ply]) =>
+      played(1, 'find-better-move', game as string, ply as number),
+    )
+    expect(order(cards)).toEqual(['find-better-move:g1:3', 'find-better-move:g1:20', 'find-better-move:g2:4'])
+  })
+
+  it('lets the kinds take turns within a week', () => {
+    const cards = [
+      played(1, 'safe-or-blunder'),
+      played(2, 'safe-or-blunder'),
+      played(3, 'find-better-move'),
+      played(4, 'find-better-move'),
+      played(5, 'find-better-move'),
+      played(6, 'spot-threat'),
+    ]
+    expect(order(cards)).toEqual([
+      'find-better-move:d3:7',
+      'spot-threat:d6:7',
+      'safe-or-blunder:d1:7',
+      'find-better-move:d4:7',
+      'safe-or-blunder:d2:7',
+      'find-better-move:d5:7',
+    ])
+  })
+
+  it('does not go to older weeks for a kind that has run out in the newest one', () => {
+    const cards = [played(1), played(2), played(3), played(8, 'spot-threat'), played(200, 'safe-or-blunder')]
+    expect(order(cards)).toEqual([
+      'find-better-move:d1:7',
+      'find-better-move:d2:7',
+      'find-better-move:d3:7',
+      'spot-threat:d8:7',
+      'safe-or-blunder:d200:7',
+    ])
+  })
+
+  it('takes a game dated in the future as one of this week', () => {
+    expect(order([played(1), played(-1)])).toEqual(['find-better-move:d-1:7', 'find-better-move:d1:7'])
+  })
+
+  it('passes over answered cards and cards that are not due yet', () => {
+    expect(nextNewCard([seen('a'), fresh('spot-threat', 'g', 1, T0 + 1)], T0)).toBeUndefined()
+    expect(nextNewCard([], T0)).toBeUndefined()
   })
 })
 

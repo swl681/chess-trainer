@@ -56,6 +56,22 @@ describe('syncCards', () => {
     }
   })
 
+  it('gives new cards the date of their game, and leaves cards made without one alone', async () => {
+    const dated = scandinavian()
+    await seed(dated)
+    const [first] = drillIds(dated)
+    const [kind, gameId, ply] = first.split(':')
+    const old = newCard({ id: first, kind: kind as ReviewCard['kind'], gameId, ply: Number(ply) }, 5)
+    await store.putCards([old])
+
+    await syncCards(store, { now: () => 1234 })
+
+    const [kept, ...made] = await store.listCards()
+    expect(kept).toEqual(old)
+    expect(made.map((card) => card.playedAt)).toEqual(made.map(() => dated.game.playedAt))
+    expect(made).toHaveLength(4)
+  })
+
   it('makes no cards for games that are not analysed, failed, or have no known user colour', async () => {
     const failed = scholars()
     await store.addGames([scotch().game, scandinavian('unknown').game, failed.game])

@@ -7,7 +7,10 @@ import type { FlaggedMove, GameAnalysis, Severity } from './analysis/types'
 import { ANALYSIS_RULES } from './analysis/rules'
 import type { StoredGame } from './game'
 import { GameStore, type LabelledMistake } from './store'
-import { newCard, pickSession } from './training/scheduler'
+import { newCard } from './training/scheduler'
+import { scandinavian } from './training/drillFixtures'
+import { buildDrills } from './training/drills'
+import { planSession } from './training/session'
 import type { DrillKind, ReviewCard } from './training/types'
 
 function game(id: string, playedAt: number, importedFor?: string): StoredGame {
@@ -672,6 +675,15 @@ describe('GameStore cards', () => {
     ])
   })
 
+  it('lists the date of every game, also when it is not known', async () => {
+    await store.addGames([game('b', 200), game('a', 100), game('undated', 0)])
+    expect([...(await store.listGameDates())].sort()).toEqual([
+      ['a', 100],
+      ['b', 200],
+      ['undated', 0],
+    ])
+  })
+
   it('gives a session its overdue card even when many new cards are due longer', async () => {
     const day = 86_400_000
     const now = 100 * day
@@ -683,8 +695,10 @@ describe('GameStore cards', () => {
 
     const due = await store.listDueCards(now)
     expect(due).toHaveLength(21)
-    const session = pickSession(due, now, { size: 10, newLimit: 3 })
-    expect(session.map((c) => c.id)).toEqual([
+    const { game, analysis, mistakes } = scandinavian()
+    const [drill] = buildDrills(game, analysis, mistakes)
+    const session = await planSession(due, now, async () => ({ drill, game }), { gameLimit: 3 })
+    expect(session.map((item) => item.card.id)).toEqual([
       reviewed.id,
       'find-better-move:n:0',
       'find-better-move:n:1',

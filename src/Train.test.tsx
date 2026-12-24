@@ -185,7 +185,7 @@ it('says when the next drill is due when nothing is due now', async () => {
   expect(await (await train()).findByText(/^Nothing is due right now\. The next drill is due in 2 hours\./)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: /^Start/ })).not.toBeInTheDocument()
   const counts = within((await train()).getByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
-  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '0 new', '5 still being learned', '0 well known'])
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '0 new in reserve', '5 still being learned', '0 well known'])
 })
 
 it('makes the cards when Train opens and counts them in plain words', async () => {
@@ -204,8 +204,11 @@ it('makes the cards when Train opens and counts them in plain words', async () =
 
   expect(await (await train()).findByRole('button', { name: 'Start training' })).toBeInTheDocument()
   const counts = within((await train()).getByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
-  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '5 new', '0 still being learned', '0 well known'])
-  expect((await train()).getByText('A session has up to 10 drills from your own games, at most 5 of them new.')).toBeInTheDocument()
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '5 new in reserve', '0 still being learned', '0 well known'])
+  expect((await train()).getByText(/^A session has up to 10 drills/)).toHaveTextContent(
+    'A session has up to 10 drills from your own games, at most 5 of them new. ' +
+      'New drills from your newest games come first. There is no need to get through all of the new ones.',
+  )
   expect(await withStore((store) => store.countCards())).toBe(5)
 })
 
@@ -433,12 +436,45 @@ it('goes through a session and sums it up', async () => {
   expect(missed.map((item) => item.textContent)).toEqual(['1 spot the threat'])
   expect((await train()).getByText('1 drill comes back in 10 minutes.')).toBeInTheDocument()
   const counts = within(await (await train()).findByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
-  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '3 new', '2 still being learned', '0 well known'])
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '3 new in reserve', '2 still being learned', '0 well known'])
 
   // The drills that had to wait are next.
   fireEvent.click((await train()).getByRole('button', { name: 'Start another session' }))
   expect(await screen.findByText('Drill 1 of 2')).toBeInTheDocument()
   expect(screen.getByRole('heading', { name: 'You played a3 here. Find a better move.' })).toBeInTheDocument()
+})
+
+it('starts with the newest game, also for cards made before cards had a date', async () => {
+  const old = scandinavian()
+  const recent = scotch()
+  await seed([
+    { ...old, game: { ...old.game, playedAt: Date.now() - 300 * DAY } },
+    { ...recent, game: { ...recent.game, playedAt: Date.now() - DAY } },
+  ])
+  await withStore(async (store) => {
+    const cards = await store.listCards()
+    // The older game has the older cards, which used to come first.
+    await store.putCards(
+      cards.map((card) => ({ ...card, playedAt: undefined, createdAt: card.gameId === 'scandi01' ? 1 : 2 })),
+    )
+  })
+  await startSession()
+
+  expect(screen.getByRole('heading', { name: 'You played Bf5 here. Find a better move.' })).toBeInTheDocument()
+})
+
+it('adds an answer to the stored card when another tab answered it during the session', async () => {
+  await seed([scandinavian()], ['find-better-move:scandi01:20'])
+  await startSession()
+  const other = await card('find-better-move:scandi01:20')
+  await withStore((store) => store.putCards([{ ...other, reviews: 5, lapses: 3, ease: 1.9, streak: 0, intervalDays: 0 }]))
+
+  play('O-O-O')
+  await screen.findByText('Correct.')
+
+  await vi.waitFor(async () =>
+    expect(await card('find-better-move:scandi01:20')).toMatchObject({ reviews: 6, lapses: 3, ease: 1.9, streak: 1 }),
+  )
 })
 
 it('ends a session early and keeps what was answered', async () => {
@@ -526,7 +562,7 @@ it('keeps the analysis running while Train is shown, and makes the cards when it
   release()
   expect(await (await train()).findByRole('button', { name: 'Start training' })).toBeInTheDocument()
   const counts = within((await train()).getByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
-  expect(counts[1]).toHaveTextContent('3 new')
+  expect(counts[1]).toHaveTextContent('3 new in reserve')
 
   fireEvent.click(screen.getByRole('link', { name: 'Games' }))
   const analysis = within(screen.getByRole('region', { name: 'Analyse games' }))
@@ -731,5 +767,5 @@ it('counts the cards for the summary only when the last answer is saved', async 
 
   release()
   const counts = within(await (await train()).findByRole('list', { name: 'Your drills' })).getAllByRole('listitem')
-  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '4 new', '1 still being learned', '0 well known'])
+  expect(counts.map((item) => item.textContent)).toEqual(['0 to review now', '4 new in reserve', '1 still being learned', '0 well known'])
 })

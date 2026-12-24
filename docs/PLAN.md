@@ -173,10 +173,20 @@ Done:
   their cards, so a repeat reads only the keys of the stored records. A game
   whose drills cannot be built is counted and left alone, and a run that
   fails is reported on the Train screen with a button to try again.
-- A session has up to 10 drills, at most 5 of them new, picked from all due
-  cards: overdue cards first, then new ones with the three kinds taking turns.
-  Two drills on the same move of the same game never share a session, and a
-  session takes at most two drills from one game.
+- A session has up to 10 drills: reviews first, the most overdue in front,
+  then at most 5 new ones. Three places are kept for new drills even when
+  more reviews are due, two from 30 due reviews on and one from 60 on. Places
+  that one group cannot fill go to the other. Two drills on the same move of
+  the same game never share a session, and a session takes at most two drills
+  from one game.
+- New drills come from the newest games first, counted in weeks back from
+  today. Within a week the three kinds take turns, each starting at its newest
+  game, so a kind that has run out does not bring in old games while recent
+  drills still wait. Among the drills of one kind from one game, missed mates
+  and then missed free captures come first. Games without a date come last.
+- A new card records the date of its game (`playedAt`). A card made before
+  that, also one from an older backup, gets the date from its game when a
+  session is planned. The stored card is not rewritten for it.
 - Not every flagged move becomes a "find the better move" drill. A mistake
   needs a label. A blunder needs a label or a best move that takes or gives
   check. In a position that was already lost (winning chance under 0.2) only
@@ -210,14 +220,26 @@ Done:
 - A session stays open while the user looks at the Games screen. An engine
   that fails on a move is replaced for the next move, and a drill whose move
   cannot be checked can be skipped without a change to its card.
+- An answer is added to the card as it is stored at that moment, so an answer
+  given in another tab during the session is kept.
 - The Train screen says how many drills are due, new, still being learned and
-  well known, and says what to do when there is nothing to train. After a
+  well known, that the newest games come first and that the new drills need
+  not all be done. It also says what to do when there is nothing to train. After a
   session it shows how many were right, which kinds were missed and how many
   come back in 10 minutes.
 
 Known limits:
 
 - A reload ends the session. The drills that were not answered stay due.
+- One session of 10 a day cannot show 20 new drills a week and also keep up
+  with their reviews: at 80 percent right, a drill asks for about a dozen
+  answers in its first three months. A simulation of 90 days (60, 400 or 1500
+  drills at the start, 20 new ones a week) showed 55 percent of the new
+  drills within a week and at most about 80 reviews due at once. With three
+  places always kept it was all of them, but more than 200 reviews due and
+  still rising. With 10 new drills a week it is 85 percent. The rest wait
+  behind the drills of newer games and may never come up. A second session a
+  day makes room for more.
 - Building the drills of one game takes about 14 ms on average and up to
   about 50 ms on a desktop computer (18 real games, measured in Node), and a
   phone is several times slower. The page gets a turn between two games, not
