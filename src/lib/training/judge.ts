@@ -6,6 +6,7 @@ import { Chess, type Move } from 'chess.js'
 import { DEFAULT_THRESHOLDS } from '../analysis/findMistakes'
 import type { Engine, PositionEval } from '../analysis/types'
 import { forcedMateFor, winChance } from '../analysis/winChance'
+import { matesInOne } from '../classify/board'
 import { SHORT_MATE_MOVES, engineMove, legalMove } from './drills'
 import type { DrillResult, FindBetterMoveDrill, SafeOrBlunderDrill, SpotThreatDrill, Uci } from './types'
 
@@ -58,24 +59,28 @@ async function evaluateAfter(move: Move, engine: Engine, depth: number, signal?:
  * In order:
  * 1. A move that is not legal is wrong. Castling may be written as the king
  *    move (e1g1) or as king takes rook (e1h1).
- * 2. The stored best move is correct.
- * 3. A move that gives checkmate is correct.
- * 4. The move played in the game is wrong, and the message says so.
- * 5. Without an engine every other move is wrong.
- * 6. With an engine, the position after the attempt and the position after
- *    the best move are searched to `depth` (10), the attempt first. The
- *    attempt is wrong when it gives the opponent a forced mate and the best
- *    move does not. It is also wrong when the best move is the start of a
- *    short forced mate for the user (a mate in one, or a mate in
- *    `SHORT_MATE_MOVES`, 2, that starts with a check, counted from the
- *    drill's position) and the attempt keeps no forced mate at all. Next to
- *    any other mate a move is judged by the winning chance. Otherwise the attempt is correct when the
- *    user's winning chance after it is less than `margin` (0.05) below the
- *    winning chance after the best move.
+ * 2. A move that gives checkmate is correct.
+ * 3. The move played in the game is wrong, and the message says so.
+ * 4. When there is a mate in one, every other move is wrong, whatever it wins
+ *    and even when a slower mate remains. No engine is needed for that.
+ * 5. The stored best move is correct.
+ * 6. Without an engine every other move is wrong.
+ * 7. With an engine, the position after the attempt and the position after
+ *    the best move are searched to `depth` (10), the attempt first. The engine
+ *    is told to forget earlier searches before that, so that the same attempt
+ *    always gets the same verdict. The attempt is wrong when it gives the
+ *    opponent a forced mate and the best move does not. It is also wrong when the best move is the start of a
+ *    short forced mate for the user (a mate in `SHORT_MATE_MOVES`, 2, that
+ *    starts with a check, counted from the drill's position) and the attempt
+ *    keeps no forced mate at all. Next to any other mate a move is judged by
+ *    the winning chance. Otherwise the attempt is correct when the user's
+ *    winning chance after it is less than `margin` (0.05) below the winning
+ *    chance after the best move.
  *    Evaluations are from White's point of view and are turned into the
  *    user's winning chance, whichever colour the user has.
  *
- * On a wrong answer `showUci` is the best move.
+ * On a wrong answer `showUci` is the best move, which is a mating move when
+ * there is a mate in one.
  *
  * Rejects with an `AbortError` DOMException when the signal aborts, also when
  * it was already aborted and no search would have been needed, and with the
@@ -93,22 +98,27 @@ export async function judgeFindBetterMove(
   const chess = new Chess(drill.fen)
   const user = chess.turn()
   const opponent = user === 'w' ? 'b' : 'w'
-  const best = legalMove(chess, drill.bestUci)
+  const stored = legalMove(chess, drill.bestUci)
+  const mates = matesInOne(chess)
+  const best = mates.length > 0 && !stored?.san.endsWith('#') ? mates[0] : stored
+  const bestUci = best ? best.from + best.to + (best.promotion ?? '') : drill.bestUci
   const bestSan = best?.san ?? drill.bestUci
-  const wrong = (message: string): DrillResult => ({ correct: false, message, showUci: drill.bestUci })
+  const wrong = (message: string): DrillResult => ({ correct: false, message, showUci: bestUci })
 
   // Castling may arrive written as king takes rook.
   const attempt = engineMove(chess, attemptUci)
   if (!attempt) return wrong(`That is not a legal move. The best move was ${bestSan}.`)
   const attempted = attempt.from + attempt.to + (attempt.promotion ?? '')
-  if (attempted === drill.bestUci) return { correct: true, message: 'Correct.' }
+  if (attempted === drill.bestUci && best === stored) return { correct: true, message: 'Correct.' }
   if (attempt.san.endsWith('#')) return { correct: true, message: 'Correct, that is checkmate.' }
   if (attempted === drill.playedUci) {
     return wrong(`That is the move you played in the game. The best move was ${bestSan}.`)
   }
+  if (mates.length > 0) return wrong(`That misses a mate in one. The best move was ${bestSan}.`)
   const notQuite = wrong(`Not quite. The best move was ${bestSan}.`)
   if (!engine || !best) return notQuite
 
+  await engine.newGame?.({ signal })
   const afterAttempt = await evaluateAfter(attempt, engine, depth, signal)
   const afterBest = await evaluateAfter(best, engine, depth, signal)
   if (signal?.aborted) throw abortError()
@@ -120,11 +130,11 @@ export async function judgeFindBetterMove(
     return wrong(`That allows mate. The best move was ${bestSan}.`)
   }
   // After the best move the user needs one move fewer than before it. Only a
-  // short mate has to be found, as in `findBetterMoveDrills`: a mate in one,
-  // or a mate in two that starts with a check. Next to any other mate,
-  // another winning move is judged by the winning chance below.
+  // short mate has to be found, as in `findBetterMoveDrills`: a mate in two
+  // that starts with a check (a mate in one was dealt with above). Next to any
+  // other mate, another winning move is judged by the winning chance below.
   const movesLeft = Math.abs(afterBest.mate ?? Infinity)
-  const shortMate = movesLeft === 0 || (movesLeft <= SHORT_MATE_MOVES - 1 && /[+#]$/.test(best.san))
+  const shortMate = movesLeft <= SHORT_MATE_MOVES - 1 && best.san.endsWith('+')
   if (mateAfterBest === user && mateAfterAttempt !== user && shortMate) {
     return wrong(`That lets the mate slip. The best move was ${bestSan}.`)
   }

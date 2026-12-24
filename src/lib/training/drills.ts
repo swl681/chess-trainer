@@ -475,6 +475,8 @@ function safeOrBlunder(
   for (const mistake of userMistakes(context, mistakes)) {
     if (mistake.severity !== 'mistake' && mistake.severity !== 'blunder') continue
     if (!mistake.labels.includes('hung-piece') && !mistake.labels.includes('allowed-mate')) continue
+    // A mate in one missed for a slower mate: whatever was left hanging, the win was still forced.
+    if (forcedMateFor(mistake.evalAfter, other(context.side)) === context.side) continue
     const refutationUci = refutationOf(mistake, usable)
     if (!refutationUci) continue
     blunders.push({
@@ -590,7 +592,8 @@ export function spotThreatDrills(game: StoredGame, mistakes: readonly DrillMista
  *
  * Blunder cases (`isBlunder: true`): each of the user's mistakes of severity
  * `mistake` or `blunder` that is labelled `hung-piece` or `allowed-mate` and
- * has a refutation. The refutation is the opponent's reply from the position
+ * has a refutation. Left out is a move after which the user still had a forced
+ * mate: it missed a mate in one, but nothing refutes it. The refutation is the opponent's reply from the position
  * after the move, the first of these that exists:
  * 1. for `allowed-mate`, a mate in one (the first in UCI order);
  * 2. for `hung-piece`, the capture from `winningCaptures` with the largest

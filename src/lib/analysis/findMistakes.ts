@@ -1,3 +1,5 @@
+import { Chess } from 'chess.js'
+import { matesInOne } from '../classify/board'
 import type { PlayedMove } from '../position'
 import type { FlaggedMove, PositionEval, Severity } from './types'
 import { forcedMateFor, winChance } from './winChance'
@@ -52,6 +54,16 @@ function isBestMove(move: PlayedMove, best: string | undefined): boolean {
 }
 
 /**
+ * The best move to store when a mate in one was missed: the engine's choice
+ * when it mates, otherwise a mating move found on the board. Lichess names no
+ * best move when a slower mate remains, because it does not judge such a move.
+ */
+function matingMove(fen: string, best: string | undefined): string | undefined {
+  const mates = matesInOne(new Chess(fen)).map((move) => move.from + move.to + (move.promotion ?? ''))
+  return best !== undefined && mates.includes(best) ? best : (mates.sort()[0] ?? best)
+}
+
+/**
  * Finds the moves that made the mover's position clearly worse.
  *
  * `evals[i]` is the evaluation of the position before `moves[i]`, from White's
@@ -66,8 +78,10 @@ function isBestMove(move: PlayedMove, best: string | undefined): boolean {
  * inaccuracy, about 110 a mistake and about 170 a blunder.
  *
  * Mates are always flagged, whatever the drop:
- * - `missedMate`: the mover had a forced mate before the move and has none
- *   after it. A slower mate is not a missed mate.
+ * - `missedMate`: the mover had a mate in one and did not give checkmate, even
+ *   when a slower mate remains. Or the mover had a longer forced mate before
+ *   the move and has none after it: only taking longer over one of those is
+ *   not a missed mate.
  * - `allowedMate`: the opponent had no forced mate before the move and has one
  *   after it.
  *
@@ -76,7 +90,11 @@ function isBestMove(move: PlayedMove, best: string | undefined): boolean {
  * up). Then it is a mistake: the win is still there, only slower. An allowed
  * mate leaves the mover with no winning chance, so it is always a blunder.
  *
- * A move that equals the engine's best move for its position is never flagged.
+ * A move that equals the engine's best move for its position is never flagged,
+ * and neither is a move that gives checkmate.
+ *
+ * For a missed mate in one `bestMove` is always a move that mates, also when
+ * the evaluation came without a best move.
  */
 export function findMistakes(
   moves: PlayedMove[],
@@ -102,7 +120,7 @@ export function findMistakes(
 
     const evalBefore = evals[index]
     const evalAfter = evals[index + 1]
-    if (isBestMove(move, evalBefore.best)) return
+    if (move.san.endsWith('#') || isBestMove(move, evalBefore.best)) return
 
     const opponent = mover === 'w' ? 'b' : 'w'
     const chanceBefore = winChance(evalBefore, mover, mover)
@@ -111,7 +129,8 @@ export function findMistakes(
 
     const mateBefore = forcedMateFor(evalBefore, mover)
     const mateAfter = forcedMateFor(evalAfter, opponent)
-    const missedMate = mateBefore === mover && mateAfter !== mover
+    const missedMateInOne = mateBefore === mover && Math.abs(evalBefore.mate ?? 0) === 1
+    const missedMate = missedMateInOne || (mateBefore === mover && mateAfter !== mover)
     const allowedMate = mateBefore !== opponent && mateAfter === opponent
 
     let severity: Severity | undefined
@@ -139,7 +158,8 @@ export function findMistakes(
       missedMate,
       allowedMate,
     }
-    if (evalBefore.best !== undefined) result.bestMove = evalBefore.best
+    const best = missedMateInOne ? matingMove(move.fenBefore, evalBefore.best) : evalBefore.best
+    if (best !== undefined) result.bestMove = best
     flagged.push(result)
   })
   return flagged

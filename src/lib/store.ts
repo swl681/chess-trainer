@@ -8,7 +8,7 @@ import type { ReviewCard } from './training/types'
  * The stored analysis of one game. A game that could not be analysed (its
  * moves cannot be replayed, or the engine failed on it twice) is stored with
  * `error` set and no evaluations, so that it counts as dealt with and is not
- * tried again.
+ * tried again until `ANALYSIS_RULES` changes.
  */
 export interface StoredAnalysis extends GameAnalysis {
   /** Why the game could not be analysed. Absent for a normal analysis. */
@@ -54,6 +54,11 @@ export interface StoredKeys {
   failed: string[]
   mistakes: string[]
   cards: string[]
+  /**
+   * When the analysis of a game was made, in milliseconds since the epoch,
+   * by game id. Holds only the games analysed with the current rules.
+   */
+  analysedAt: Map<string, number>
 }
 
 /** See `GameStore.readStatsRecords`. */
@@ -367,20 +372,28 @@ export class GameStore {
   }
 
   /**
-   * Stored games that have no analysis made with the current rules, newest
-   * first: those never analysed and those due to be analysed again.
+   * Stored games that have no analysis made with the current rules: first
+   * those never analysed, then those due to be analysed again, each newest
+   * first.
    */
   async listUnanalysedGames(limit?: number): Promise<StoredGame[]> {
     const tx = this.db.transaction(['games', 'analyses'])
-    const analysed = new Set(await tx.objectStore('analyses').index('rules').getAllKeys(currentRules()))
+    const analyses = tx.objectStore('analyses')
+    const [current, any] = await Promise.all([analyses.index('rules').getAllKeys(currentRules()), analyses.getAllKeys()])
+    const upToDate = new Set(current)
+    const analysed = new Set(any)
     const games = tx.objectStore('games')
     // Only keys are walked, so analysed games are never read from disk.
-    const ids: string[] = []
+    const fresh: string[] = []
+    const outdated: string[] = []
     let cursor = await games.index('playedAt').openKeyCursor(null, 'prev')
-    while (cursor && (limit === undefined || ids.length < limit)) {
-      if (!analysed.has(cursor.primaryKey)) ids.push(cursor.primaryKey)
+    while (cursor && (limit === undefined || fresh.length < limit)) {
+      const id = cursor.primaryKey
+      if (!analysed.has(id)) fresh.push(id)
+      else if (!upToDate.has(id)) outdated.push(id)
       cursor = await cursor.continue()
     }
+    const ids = [...fresh, ...outdated].slice(0, limit)
     const found = await Promise.all(ids.map((id) => games.get(id)))
     return found.filter((game) => game !== undefined)
   }
@@ -558,7 +571,8 @@ export class GameStore {
    * records themselves, so that this stays cheap with thousands of games:
    * the ids of the stored games, of the games with an analysis, of those
    * whose analysis failed, of the mistakes (`${gameId}:${ply}`) and of the
-   * review cards (`${kind}:${gameId}:${ply}`). All from one moment in time.
+   * review cards (`${kind}:${gameId}:${ply}`), and when each up-to-date
+   * analysis was made. All from one moment in time.
    */
   async listKeys(): Promise<StoredKeys> {
     const tx = this.db.transaction(['games', 'analyses', 'mistakes', 'cards'])
@@ -569,8 +583,14 @@ export class GameStore {
       tx.objectStore('mistakes').getAllKeys(),
       tx.objectStore('cards').getAllKeys(),
     ])
+    const analysedAt = new Map<string, number>()
+    let cursor = await tx.objectStore('analyses').index('rules').openKeyCursor(currentRules())
+    while (cursor) {
+      analysedAt.set(cursor.primaryKey, cursor.key[1])
+      cursor = await cursor.continue()
+    }
     await tx.done
-    return { games, analysed, failed, mistakes, cards }
+    return { games, analysed, failed, mistakes, cards, analysedAt }
   }
 
   /**

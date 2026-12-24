@@ -4,7 +4,7 @@ import { createYielder } from '../yieldToPage'
 import { mistakeDetailsForMoves, type Classifier } from './mistakeDetails'
 import type { Engine } from './types'
 
-/** How many un-analysed games are read from storage at a time. */
+/** How many waiting games are read from storage at a time. */
 const BATCH_SIZE = 20
 
 /** Standard starting position, used to check that a new engine works at all. */
@@ -43,7 +43,7 @@ export interface QueueProgress {
   done: number
   /** Games this run has to deal with: `done` plus the games still waiting. */
   total: number
-  /** Games of this run that could not be analysed and were stored with an error. */
+  /** Games of this run that could not be analysed. */
   skipped: number
   /** The game being analysed. Absent between games and at the end. */
   current?: {
@@ -77,15 +77,18 @@ export interface QueueOptions {
 export interface QueueResult {
   /** Games dealt with in this run, including the skipped ones. */
   done: number
-  /** Games that could not be analysed and were stored with an error. */
+  /** Games that could not be analysed. */
   skipped: number
   /** Whether the run ended because the signal aborted, with games still waiting. */
   stopped: boolean
 }
 
 /**
- * Analyses every stored game that has no analysis yet, newest first, one at a
- * time, and saves each game's analysis and mistakes as soon as it is done.
+ * Analyses every stored game that has no analysis made with the current rules
+ * (`ANALYSIS_RULES`), one at a time, and saves each game's analysis and
+ * mistakes as soon as it is done. Games never analysed come first, then those
+ * due to be checked again, each newest first. A game that failed under
+ * earlier rules is among the latter, so it gets another try.
  * Each mistake is stored with its labels, game phase and clock (see
  * `mistakeDetails`).
  *
@@ -102,7 +105,8 @@ export interface QueueResult {
  * more. After a second failure the new engine is checked on the starting
  * position. If that works, the game is the problem: it is stored as analysed
  * with an `error` (see `StoredAnalysis`) and skipped, so it cannot block the
- * games after it, now or on later runs. If the check fails too, or the engine
+ * games after it, now or on later runs. A game that already had a good analysis
+ * made with earlier rules keeps that one instead. If the check fails too, or the engine
  * cannot be started twice in a row, the engine is the problem: the run
  * rejects with an `EngineFailedError` and no game is marked.
  *
@@ -140,12 +144,13 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
 
   try {
     while (!signal?.aborted) {
-      const [games, stored, analysed] = await Promise.all([
+      const [games, stored, analysed, outdated] = await Promise.all([
         store.listUnanalysedGames(BATCH_SIZE),
         store.countGames(),
         store.countAnalysedGames(),
+        store.countOutdatedAnalyses(),
       ])
-      total = done + Math.max(games.length, stored - analysed)
+      total = done + Math.max(games.length, stored - analysed + outdated)
       if (games.length === 0) break
 
       for (const game of games) {
@@ -199,11 +204,18 @@ export async function runAnalysisQueue(options: QueueOptions): Promise<QueueResu
           if (mistakes === null) break
           await store.saveAnalysis(result.analysis, game.playedAt, mistakes)
         } else {
-          await store.saveAnalysis(
-            { gameId: game.id, source: 'engine', evals: [], analysedAt: Date.now(), error: failure },
-            game.playedAt,
-            [],
-          )
+          // A game that was only due to be checked again keeps what is known
+          // about it, and its review cards. Saving that again marks it as done.
+          const earlier = await store.getAnalysis(game.id)
+          if (earlier && earlier.error === undefined) {
+            await store.saveAnalysis(earlier, game.playedAt, await store.listGameMistakes(game.id))
+          } else {
+            await store.saveAnalysis(
+              { gameId: game.id, source: 'engine', evals: [], analysedAt: Date.now(), error: failure },
+              game.playedAt,
+              [],
+            )
+          }
           skipped++
         }
         done++

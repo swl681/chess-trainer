@@ -16,13 +16,14 @@ import type { Drill, ReviewCard } from './types'
  * through again: cards of drills that no longer exist are deleted, and the
  * cards of the drills that still exist keep their progress.
  */
-export const SYNC_VERSION = '4'
+export const SYNC_VERSION = '5'
 
 /**
  * The setting that records which games were gone through, as JSON:
  * `{ stamp, games }`. `stamp` names the versions of the rules. `games` maps
- * a game id to `{ m, c }`: the plies of its flagged moves and the ids of its
- * cards, both as they were when the game was gone through.
+ * a game id to `{ m, c, a }`: the plies of its flagged moves, the ids of its
+ * cards and the time of its analysis, all as they were when the game was gone
+ * through.
  */
 export const SYNC_SETTING = 'cardSync'
 
@@ -65,6 +66,8 @@ interface GameRecord {
   m: string
   /** The ids of its cards, in order. */
   c: string[]
+  /** When its analysis was made. Absent for an analysis made with earlier rules. */
+  a?: number
 }
 
 interface Progress {
@@ -94,11 +97,11 @@ const slots = new WeakMap<GameStore, Slot>()
  * The work is cheap to repeat and can be stopped at any time. Each game is
  * finished on its own, and the games gone through are recorded in the
  * setting `SYNC_SETTING`. A later run reads only the keys of the stored
- * records (`GameStore.listKeys`) and skips a game whose flagged moves and
- * whose cards are the ones recorded. So a card that appeared or went missing
- * since then sends its game through again, and so does an analysis that
- * flags other moves. An analysis that flags the same moves with other
- * evaluations does not. Every game is gone through again when `SYNC_VERSION`
+ * records (`GameStore.listKeys`) and skips a game whose analysis, flagged
+ * moves and cards are the ones recorded. So a card that appeared or went
+ * missing since then sends its game through again, and so does every new
+ * analysis, also one that flags the same moves: with another best move or
+ * other labels the game can give other drills. Every game is gone through again when `SYNC_VERSION`
  * or the version of the mistake labels changes.
  *
  * A game on which `buildDrills` throws is counted in `failed` and left as it
@@ -210,7 +213,8 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
       .join(',')
     const existing = [...(cardIds.get(gameId) ?? [])].sort()
     const known = before[gameId]
-    if (known && known.m === plies && sameIds(known.c, existing)) {
+    const analysedAt = keys.analysedAt.get(gameId)
+    if (known && known.a === analysedAt && known.m === plies && sameIds(known.c, existing)) {
       trainable.add(gameId)
       result.trainable++
       done[gameId] = known
@@ -251,7 +255,7 @@ async function run(store: GameStore, options: SyncOptions): Promise<SyncResult> 
     if (fresh.length > 0) await store.putCards(fresh)
     result.created += fresh.length
 
-    done[gameId] = { m: plies, c: [...wanted].sort() }
+    done[gameId] = { m: plies, c: [...wanted].sort(), a: analysedAt }
     if (++built % SAVE_EVERY === 0) await saveProgress(store, { stamp, games: { ...before, ...done } })
     await pause()
   }

@@ -233,7 +233,7 @@ describe('judgeFindBetterMove', () => {
   })
 
   it('rejects a move that stalemates when the best move wins, without searching the stalemate', async () => {
-    // Qg6 leaves the black king without a move. Qe5+ keeps the win.
+    // Qg6 leaves the black king without a move. Qd4+ keeps the win.
     const drill: FindBetterMoveDrill = {
       kind: 'find-better-move',
       id: 'find-better-move:endgame1:78',
@@ -241,23 +241,23 @@ describe('judgeFindBetterMove', () => {
       ply: 78,
       orientation: 'white',
       labels: [],
-      fen: '7k/5K2/8/6Q1/8/8/8/8 w - - 0 40',
-      playedUci: 'g5a5',
-      playedSan: 'Qa5',
-      bestUci: 'g5e5',
+      fen: '7k/8/4K3/8/6Q1/8/8/8 w - - 0 40',
+      playedUci: 'g4a4',
+      playedSan: 'Qa4',
+      bestUci: 'g4d4',
     }
     expect(validateDrill(drill)).toBeNull()
-    expect(new Chess(after(drill.fen, 'g5g6')).isStalemate()).toBe(true)
-    const engine = scripted(drill.fen, { g5e5: { cp: 900 } })
-    expect(await judgeFindBetterMove(drill, 'g5g6', engine)).toEqual({
+    expect(new Chess(after(drill.fen, 'g4g6')).isStalemate()).toBe(true)
+    const engine = scripted(drill.fen, { g4d4: { cp: 900 } })
+    expect(await judgeFindBetterMove(drill, 'g4g6', engine)).toEqual({
       correct: false,
-      message: 'Not quite. The best move was Qe5+.',
-      showUci: 'g5e5',
+      message: 'Not quite. The best move was Qd4+.',
+      showUci: 'g4d4',
     })
-    expect(engine.calls).toEqual([{ fen: after(drill.fen, 'g5e5'), depth: 10 }])
+    expect(engine.calls).toEqual([{ fen: after(drill.fen, 'g4d4'), depth: 10 }])
     // And it is as good as the best move when that only draws.
-    const drawn = scripted(drill.fen, { g5e5: { cp: 0 } })
-    expect((await judgeFindBetterMove(drill, 'g5g6', drawn)).correct).toBe(true)
+    const drawn = scripted(drill.fen, { g4d4: { cp: 0 } })
+    expect((await judgeFindBetterMove(drill, 'g4g6', drawn)).correct).toBe(true)
   })
 
   it('always accepts checkmate', async () => {
@@ -345,20 +345,34 @@ describe('judgeFindBetterMove', () => {
     expect((await judge(-55)).correct).toBe(false)
   })
 
-  it('does not search a position where the game is over', async () => {
-    // The best move mates, so only the attempt is searched.
+  it('accepts nothing but mate when there is a mate in one, even when a slower mate remains', async () => {
     const mating: FindBetterMoveDrill = { ...withMate, bestUci: 'h5f7' }
     expect(validateDrill(mating)).toBeNull()
-    const engine = scripted(mating.fen, { c4f7: { cp: 300 } })
-    expect(await judgeFindBetterMove(mating, 'c4f7', engine)).toEqual({
+    const wrong = {
       correct: false,
-      message: 'That lets the mate slip. The best move was Qxf7#.',
+      message: 'That misses a mate in one. The best move was Qxf7#.',
+      showUci: 'h5f7',
+    }
+    // The board decides, so the engine is not asked and what it would say does not matter.
+    const engine = scripted(mating.fen, { c4f7: { mate: 4 } })
+    expect(await judgeFindBetterMove(mating, 'c4f7', engine)).toEqual(wrong)
+    expect(engine.calls).toEqual([])
+    expect(await judgeFindBetterMove(mating, 'c4f7')).toEqual(wrong)
+    // Also when the stored best move is not the mate.
+    expect(await judgeFindBetterMove(withMate, 'c4f7', engine)).toEqual(wrong)
+    expect(await judgeFindBetterMove(withMate, 'g1f3')).toMatchObject({
+      message: 'That is the move you played in the game. The best move was Qxf7#.',
       showUci: 'h5f7',
     })
-    expect(engine.calls).toHaveLength(1)
-    // A forced mate found by the engine is as good as the mate on the board.
-    const forced = scripted(mating.fen, { c4f7: { mate: 4 } })
-    expect((await judgeFindBetterMove(mating, 'c4f7', forced)).correct).toBe(true)
+  })
+
+  it('makes the engine forget earlier drills before it searches, and only then', async () => {
+    const engine = scripted(white.fen, { d2e3: { cp: 20 }, e1c1: { cp: 20 } })
+    await judgeFindBetterMove(white, 'e1c1', engine)
+    expect(engine.newGames).toEqual([])
+    await judgeFindBetterMove(white, 'd2e3', engine)
+    await judgeFindBetterMove(white, 'd2e3', engine)
+    expect(engine.newGames).toEqual([0, 2])
   })
 
   it('rejects with an AbortError when the signal is already aborted', async () => {
