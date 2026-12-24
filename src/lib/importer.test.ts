@@ -506,14 +506,18 @@ describe('importFromLichess over time', () => {
     account.push(lichessGame({ id: 'before01', createdAt: now - DAY }))
     await run()
     // Two games begin during the next import, and only the later one ends before it is over.
-    const slow = lichessGame({ id: 'slowgame', createdAt: Date.now() + 5, status: 'started' })
+    const slow = lichessGame({ id: 'slowgame', status: 'started' })
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 5))
     const server = lichessServer(account)
     await run('latest', undefined, {
       fetchImpl: async (input, init) => {
         const answer = await server(input, init)
         if (String(input).includes('ongoing')) {
-          await new Promise((resolve) => setTimeout(resolve, 30))
-          account.push(slow, lichessGame({ id: 'fast0001', createdAt: slow.createdAt + 5 }))
+          await pause()
+          slow.createdAt = Date.now()
+          await pause()
+          account.push(slow, lichessGame({ id: 'fast0001', createdAt: Date.now() }))
+          await pause()
         }
         return answer
       },

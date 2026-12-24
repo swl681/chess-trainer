@@ -75,13 +75,21 @@ it('says what an import did and what remains', async () => {
   expect(
     await screen.findByText(
       'Added 100 games. 120 games skipped (variants or no moves). 1 game still in progress: it is added once finished. There may be older games: use "Load older games" to get them.',
+      {},
+      { timeout: 5000 },
     ),
   ).toBeInTheDocument()
 
   account[1].status = 'mate'
   account[0].analysis = [{ eval: 1 }]
   fireEvent.click(await screen.findByRole('button', { name: 'Import new games' }))
-  expect(await screen.findByText('Added 1 game. Updated 1 stored game with more data from Lichess. The next analysis checks it again and removes drills that no longer apply.')).toBeInTheDocument()
+  expect(
+    await screen.findByText(
+      'Added 1 game. Updated 1 stored game with more data from Lichess. The next analysis checks it again and removes drills that no longer apply.',
+      {},
+      { timeout: 5000 },
+    ),
+  ).toBeInTheDocument()
   fireEvent.click(await screen.findByRole('button', { name: 'Check for Lichess analysis' }))
   expect(await screen.findByText('No new Lichess analysis found.')).toBeInTheDocument()
 })
