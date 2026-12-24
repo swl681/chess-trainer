@@ -26,6 +26,12 @@ import type { Uci } from './types'
 /** From this many centipawns behind on, the user stands worse, and not only less well than before. */
 const WORSE = 100
 
+/**
+ * Above this many centipawns the user is still ahead, and the move does not
+ * lose, even when a capture wins a piece.
+ */
+const AHEAD = 50
+
 /** How far the evaluation may lie under and over the material that a capture wins, in centipawns. */
 interface Margin {
   below: number
@@ -53,7 +59,8 @@ const UNSURE: Margin = { below: 100, above: 400 }
  *
  * In 2 and 3 the move must really lose. After the engine's reply the user
  * stands worse (`WORSE`), or has lost the material at the end of the engine's
- * line. A move that only gives away an advantage has no refutation.
+ * line. Another capture is named only when the user is not ahead (`AHEAD`). A
+ * move that only gives away an advantage has no refutation.
  *
  * Without a line from the engine a capture must be shown on the board to win
  * the piece for good, and the evaluation must not speak against it.
@@ -96,7 +103,8 @@ export function* findRefutation(mistake: LabelledMistake, stored: PositionEval |
   const drop = cpFor(best, move.color, move.color) - cpFor(value, move.color, evidence.toMove)
   const worse = cpFor(value, move.color, evidence.toMove) <= -WORSE && drop >= MIN_DROP
   const [first] = captures
-  if (first && first.lan !== engine.lan) {
+  const ahead = cpFor(value, move.color, evidence.toMove) > AHEAD
+  if (first && first.lan !== engine.lan && !ahead) {
     // Taking the same piece with another one, or something else that is worth as much.
     const same = first.to === engine.to && first.captured === engine.captured
     if (yield* asGood(before, move, first, evidence, same ? SAME : SURE)) return uciOf(first)

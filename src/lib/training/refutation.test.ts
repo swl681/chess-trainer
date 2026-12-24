@@ -124,6 +124,15 @@ describe('with the line of the engine', () => {
     { fen: '2r3k1/5ppp/8/8/2B5/8/PP1N1PPP/4B1K1 w - - 0 1', move: 'Nf3', before: -140, after: -150, line: 'Rxc4 b3 h6 bxc4' },
     undefined,
   )
+  // The queen falls, but the user was so far ahead that the move does not lose.
+  const stillAhead = { fen: 'r5rk/pp5p/2p1BP2/3R2Q1/4n3/2P3P1/PPb1P2P/2K3R1 w - - 0 1', move: 'Rdd1', before: 900, line: 'Nxg5 Bb3' }
+  both('names no other capture when the user is still ahead', { ...stillAhead, after: 90 }, undefined)
+  // One colour only: of two pieces that can take the queen, the order of the
+  // moves decides, and on the mirrored board that is the engine's own choice.
+  it('names it when the user is about level', () => {
+    expect(refutation({ ...stillAhead, after: 50 }, 'white')).toBe('g8g5')
+  })
+
   it('may take the same piece with another one than the engine', () => {
     // Both the rook and the bishop on a6 can take. The rook is the first that is looked at.
     const fen = '2r3k1/5ppp/b3p3/8/2B5/8/3N1PPP/6K1 w - - 0 1'
