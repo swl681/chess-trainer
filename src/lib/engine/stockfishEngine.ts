@@ -1,6 +1,7 @@
 import engineScriptUrl from 'stockfish/bin/stockfish-19-lite-single.js?url'
 import engineWasmUrl from 'stockfish/bin/stockfish-19-lite-single.wasm?url'
 import type { Engine, EvaluateOptions, PositionEval } from '../analysis/types'
+import { downloadFile, downloadWasm, EngineDownloadError } from './download'
 import { assertSearchablePosition } from './fen'
 import { evaluateCommands, SearchCollector, sideToMove } from './uci'
 
@@ -18,8 +19,10 @@ export interface EnginePort {
 export interface StockfishEngineOptions {
   /** The worker to talk to. A new Stockfish worker is started when absent. */
   port?: EnginePort
-  /** How long to wait for the engine to load and answer. Default 60 seconds. */
+  /** How long to wait for the engine to answer, once its files are here. Default 60 seconds. */
   startTimeoutMs?: number
+  /** Gives up the start. The promise then rejects with an `AbortError`. */
+  signal?: AbortSignal
 }
 
 const DEFAULT_START_TIMEOUT_MS = 60_000
@@ -28,17 +31,28 @@ function abortError(): DOMException {
   return new DOMException('Aborted', 'AbortError')
 }
 
+/** The WebAssembly file, kept once it is here, so that a later engine starts without the connection. */
+let wasmFile: Blob | undefined
+
 /**
- * Starts the single-threaded Stockfish build in a Web Worker. Both URLs are
- * resolved against the page, so the app also works from a subfolder. The
- * engine script reads the location of its WebAssembly file from the URL hash,
- * which is needed because the build gives the two files unrelated names.
+ * Starts the single-threaded Stockfish build in a Web Worker. Its files are
+ * downloaded first (see `downloadFile`), so that a failed download is known
+ * at once. The URLs are resolved against the page, so the app also works from
+ * a subfolder. The engine script reads the location of its WebAssembly file
+ * from the URL hash, and here that is the copy just downloaded: the worker
+ * needs the network for its small script only, which is in the cache by then.
  */
-export function createStockfishWorker(): Worker {
+async function startStockfishWorker(signal?: AbortSignal): Promise<{ worker: Worker; release: () => void }> {
   const base = document.baseURI
   const script = new URL(engineScriptUrl, base)
-  script.hash = encodeURIComponent(new URL(engineWasmUrl, base).href)
-  return new Worker(script)
+  const [wasm] = await Promise.all([
+    wasmFile ?? downloadWasm(new URL(engineWasmUrl, base).href, { signal }),
+    downloadFile(script.href, { signal }),
+  ])
+  wasmFile = wasm
+  const copy = URL.createObjectURL(wasm)
+  script.hash = encodeURIComponent(copy)
+  return { worker: new Worker(script), release: () => URL.revokeObjectURL(copy) }
 }
 
 /** Something the engine is asked to do, and the line that ends it. */
@@ -74,6 +88,8 @@ export class StockfishEngine implements Engine {
   private handshakeLine: ((line: string) => void) | undefined
   private handshakeFail: ((reason: Error) => void) | undefined
   private ready = false
+  /** Whether the worker has said anything yet. */
+  private heard = false
   private started: Promise<void> | undefined
   private failure: Error | undefined
 
@@ -81,7 +97,13 @@ export class StockfishEngine implements Engine {
     this.port = port
     port.addEventListener('message', (event) => this.onMessage(event.data))
     port.addEventListener('error', (event) => {
-      this.fail(new Error(`Engine worker failed: ${event.message ?? 'unknown error'}`))
+      // A worker whose script cannot be loaded ends with an error without a message.
+      const notLoaded = !this.heard && !event.message
+      this.fail(
+        notLoaded
+          ? new EngineDownloadError('its script could not be loaded')
+          : new Error(`Engine worker failed: ${event.message ?? 'unknown error'}`),
+      )
     })
   }
 
@@ -219,6 +241,7 @@ export class StockfishEngine implements Engine {
   }
 
   private onMessage(data: unknown): void {
+    this.heard = true
     if (typeof data !== 'string' || this.failure) return
     for (const raw of data.split('\n')) {
       const line = raw.trim()
@@ -256,7 +279,8 @@ export class StockfishEngine implements Engine {
 
 /**
  * Starts Stockfish in a Web Worker and resolves once it is ready to evaluate
- * positions. Calls to `evaluate` and `newGame` run one at a time, in the order
+ * positions. Rejects with an `EngineDownloadError` when its files cannot be
+ * downloaded. Calls to `evaluate` and `newGame` run one at a time, in the order
  * made.
  *
  * An invalid or illegal FEN rejects that call only. If the worker itself
@@ -264,7 +288,22 @@ export class StockfishEngine implements Engine {
  * dispose it and create a new one.
  */
 export async function createStockfishEngine(options: StockfishEngineOptions = {}): Promise<Engine> {
-  const engine = new StockfishEngine(options.port ?? createStockfishWorker())
-  await engine.start(options.startTimeoutMs)
-  return engine
+  const { signal } = options
+  const started = options.port ? null : await startStockfishWorker(signal)
+  const engine = new StockfishEngine(options.port ?? (started?.worker as Worker))
+  const stop = () => engine.dispose()
+  if (signal?.aborted) stop()
+  signal?.addEventListener('abort', stop)
+  try {
+    await engine.start(options.startTimeoutMs)
+    return engine
+  } catch (error) {
+    if (signal?.aborted) throw abortError()
+    // Whatever is wrong, the next try begins with a new copy.
+    wasmFile = undefined
+    throw error
+  } finally {
+    signal?.removeEventListener('abort', stop)
+    started?.release()
+  }
 }

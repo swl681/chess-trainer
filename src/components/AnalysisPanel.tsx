@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { EngineFailedError, runAnalysisQueue, type QueueProgress, type QueueResult } from '../lib/analysis/analysisQueue'
 import type { Classifier } from '../lib/analysis/mistakeDetails'
-import type { Engine } from '../lib/analysis/types'
+import type { EngineFactory } from '../lib/analysis/types'
+import { EngineDownloadError } from '../lib/engine/download'
 import type { GameStore } from '../lib/store'
 
 /** While analysis runs, the rest of the screen is refreshed at most this often. */
@@ -20,6 +21,9 @@ function games(count: number): string {
 function errorMessage(error: unknown): string {
   const saved = 'The games analysed so far are saved.'
   if (error instanceof EngineFailedError) {
+    if (error.cause instanceof EngineDownloadError) {
+      return `The chess engine could not be downloaded, so the analysis was paused. Check your internet connection. ${saved} Start again to continue.`
+    }
     const what = error.phase === 'start' ? 'could not be started' : 'is not working'
     return `The chess engine ${what}, so the analysis was paused. ${saved} Start again to continue.`
   }
@@ -56,7 +60,7 @@ interface Props {
   /** Analysed games that are due to be analysed again, for example because the analysis was improved since. */
   outdated: number
   /** Starts the engine. */
-  createEngine: () => Promise<Engine>
+  createEngine: EngineFactory
   /** Labels each flagged move, when a classifier is available. */
   classify?: Classifier
   /** Called when stored analyses may have changed. */
@@ -81,6 +85,8 @@ export function AnalysisPanel({
   onRunning,
 }: Props) {
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  /** The engine is being downloaded and started, and nothing else can go on meanwhile. */
+  const [loadingEngine, setLoadingEngine] = useState(false)
   const abort = useRef<AbortController | null>(null)
   const running = status.kind === 'running'
   const waiting = Math.max(0, total - analysed) + outdated
@@ -98,7 +104,14 @@ export function AnalysisPanel({
     try {
       const result = await runAnalysisQueue({
         store,
-        createEngine,
+        createEngine: async (options) => {
+          setLoadingEngine(true)
+          try {
+            return await createEngine(options)
+          } finally {
+            setLoadingEngine(false)
+          }
+        },
         classify,
         signal: controller.signal,
         onProgress: (progress) => {
@@ -163,7 +176,7 @@ export function AnalysisPanel({
         </>
       )}
       <div role="status" aria-live="polite">
-        {running && <p>Analysing your games…</p>}
+        {running && <p>{loadingEngine ? 'Loading the chess engine...' : 'Analysing your games…'}</p>}
         {status.kind === 'done' && (
           <p>
             {status.result.stopped ? 'Analysis stopped. ' : 'Analysis finished. '}

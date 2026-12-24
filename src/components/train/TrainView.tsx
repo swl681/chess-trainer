@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Engine } from '../../lib/analysis/types'
+import type { Engine, EngineFactory } from '../../lib/analysis/types'
 import type { GameStore } from '../../lib/store'
 import type { SyncResult } from '../../lib/training/cardSync'
 import { RETRY_MINUTES, isDue, review, summarise, type CardSummary } from '../../lib/training/scheduler'
@@ -35,7 +35,7 @@ interface Props {
   /** False while another screen is shown and this one is only kept in place. */
   active: boolean
   /** Starts the engine that judges moves. Called only when a move needs it. */
-  createEngine: () => Promise<Engine>
+  createEngine: EngineFactory
   /** All stored games. */
   total: number
   /** Stored games that have an analysis. */
@@ -107,12 +107,18 @@ export function TrainView({
 
   // One engine for the session, started by the first move that needs it.
   const engine = useRef<Promise<Engine> | null>(null)
+  const [engineLoading, setEngineLoading] = useState(false)
   const getEngine = useCallback(() => {
     if (!engine.current) {
       const starting = createEngine()
       engine.current = starting
-      // A failed start is forgotten, so the next move tries again.
-      starting.catch(() => {
+      setEngineLoading(true)
+      const ended = () => {
+        if (engine.current === starting) setEngineLoading(false)
+      }
+      starting.then(ended, () => {
+        ended()
+        // A failed start is forgotten, so the next move tries again.
         if (engine.current === starting) engine.current = null
       })
     }
@@ -121,6 +127,7 @@ export function TrainView({
   const disposeEngine = useCallback(() => {
     const started = engine.current
     engine.current = null
+    setEngineLoading(false)
     started?.then(
       (instance) => instance.dispose(),
       () => {},
@@ -226,6 +233,7 @@ export function TrainView({
           number={phase.index + 1}
           total={phase.items.length}
           getEngine={getEngine}
+          engineLoading={engineLoading}
           onEngineFailed={disposeEngine}
           guardMs={answerGuardMs}
           onAnswer={(correct) => answered(item, correct)}

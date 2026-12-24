@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import RealApp from './App'
 import { DETAILS_SETTING, DETAILS_VERSION } from './lib/analysis/backfill'
 import { fakeEngine, scholarsMateScript } from './lib/__fixtures__/engine'
+import { EngineDownloadError } from './lib/engine/download'
 import { GameStore } from './lib/store'
 import { syncCards } from './lib/training/cardSync'
 import { type DrillFixture, scandinavian, scotch } from './lib/training/drillFixtures'
@@ -594,6 +595,21 @@ it('starts a new engine after the engine broke down on a move', async () => {
   expect(createEngine).toHaveBeenCalledTimes(2)
   expect(working.disposed).toBe(false)
   expect((await card('find-better-move:scandi01:20')).reviews).toBe(2)
+})
+
+it('says that the engine is loading for a move, and names the connection when it cannot be downloaded', async () => {
+  await seed([scandinavian()], ['find-better-move:scandi01:20'])
+  let fail!: (reason: Error) => void
+  const createEngine = () => new Promise<never>((_resolve, reject) => (fail = reject))
+  await startSession(<TestApp createEngine={createEngine} />)
+
+  play('O-O')
+  expect(await screen.findByText('Loading the chess engine...')).toBeInTheDocument()
+  fail(new EngineDownloadError('no connection'))
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    /^The chess engine could not be downloaded, so that move does not count\. Check your internet connection\./,
+  )
+  expect(screen.queryByText('Loading the chess engine...')).not.toBeInTheDocument()
 })
 
 it('lets the user skip a drill whose move the engine can never check', async () => {

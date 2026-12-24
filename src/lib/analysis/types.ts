@@ -45,6 +45,9 @@ export interface Engine {
   dispose(): void
 }
 
+/** Starts an engine. Gives up and rejects when the signal aborts. */
+export type EngineFactory = (options?: { signal?: AbortSignal }) => Promise<Engine>
+
 /** The stored analysis of one game. */
 export interface GameAnalysis {
   gameId: string

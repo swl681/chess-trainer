@@ -81,6 +81,11 @@ Done:
   `analyses` and `mistakes`) and shown under "Your mistakes": counts by
   severity and the latest 50. Only your own moves are flagged when the app
   knows which side you played, otherwise both sides' moves.
+- The page downloads the engine files itself and hands the WebAssembly file to
+  the worker (`src/lib/engine/download.ts`), because a worker that cannot load
+  it says nothing. A failed download is reported at once and names the
+  connection. A slow one is only given up when nothing arrives for 30
+  seconds. While it loads the screen says "Loading the chess engine...".
 - The engine is downloaded only when a game needs it. If it fails it is
   restarted once for that game. The run stops with a message only when the
   engine cannot be started or a fresh engine does not work either.

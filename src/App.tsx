@@ -9,7 +9,7 @@ import { TrainView, type SyncState } from './components/train/TrainView'
 import { ViewTabs } from './components/ViewTabs'
 import { backfillMistakeDetails, mistakeDetailsPending } from './lib/analysis/backfill'
 import type { Classifier } from './lib/analysis/mistakeDetails'
-import type { Engine } from './lib/analysis/types'
+import type { EngineFactory } from './lib/analysis/types'
 import { classifyMistake } from './lib/classify'
 import { createStockfishEngine } from './lib/engine/stockfishEngine'
 import type { Backup } from './lib/backup'
@@ -71,11 +71,11 @@ const VIEW_HEADING: Record<View, string> = {
   progress: 'progress-heading',
 }
 
-const startStockfish = () => createStockfishEngine()
+const startStockfish: EngineFactory = (options) => createStockfishEngine(options)
 
 interface Props {
   /** Starts the engine used for analysis. Stockfish in a Web Worker by default. */
-  createEngine?: () => Promise<Engine>
+  createEngine?: EngineFactory
   /** Labels each flagged move. The app's own classifier by default. */
   classify?: Classifier
   /** How long a new drill ignores answers, in milliseconds. Default 400. Tests set 0. */
