@@ -8,6 +8,14 @@
   --muted: light-dark(#5b6370, #a3abb8);
   --error: light-dark(#b3261e, #ff8a80);
   --warning: light-dark(#8a5300, #f2b25c);
+  /* The height of the screen that is free now. A phone browser changes it as its bars come and go. */
+  --screen: 100vh;
+}
+
+@supports (height: 100dvh) {
+  :root {
+    --screen: 100dvh;
+  }
 }
 
 body {
@@ -54,11 +62,33 @@ label {
 input[type='text'],
 select,
 button {
+  box-sizing: border-box;
+  max-width: 100%;
   font: inherit;
+  /* An iPhone zooms the page in when a field with smaller text gets the focus. */
+  font-size: max(1rem, 16px);
   min-height: 2.75rem;
   padding: 0 0.75rem;
   border: 1px solid var(--border);
   border-radius: 0.375rem;
+}
+
+input,
+select {
+  min-width: 0;
+}
+
+input[type='file'],
+input[type='file']::file-selector-button {
+  min-height: 2.75rem;
+  font: inherit;
+  font-size: max(1rem, 16px);
+}
+
+/* A field is as wide as its text, but never wider than the screen. */
+.import-form label {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .actions {
@@ -206,6 +236,7 @@ progress {
 
 .views {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.25rem;
 }
 
@@ -231,6 +262,9 @@ progress {
 
 .train {
   margin-top: 0.75rem;
+  /* When a phone is turned, the board has its old size for a moment. A browser
+     that saw it stick out would keep the whole page zoomed out. */
+  overflow-x: clip;
 }
 
 .train h2:focus,
@@ -251,6 +285,7 @@ progress {
 
 .drill-top {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
@@ -263,7 +298,6 @@ progress {
 }
 
 button.small {
-  min-height: 2.25rem;
   font-size: 0.85rem;
 }
 
@@ -325,8 +359,14 @@ button.small {
 }
 
 .drill-link {
-  margin: 0.5rem 0 0;
+  margin: 0.25rem 0 0;
   font-size: 0.9rem;
+}
+
+.drill-link a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
 }
 
 .session-summary ul {
@@ -364,6 +404,73 @@ button.small {
 
   .train {
     padding: 0.75rem;
+  }
+}
+
+/* A drill on a short wide screen, such as a phone on its side: the board takes
+   the full height at the left and everything else is in a column beside it.
+   The column may be longer than the screen: it scrolls, and the board stays. */
+@media (orientation: landscape) and (min-width: 35rem) and (max-height: 31.25rem) {
+  /* The last row takes the height that is left, so the rows above it stay together. */
+  .training {
+    --board: min(calc(var(--screen) - 16px), calc(100vw - 300px));
+    display: grid;
+    grid-template-columns: var(--board) minmax(0, 1fr);
+    grid-template-rows: repeat(9, auto) 1fr;
+    column-gap: 16px;
+    padding: 8px;
+  }
+
+  /* The boxes around the parts of the drill go, so that each part has its own place. */
+  .training > div:not([hidden]),
+  .training .train,
+  .training .drill,
+  .training .drill-body,
+  .training .board {
+    display: contents;
+  }
+
+  .training .top,
+  .training .drill > *,
+  .training .train > .error,
+  .training .board-move-form,
+  .training .drill-side {
+    grid-column: 2;
+    min-width: 0;
+  }
+
+  .training .board-frame {
+    position: sticky;
+    top: 8px;
+    box-sizing: border-box;
+    grid-column: 1;
+    grid-row: 1 / -1;
+    align-self: start;
+    width: var(--board);
+  }
+
+  .training .top {
+    border-bottom: 0;
+  }
+
+  /* The title gives its room to the drill. Screen readers still find it. */
+  .training .top h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .training .habit {
+    margin-bottom: 0.25rem;
+    line-height: 1.3;
+  }
+
+  .training .board-move-form {
+    margin: 0 0 0.5rem;
   }
 }
 
@@ -493,9 +600,9 @@ button.small {
   margin-top: 0.5rem;
 }
 
-/* Three groups that add up: always side by side. */
+/* Three groups that add up: side by side, or below each other when the text is too large for that. */
 .progress-three .chart-tiles {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(4.5rem, calc((100% - 1rem) / 3))), 1fr));
 }
 
 /* The numbers on one line, however the names above them wrap. */
@@ -531,6 +638,7 @@ button.small {
 
 .owners li {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
@@ -539,6 +647,8 @@ button.small {
 }
 
 .owner-name {
+  /* The button goes below the name when large text leaves less than this. */
+  flex: 1 1 10rem;
   min-width: 0;
   overflow-wrap: anywhere;
 }

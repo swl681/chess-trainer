@@ -434,7 +434,7 @@ function App({ createEngine = startStockfish, classify = classifyMistake, answer
   }, [store, username, total, gameChanges])
 
   return (
-    <main>
+    <main className={syncPaused ? 'training' : undefined}>
       <header className="top">
         <h1>Chess Trainer</h1>
         <ViewTabs view={view} onChange={showView} />

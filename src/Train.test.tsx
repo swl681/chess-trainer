@@ -592,6 +592,17 @@ it('leads from a finished analysis straight into a session', async () => {
   expect(await screen.findByText(/^Drill 1 of \d+$/)).toBeInTheDocument()
 })
 
+it('marks the page while a drill is on the screen, for the layout of a phone on its side', async () => {
+  await seed([scandinavian()])
+  await startSession()
+  await vi.waitFor(() => expect(screen.getByRole('main')).toHaveClass('training'))
+  fireEvent.click(screen.getByRole('link', { name: 'Games' }))
+  expect(screen.getByRole('main')).not.toHaveClass('training')
+  fireEvent.click(screen.getByRole('link', { name: 'Train' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'End session' }))
+  expect(screen.getByRole('main')).not.toHaveClass('training')
+})
+
 it('says so when the finished analysis gave no drill to practise', async () => {
   const engine = fakeEngine()
   render(<TestApp createEngine={async () => engine} />)

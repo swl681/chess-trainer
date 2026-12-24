@@ -413,6 +413,36 @@ Known limits:
 - A restore in one tab while a drill of the same game is answered in another
   can lose one of the two results.
 
+### 8. Phone screens, installing and offline use
+
+- The app is usable on a phone upright and on its side, and with large text.
+- It can be put on the home screen and works without a connection.
+- Done when: checked in a browser at 390x844, 844x390, 740x360, 320x568 and
+  1100x800, at normal size and with twice the text size, and when the update
+  cases below were tried with two real builds.
+
+Done, screens:
+
+- On a short wide screen a drill has the board at the left, as high as the
+  screen, and everything else in a column beside it. The column scrolls and the
+  board stays. This is done in `src/index.css` alone, with `display: contents`
+  on the boxes around the board. The class `training` on `main` marks an open
+  drill.
+- With the text at 200 percent nothing is wider than a 390 px screen: tabs and
+  rows wrap, fields shrink, and tiles go to one column.
+- Fields have at least 16 px text, because an iPhone zooms in on smaller ones.
+  Buttons, fields, file choosers and tabs are at least 44 px high.
+- `build.target` is Safari 15.4, so the styles use `min-width` and `max-width`
+  and not the range syntax that iOS before 16.4 ignores.
+
+Known limits:
+
+- A swipe that starts on a board that waits for a move does not scroll the
+  page, because it could be a move. Upright on a small phone, scroll beside or
+  below the board.
+- Tables with many columns still scroll sideways inside their panel.
+- Checked in Chromium only, not on a real iPhone.
+
 ## Open decisions
 
 - **Hosting.** A workflow (`.github/workflows/deploy.yml`) publishes `main` to
